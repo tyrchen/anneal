@@ -882,7 +882,7 @@ const BASELINE_STAGE0_ASSUMPTIONS: &[&str] = &[
 ///
 /// Fails closed to [`AssuranceBadge::Tainted`] on untrusted, truncated, or
 /// malformed receipts: `[OK]` requires `schema_version == 3`, active
-/// containment (`linux_bwrap` or `linux_landlock_seccomp`), an empty
+/// containment (`linux_bwrap`, `linux_landlock_seccomp`, or `macos_seatbelt`), an empty
 /// `taint_reasons` array, absent/null/empty top-level `sorry_declarations`,
 /// `audit.replay == true`, `audit.exactType == true`, an empty
 /// `audit.sorryDeclarations` array, `audit.axioms` drawn strictly from
@@ -902,7 +902,7 @@ pub fn classify_success_badge(receipt: &Value) -> AssuranceBadge {
     let schema_ok = obj.get("schema_version").and_then(Value::as_u64) == Some(3);
     let sandbox_contained = matches!(
         obj.get("elaboration_sandbox").and_then(Value::as_str),
-        Some("linux_bwrap" | "linux_landlock_seccomp")
+        Some("linux_bwrap" | "linux_landlock_seccomp" | "macos_seatbelt")
     );
     let status = obj.get("status").and_then(Value::as_str);
     let status_clean = matches!(status, Some("crate_verified" | "selected_unit_verified"));
@@ -1037,6 +1037,10 @@ fn format_containment_label(sandbox: &str, ansi_color: bool) -> String {
         "linux_bwrap" => "linux_bwrap (ExecSeal Tier 1)".to_owned(),
         "linux_landlock_seccomp" => {
             "linux_landlock_seccomp (ExecSeal Tier 2: shared host mount/PID metadata visibility)"
+                .to_owned()
+        }
+        "macos_seatbelt" => {
+            "macos_seatbelt (ExecSeal Tier 2: macOS Seatbelt, shared host mount/PID metadata visibility)"
                 .to_owned()
         }
         "none" => {
@@ -2208,6 +2212,19 @@ mod tests {
         let ok_card = render_success_card(&ok_rec, color_opts);
         assert!(ok_card.contains("[OK]") && ok_card.contains("\x1b[1;32m"), "{ok_card}");
         assert!(ok_card.contains("Receipt    : out/receipt.json"), "{ok_card}");
+
+        // Tier 5: [OK] also accepts Tier 2 macOS Seatbelt containment
+        let mut macos_ok_rec = ok_rec.clone();
+        macos_ok_rec["elaboration_sandbox"] = json!("macos_seatbelt");
+        let macos_ok_card = render_success_card(&macos_ok_rec, color_opts);
+        assert!(
+            macos_ok_card.contains("[OK]") && macos_ok_card.contains("\x1b[1;32m"),
+            "{macos_ok_card}"
+        );
+        assert!(
+            macos_ok_card.contains("ExecSeal Tier 2: macOS Seatbelt"),
+            "{macos_ok_card}"
+        );
 
         // Tier 4: [SCOPED] (Selected unit -> NEVER `[OK]` or SGR 32 green)
         let scoped_rec = sample_success_receipt(

@@ -22,6 +22,7 @@ pub mod error;
 pub mod foreign_entry;
 pub mod identifiers;
 pub mod inspect;
+pub mod macho;
 pub mod sanitize;
 pub mod unstable;
 
@@ -37,6 +38,10 @@ pub use error::Failure;
 pub use identifiers::{
     IR_PARTS, ImportEdge, MAX_OLEAN_BYTES, ModuleArtifacts, OLEAN_PARTS, OLEAN_V2_MAGIC, PARTS,
     is_clean_relative_path, is_lean_ident, topo_sort_modules, validate_olean_v2_header,
+};
+pub use macho::{
+    CPU_TYPE_ARM64, CPU_TYPE_X86_64, FAT_CIGAM, FAT_MAGIC, MH_MAGIC_64, MachO64Metadata,
+    parse_macho64_metadata, select_macho64_slice,
 };
 pub use sanitize::{
     SanitizedBlock, SanitizedInline, escape_gfm_cell, format_fenced_code_block,

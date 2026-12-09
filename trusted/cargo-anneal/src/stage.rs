@@ -7636,7 +7636,11 @@ mod process_tests {
         assert!(
             matches!(
                 ok_checker.active_sandbox(),
-                Some(ActiveSandbox::LinuxBwrap | ActiveSandbox::LinuxLandlockSeccomp)
+                Some(
+                    ActiveSandbox::LinuxBwrap
+                        | ActiveSandbox::LinuxLandlockSeccomp
+                        | ActiveSandbox::MacosSeatbelt
+                )
             ),
             "expected sandboxed backend after pinned admission, got {:?}",
             ok_checker.active_sandbox()
@@ -7654,7 +7658,11 @@ mod process_tests {
         assert!(
             matches!(
                 timeout_checker.active_sandbox(),
-                Some(ActiveSandbox::LinuxBwrap | ActiveSandbox::LinuxLandlockSeccomp)
+                Some(
+                    ActiveSandbox::LinuxBwrap
+                        | ActiveSandbox::LinuxLandlockSeccomp
+                        | ActiveSandbox::MacosSeatbelt
+                )
             ),
             "expected probed active_sandbox after post-probe pinned query timeout"
         );

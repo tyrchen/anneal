@@ -7189,9 +7189,9 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
         let res = checker.run_target_fast_check_with_progress(&audit_request, &mut map_progress);
         let sandbox_label = checker.active_sandbox().map(ActiveSandbox::as_str);
         if let Some(skip_reason) = checker.sandbox_tier1_skip_reason() {
+            let tier2 = sandbox_label.unwrap_or("tier2");
             session.write_verbose_note(&format!(
-                "sandbox: fell back from Tier 1 (linux_bwrap) to Tier 2 \
-                 (linux_landlock_seccomp): {skip_reason}"
+                "sandbox: fell back from Tier 1 (linux_bwrap) to Tier 2 ({tier2}): {skip_reason}"
             ));
         }
         let module_count = res.map_err(|e| {
@@ -7218,9 +7218,9 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
         timing_state.checker_telemetry = checker.telemetry_snapshot();
         let sandbox_label = checker.active_sandbox().map(ActiveSandbox::as_str);
         if let Some(skip_reason) = checker.sandbox_tier1_skip_reason() {
+            let tier2 = sandbox_label.unwrap_or("tier2");
             session.write_verbose_note(&format!(
-                "sandbox: fell back from Tier 1 (linux_bwrap) to Tier 2 \
-                 (linux_landlock_seccomp): {skip_reason}"
+                "sandbox: fell back from Tier 1 (linux_bwrap) to Tier 2 ({tier2}): {skip_reason}"
             ));
         }
         let audit = res.map_err(|e| {
@@ -7567,6 +7567,13 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
     if active_sandbox == ActiveSandbox::LinuxLandlockSeccomp {
         assumptions.push(
             "Tier 2 Landlock + seccomp containment shares host mount and PID namespaces \
+             (metadata/symlink existence probing remains visible to the elaborator)"
+                .to_owned(),
+        );
+    }
+    if active_sandbox == ActiveSandbox::MacosSeatbelt {
+        assumptions.push(
+            "Tier 2 macOS Seatbelt containment shares host mount and PID namespaces \
              (metadata/symlink existence probing remains visible to the elaborator)"
                 .to_owned(),
         );

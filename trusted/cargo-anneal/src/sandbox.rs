@@ -16,7 +16,9 @@
 //! and empirical rationale.
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(any(target_os = "linux", test))]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::{
@@ -136,6 +138,7 @@ pub enum SandboxMode {
 pub enum ActiveSandbox {
     LinuxBwrap,
     LinuxLandlockSeccomp,
+    MacosSeatbelt,
     None,
 }
 
@@ -145,6 +148,7 @@ impl ActiveSandbox {
         match self {
             Self::LinuxBwrap => "linux_bwrap",
             Self::LinuxLandlockSeccomp => "linux_landlock_seccomp",
+            Self::MacosSeatbelt => "macos_seatbelt",
             Self::None => "none",
         }
     }
@@ -290,7 +294,7 @@ impl PathMapper {
     pub fn map_path(&self, host: &Path) -> Result<PathBuf, Failure> {
         match self.backend {
             ActiveSandbox::None => Ok(host.to_path_buf()),
-            ActiveSandbox::LinuxLandlockSeccomp => {
+            ActiveSandbox::LinuxLandlockSeccomp | ActiveSandbox::MacosSeatbelt => {
                 if self.map_bwrap_exact(host).is_some() {
                     return Ok(host.to_path_buf());
                 }
@@ -1081,7 +1085,7 @@ pub fn validate_dedicated_toolchain_lib_dir(
             Failure::operational("sandbox", format!("cannot stat {}: {e}", path.display()))
         })?;
         if meta.is_dir() {
-            if !matches!(name, "clang" | "glibc" | "cmake" | "pkgconfig" | "lean-beam") {
+            if !matches!(name, "clang" | "glibc" | "libc" | "cmake" | "pkgconfig" | "lean-beam") {
                 return Err(Failure::operational(
                     "sandbox",
                     format!(
@@ -1141,7 +1145,7 @@ pub struct SandboxRuntime {
     pub bwrap_path: Option<PathBuf>,
     /// Whether Tier 1 `bwrap` enforces the seccomp-BPF syscall allowlist via
     /// `--seccomp` (always `true` when constructed by [`Self::probe`] or
-    /// [`force_tier1_runtime`]; mutable solely for defense-in-depth PID-1 and
+    /// `force_tier1_runtime`; mutable solely for defense-in-depth PID-1 and
     /// mount-only tests).
     pub bwrap_seccomp_active: bool,
     /// Whether Tier 1 `bwrap` disables nested user namespaces via
@@ -1176,7 +1180,7 @@ impl SandboxRuntime {
     /// [`validate_dedicated_toolchain_lib_dir`] and
     /// [`validate_dedicated_lean_stdlib_dir`] so neither sibling files under
     /// `toolchain_dir` nor shared host directories are exposed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn discover_toolchain_mounts(
         toolchain_dir: &Path,
         stage_root: Option<&Path>,
@@ -1314,20 +1318,25 @@ impl SandboxRuntime {
             });
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "linux")]
+        {
+            Self::probe_linux(mode, exec_lean, toolchain_dir, stage_root)
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Self::probe_macos(mode, exec_lean, toolchain_dir, stage_root)
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = stage_root;
             return Err(Failure::operational(
                 "sandbox",
                 "OS elaborator containment requires Linux (bwrap or Landlock ABI >= 3 + \
-                 seccomp); pass --allow-unsandboxed-elaboration to run unsandboxed on \
-                 non-Linux hosts",
+                 seccomp) or macOS (Seatbelt); pass --allow-unsandboxed-elaboration to run \
+                 unsandboxed on unsupported hosts",
             ));
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            Self::probe_linux(mode, exec_lean, toolchain_dir, stage_root)
         }
     }
 
@@ -1437,8 +1446,20 @@ impl SandboxRuntime {
                 linux::run_bwrap(self, policy, stdout_file, rlimits, seccomp_profile)
             }
             #[cfg(target_os = "linux")]
-            ActiveSandbox::LinuxLandlockSeccomp => {
+            ActiveSandbox::LinuxLandlockSeccomp | ActiveSandbox::MacosSeatbelt => {
                 linux::run_landlock_seccomp(self, policy, stdout_file, rlimits, seccomp_profile)
+            }
+            #[cfg(target_os = "macos")]
+            ActiveSandbox::MacosSeatbelt => {
+                macos::run_seatbelt(self, policy, stdout_file, rlimits, seccomp_profile)
+            }
+            #[cfg(not(target_os = "macos"))]
+            ActiveSandbox::MacosSeatbelt => {
+                let _ = seccomp_profile;
+                Err(Failure::operational(
+                    "sandbox",
+                    "macOS Seatbelt sandbox backend unavailable on this host",
+                ))
             }
             #[cfg(not(target_os = "linux"))]
             ActiveSandbox::LinuxBwrap | ActiveSandbox::LinuxLandlockSeccomp => {
@@ -1595,11 +1616,67 @@ impl SandboxRuntime {
             ),
         ))
     }
+    #[cfg(target_os = "macos")]
+    fn probe_macos(
+        mode: SandboxMode,
+        exec_lean: PathBuf,
+        toolchain_dir: PathBuf,
+        stage_root: &Path,
+    ) -> Result<Self, Failure> {
+        if mode == SandboxMode::RequireBwrap {
+            return Err(Failure::operational(
+                "sandbox",
+                "Tier 1 linux_bwrap containment was explicitly required, which is unavailable on macOS",
+            ));
+        }
+        let retained_stage_root =
+            fs::canonicalize(stage_root).unwrap_or_else(|_| stage_root.to_path_buf());
+        let (toolchain_ro_mounts, extra_toolchain_mounts) =
+            Self::discover_toolchain_mounts(&toolchain_dir, Some(&retained_stage_root))?;
+        let seatbelt_bin = macos::validate_seatbelt_binary()?;
+        let candidate = Self {
+            backend: ActiveSandbox::MacosSeatbelt,
+            bwrap_path: Some(seatbelt_bin),
+            bwrap_seccomp_active: false,
+            bwrap_disable_userns: false,
+            exec_lean,
+            toolchain_dir,
+            stage_root: Some(retained_stage_root),
+            toolchain_ro_mounts,
+            extra_toolchain_mounts,
+            pt_interp_paths: Vec::new(),
+            pt_interp_lib_dirs: Vec::new(),
+            needs_nix_store: false,
+            landlock_abi: 0,
+            tier1_skip_reason: Some("linux_bwrap unavailable on macOS".to_owned()),
+        };
+        run_functional_lean_probe(&candidate, stage_root).map_err(|err| {
+            Failure::operational(
+                "sandbox",
+                format!(
+                    "elaborator containment unavailable; pass --allow-unsandboxed-elaboration \
+                     to opt out (tainted). macOS Seatbelt positive probe failed: {}",
+                    err.message
+                ),
+            )
+        })?;
+        macos::run_negative_write_probe(&candidate, stage_root).map_err(|err| {
+            Failure::operational(
+                "sandbox",
+                format!(
+                    "elaborator containment unavailable; pass --allow-unsandboxed-elaboration \
+                     to opt out (tainted). macOS Seatbelt negative probe failed: {}",
+                    err.message
+                ),
+            )
+        })?;
+        Ok(candidate)
+    }
 }
 
 /// Functional startup probe compiling a trivial Lean module with `--root` to
 /// verify the selected sandbox backend end-to-end before target execution.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_functional_lean_probe(runtime: &SandboxRuntime, stage_root: &Path) -> Result<(), Failure> {
     let probe_dir =
         stage_root.join(format!("sandbox-probe-{}", runtime.backend.as_str().replace('_', "-")));
@@ -4052,6 +4129,319 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{
+        collections::BTreeSet,
+        fmt::Write as _,
+        fs, io,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
+        path::{Path, PathBuf},
+        process::{Command, Output},
+        time::Duration,
+    };
+
+    use super::{
+        ChildRlimits, RLIMIT_NOFILE_LIMIT, SandboxPolicy, SandboxRuntime, SeccompProfile,
+        create_dir_mode, reject_forbidden_loader_env, spawn_and_wait_with_timeout,
+    };
+    use crate::core::Failure;
+
+    const SEATBELT_BIN: &str = "/usr/bin/sandbox-exec";
+
+    pub(super) fn validate_seatbelt_binary() -> Result<PathBuf, Failure> {
+        let candidate = Path::new(SEATBELT_BIN);
+        if let Some(parent) = candidate.parent() {
+            let pmeta = fs::metadata(parent).map_err(|e| {
+                Failure::operational(
+                    "sandbox",
+                    format!("cannot stat {}: {e}", parent.display()),
+                )
+            })?;
+            if !pmeta.is_dir() || (pmeta.permissions().mode() & 0o002) != 0 {
+                return Err(Failure::operational(
+                    "sandbox",
+                    format!("untrusted parent directory for {SEATBELT_BIN}"),
+                ));
+            }
+        }
+        let canon = fs::canonicalize(candidate).map_err(|e| {
+            Failure::operational("sandbox", format!("cannot resolve {SEATBELT_BIN}: {e}"))
+        })?;
+        let meta = fs::metadata(&canon).map_err(|e| {
+            Failure::operational("sandbox", format!("cannot stat {}: {e}", canon.display()))
+        })?;
+        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            return Err(Failure::operational(
+                "sandbox",
+                format!("{} is not an executable file", canon.display()),
+            ));
+        }
+        if (meta.permissions().mode() & 0o002) != 0 {
+            return Err(Failure::operational(
+                "sandbox",
+                format!("{} is world-writable", canon.display()),
+            ));
+        }
+        Ok(canon)
+    }
+
+    pub(super) fn escape_sbpl_path(path: &Path) -> Result<String, Failure> {
+        let s = path.to_str().ok_or_else(|| {
+            Failure::operational(
+                "sandbox",
+                format!("non-UTF-8 path cannot be encoded in SBPL: {}", path.display()),
+            )
+        })?;
+        if s.is_empty() || !path.is_absolute() {
+            return Err(Failure::operational(
+                "sandbox",
+                format!("SBPL path must be non-empty and absolute: {s:?}"),
+            ));
+        }
+        if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(Failure::operational(
+                "sandbox",
+                format!("refusing control character in SBPL path: {s:?}"),
+            ));
+        }
+        let mut escaped = String::with_capacity(s.len() + 4);
+        for ch in s.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                _ => escaped.push(ch),
+            }
+        }
+        Ok(escaped)
+    }
+
+    fn canonical_or_fail(path: &Path, label: &str) -> Result<PathBuf, Failure> {
+        fs::canonicalize(path).map_err(|e| {
+            Failure::operational(
+                "sandbox",
+                format!("cannot canonicalize {label} path {}: {e}", path.display()),
+            )
+        })
+    }
+
+    pub(super) fn compile_sbpl_profile(
+        runtime: &SandboxRuntime,
+        policy: &SandboxPolicy,
+        _seccomp_profile: SeccompProfile,
+    ) -> Result<String, Failure> {
+        let exec_bin = canonical_or_fail(&policy.exec_bin, "exec_bin")?;
+        let rw_out = canonical_or_fail(&policy.rw_out.host, "rw_out")?;
+        let rw_tmp = canonical_or_fail(&policy.rw_tmp.host, "rw_tmp")?;
+        let toolchain_dir = canonical_or_fail(&runtime.toolchain_dir, "toolchain_dir")?;
+
+        let mut ro_subpaths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut exec_subpaths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        for sys in ["/usr/lib", "/System", "/Library/Apple"] {
+            let p = PathBuf::from(sys);
+            if p.exists() {
+                let c = fs::canonicalize(&p).unwrap_or(p);
+                ro_subpaths.insert(c.clone());
+                exec_subpaths.insert(c);
+            }
+        }
+        ro_subpaths.insert(toolchain_dir.clone());
+        exec_subpaths.insert(toolchain_dir);
+
+        for m in runtime
+            .toolchain_ro_mounts
+            .iter()
+            .chain(runtime.extra_toolchain_mounts.iter())
+        {
+            if let Ok(c) = fs::canonicalize(&m.host) {
+                ro_subpaths.insert(c.clone());
+                exec_subpaths.insert(c);
+            }
+        }
+        for m in &policy.ro_mounts {
+            let c = canonical_or_fail(&m.host, "ro_mount")?;
+            ro_subpaths.insert(c);
+        }
+        if let Some(parent) = exec_bin.parent()
+            && let Ok(c) = fs::canonicalize(parent)
+        {
+            ro_subpaths.insert(c.clone());
+            exec_subpaths.insert(c);
+        }
+
+        let mut sbpl = String::with_capacity(2048);
+        sbpl.push_str("(version 1)\n");
+        sbpl.push_str("(deny default)\n");
+        sbpl.push_str("(import \"dyld-support.sb\")\n");
+        let exec_esc = escape_sbpl_path(&exec_bin)?;
+        let _ = writeln!(sbpl, "(allow process-exec (literal \"{exec_esc}\"))");
+        sbpl.push_str("(allow process-info* (target self))\n");
+        sbpl.push_str("(allow signal (target self))\n");
+        sbpl.push_str("(allow sysctl-read)\n");
+        sbpl.push_str("(deny network*)\n");
+        sbpl.push_str("(deny ipc-posix-shm*)\n");
+        sbpl.push_str("(deny mach-register)\n");
+        sbpl.push_str("(allow file-read-metadata)\n");
+
+        sbpl.push_str("(allow file-read*\n");
+        sbpl.push_str("  (literal \"/dev/null\")\n");
+        sbpl.push_str("  (literal \"/dev/urandom\")\n");
+        let _ = writeln!(sbpl, "  (literal \"{exec_esc}\")");
+        for p in &ro_subpaths {
+            let esc = escape_sbpl_path(p)?;
+            if p.is_file() {
+                let _ = writeln!(sbpl, "  (literal \"{esc}\")");
+            } else {
+                let _ = writeln!(sbpl, "  (subpath \"{esc}\")");
+            }
+        }
+        sbpl.push_str(")\n");
+
+        sbpl.push_str("(allow file-map-executable\n");
+        let _ = writeln!(sbpl, "  (literal \"{exec_esc}\")");
+        for p in &exec_subpaths {
+            let esc = escape_sbpl_path(p)?;
+            if p.is_file() {
+                let _ = writeln!(sbpl, "  (literal \"{esc}\")");
+            } else {
+                let _ = writeln!(sbpl, "  (subpath \"{esc}\")");
+            }
+        }
+        sbpl.push_str(")\n");
+
+        let rw_out_esc = escape_sbpl_path(&rw_out)?;
+        let rw_tmp_esc = escape_sbpl_path(&rw_tmp)?;
+        sbpl.push_str("(allow file-read* file-write*\n");
+        let _ = writeln!(sbpl, "  (subpath \"{rw_out_esc}\")");
+        let _ = writeln!(sbpl, "  (subpath \"{rw_tmp_esc}\")");
+        sbpl.push_str(")\n");
+
+        Ok(sbpl)
+    }
+
+    fn apply_macos_rlimits(rlimits: ChildRlimits) -> io::Result<()> {
+        // SAFETY: `setpgid`, `getrlimit`, and `setrlimit` are async-signal-safe
+        // POSIX routines called inside `pre_exec` prior to `exec`.
+        unsafe {
+            let _ = libc::setpgid(0, 0);
+            let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur) == 0 {
+                let target = rlimits.fsize_bytes.min(cur.rlim_max);
+                let lim = libc::rlimit { rlim_cur: target, rlim_max: target };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) == 0 {
+                let target = RLIMIT_NOFILE_LIMIT.min(cur.rlim_max);
+                let lim = libc::rlimit { rlim_cur: target, rlim_max: target };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if let Some(stack_bytes) = rlimits.stack_bytes
+                && libc::getrlimit(libc::RLIMIT_STACK, &mut cur) == 0
+            {
+                let target = stack_bytes.min(cur.rlim_max);
+                let lim = libc::rlimit { rlim_cur: target, rlim_max: target };
+                if libc::setrlimit(libc::RLIMIT_STACK, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_seatbelt(
+        runtime: &SandboxRuntime,
+        policy: &SandboxPolicy,
+        stdout_file: Option<(PathBuf, u64)>,
+        rlimits: ChildRlimits,
+        seccomp_profile: SeccompProfile,
+    ) -> Result<Output, Failure> {
+        reject_forbidden_loader_env(&policy.extra_env)?;
+        let seatbelt_bin = runtime
+            .bwrap_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(SEATBELT_BIN));
+        let sbpl = compile_sbpl_profile(runtime, policy, seccomp_profile)?;
+        let exec_bin = canonical_or_fail(&policy.exec_bin, "exec_bin")?;
+        let cwd = policy
+            .child_cwd
+            .as_ref()
+            .map_or(policy.rw_tmp.host.as_path(), |m| m.host.as_path());
+        let cwd_canon = canonical_or_fail(cwd, "child_cwd")?;
+        let rw_tmp_canon = canonical_or_fail(&policy.rw_tmp.host, "rw_tmp")?;
+
+        let mut cmd = Command::new(seatbelt_bin);
+        cmd.arg("-p")
+            .arg(&sbpl)
+            .arg("--")
+            .arg(&exec_bin)
+            .args(&policy.args)
+            .current_dir(&cwd_canon)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &rw_tmp_canon)
+            .env("TMPDIR", &rw_tmp_canon);
+        for (k, v) in &policy.extra_env {
+            cmd.env(k, v);
+        }
+        // SAFETY: `apply_macos_rlimits` invokes only async-signal-safe libc
+        // routines (`setpgid`, `getrlimit`, `setrlimit`).
+        unsafe {
+            cmd.pre_exec(move || apply_macos_rlimits(rlimits));
+        }
+        spawn_and_wait_with_timeout(cmd, policy.timeout, "macos-seatbelt-lean", stdout_file)
+    }
+
+    /// Negative containment probe verifying that Seatbelt actually blocks
+    /// filesystem writes outside `rw_out`/`rw_tmp` on this host.
+    pub(super) fn run_negative_write_probe(
+        runtime: &SandboxRuntime,
+        stage_root: &Path,
+    ) -> Result<(), Failure> {
+        let probe_dir = stage_root.join("sandbox-probe-macos-deny");
+        let out_dir = probe_dir.join("out");
+        let tmp_dir = probe_dir.join("tmp");
+        let forbidden_target = probe_dir.join("forbidden-sentinel");
+        let _ = fs::remove_dir_all(&probe_dir);
+        create_dir_mode(&probe_dir, 0o700)?;
+        create_dir_mode(&out_dir, 0o700)?;
+        create_dir_mode(&tmp_dir, 0o700)?;
+
+        let touch_bin = PathBuf::from("/usr/bin/touch");
+        let policy = SandboxPolicy {
+            exec_bin: touch_bin,
+            args: vec![forbidden_target.to_string_lossy().into_owned()],
+            ro_mounts: Vec::new(),
+            rw_out: super::MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+            rw_tmp: super::MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+            child_cwd: None,
+            extra_env: std::collections::BTreeMap::new(),
+            timeout: Duration::from_secs(15),
+        };
+        let res = run_seatbelt(
+            runtime,
+            &policy,
+            None,
+            ChildRlimits::fsize(1024 * 1024),
+            SeccompProfile::Elaborator,
+        );
+        let leaked = forbidden_target.exists();
+        let _ = fs::remove_dir_all(&probe_dir);
+        let output = res?;
+        if output.status.success() || leaked {
+            return Err(Failure::operational(
+                "sandbox-probe",
+                "macOS Seatbelt failed to block an out-of-sandbox write during startup probe",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use linux::{force_tier1_runtime, force_tier2_runtime};
@@ -5623,7 +6013,7 @@ mod tests {
         let run_real_tier1_or_tier2_probe = |rt: &SandboxRuntime, stage_root: &Path| {
             match rt.backend {
                 ActiveSandbox::LinuxBwrap => run_functional_lean_probe(rt, stage_root),
-                ActiveSandbox::LinuxLandlockSeccomp => {
+                ActiveSandbox::LinuxLandlockSeccomp | ActiveSandbox::MacosSeatbelt => {
                     let probe_dir = stage_root.join("tier2-failover-exec");
                     let in_dir = probe_dir.join("in");
                     let out_dir = probe_dir.join("out");
@@ -5741,5 +6131,136 @@ mod tests {
         assert!(both_err.message.contains("elaborator containment unavailable"), "{both_err}");
         assert!(both_err.message.contains("Tier 1:"), "{both_err}");
         assert!(both_err.message.contains("Tier 2:"), "{both_err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sbpl_escape_blocks_injection_and_control_chars() {
+        let escaped = macos::escape_sbpl_path(Path::new("/tmp/a\"b\\c")).unwrap();
+        assert_eq!(escaped, "/tmp/a\\\"b\\\\c");
+        assert!(macos::escape_sbpl_path(Path::new("/tmp/bad\n(allow default)")).is_err());
+        assert!(macos::escape_sbpl_path(Path::new("relative/path")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_enforces_fs_isolation_and_timeout_reaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro_dir = dir.path().join("ro");
+        let out_dir = dir.path().join("out");
+        let tmp_dir = dir.path().join("tmp");
+        let secret_dir = dir.path().join("secret");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+        let ro_file = ro_dir.join("allowed.txt");
+        let secret_file = secret_dir.join("host_secret.txt");
+        fs::write(&ro_file, b"allowed-content").unwrap();
+        fs::write(&secret_file, b"top-secret").unwrap();
+
+        let seatbelt_bin = macos::validate_seatbelt_binary().unwrap();
+        let rt = SandboxRuntime {
+            backend: ActiveSandbox::MacosSeatbelt,
+            bwrap_path: Some(seatbelt_bin),
+            bwrap_seccomp_active: false,
+            bwrap_disable_userns: false,
+            exec_lean: PathBuf::from("/bin/cat"),
+            toolchain_dir: PathBuf::from("/usr"),
+            stage_root: Some(fs::canonicalize(dir.path()).unwrap()),
+            toolchain_ro_mounts: Vec::new(),
+            extra_toolchain_mounts: Vec::new(),
+            pt_interp_paths: Vec::new(),
+            pt_interp_lib_dirs: Vec::new(),
+            needs_nix_store: false,
+            landlock_abi: 0,
+            tier1_skip_reason: None,
+        };
+
+        // 1. Reading declared ro_mount succeeds.
+        let ok_read = rt
+            .execute(&SandboxPolicy {
+                exec_bin: PathBuf::from("/bin/cat"),
+                args: vec![ro_file.to_string_lossy().into_owned()],
+                ro_mounts: vec![MountSpec {
+                    host: ro_dir.clone(),
+                    child: PathBuf::from("/work/ro"),
+                }],
+                rw_out: MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+                rw_tmp: MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+                child_cwd: None,
+                extra_env: BTreeMap::new(),
+                timeout: Duration::from_secs(10),
+            })
+            .unwrap();
+        assert!(ok_read.status.success());
+        assert_eq!(ok_read.stdout, b"allowed-content");
+
+        // 2. Reading host file outside ro_mounts is blocked.
+        let blocked_read = rt
+            .execute(&SandboxPolicy {
+                exec_bin: PathBuf::from("/bin/cat"),
+                args: vec![secret_file.to_string_lossy().into_owned()],
+                ro_mounts: vec![MountSpec {
+                    host: ro_dir.clone(),
+                    child: PathBuf::from("/work/ro"),
+                }],
+                rw_out: MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+                rw_tmp: MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+                child_cwd: None,
+                extra_env: BTreeMap::new(),
+                timeout: Duration::from_secs(10),
+            })
+            .unwrap();
+        assert!(!blocked_read.status.success());
+        assert!(blocked_read.stdout.is_empty());
+
+        // 3. Writing inside rw_out succeeds; writing outside rw_out/rw_tmp is blocked.
+        let ok_write_target = out_dir.join("ok.stamp");
+        let ok_write = rt
+            .execute(&SandboxPolicy {
+                exec_bin: PathBuf::from("/usr/bin/touch"),
+                args: vec![ok_write_target.to_string_lossy().into_owned()],
+                ro_mounts: Vec::new(),
+                rw_out: MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+                rw_tmp: MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+                child_cwd: None,
+                extra_env: BTreeMap::new(),
+                timeout: Duration::from_secs(10),
+            })
+            .unwrap();
+        assert!(ok_write.status.success());
+        assert!(ok_write_target.exists());
+
+        let bad_write_target = secret_dir.join("escaped.stamp");
+        let blocked_write = rt
+            .execute(&SandboxPolicy {
+                exec_bin: PathBuf::from("/usr/bin/touch"),
+                args: vec![bad_write_target.to_string_lossy().into_owned()],
+                ro_mounts: Vec::new(),
+                rw_out: MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+                rw_tmp: MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+                child_cwd: None,
+                extra_env: BTreeMap::new(),
+                timeout: Duration::from_secs(10),
+            })
+            .unwrap();
+        assert!(!blocked_write.status.success());
+        assert!(!bad_write_target.exists());
+
+        // 4. Timeout reaps the sandboxed process group deterministically.
+        let timeout_err = rt
+            .execute(&SandboxPolicy {
+                exec_bin: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                ro_mounts: Vec::new(),
+                rw_out: MountSpec { host: out_dir.clone(), child: PathBuf::from("/work/out") },
+                rw_tmp: MountSpec { host: tmp_dir.clone(), child: PathBuf::from("/work/tmp") },
+                child_cwd: None,
+                extra_env: BTreeMap::new(),
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap_err();
+        assert_eq!(timeout_err.phase, "sandbox-timeout");
     }
 }
