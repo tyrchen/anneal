@@ -44,6 +44,7 @@ pub struct ScanSummary {
     pub isolated_l1_field_projected: usize,
     pub isolated_l2_error_stripped: usize,
     pub isolated_l3_boundary_projected: usize,
+    pub isolated_l4_effect_stripped: usize,
     pub lean_verified_total: usize,
     pub verified_strict: usize,
     pub verified_ub_free_overflow_risk: usize,
@@ -115,6 +116,7 @@ pub fn build_report(
     let mut isolated_l1 = 0usize;
     let mut isolated_l2 = 0usize;
     let mut isolated_l3 = 0usize;
+    let mut isolated_l4 = 0usize;
     let mut verified_strict = 0usize;
     let mut verified_risk = 0usize;
     let mut refuted_count = 0usize;
@@ -131,6 +133,7 @@ pub fn build_report(
             IsolationTier::L1FieldProjected => isolated_l1 += 1,
             IsolationTier::L2ErrorStripped => isolated_l2 += 1,
             IsolationTier::L3BoundaryProjected => isolated_l3 += 1,
+            IsolationTier::L4EffectStripped => isolated_l4 += 1,
         }
         let row = crate_map
             .entry(r.crate_name.clone())
@@ -180,7 +183,7 @@ pub fn build_report(
         row.excluded_functions += 1;
     }
 
-    let isolated_total = isolated_l0 + isolated_l1 + isolated_l2 + isolated_l3;
+    let isolated_total = isolated_l0 + isolated_l1 + isolated_l2 + isolated_l3 + isolated_l4;
     let excluded_total = excluded.len();
     let total_functions = isolated_total + excluded_total;
     let lean_verified_total = verified_strict + verified_risk;
@@ -210,6 +213,7 @@ pub fn build_report(
         isolated_l1_field_projected: isolated_l1,
         isolated_l2_error_stripped: isolated_l2,
         isolated_l3_boundary_projected: isolated_l3,
+        isolated_l4_effect_stripped: isolated_l4,
         lean_verified_total,
         verified_strict,
         verified_ub_free_overflow_risk: verified_risk,
@@ -270,13 +274,14 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
     let _ = writeln!(out, "  Total production functions : {}", s.total_functions);
     let _ = writeln!(
         out,
-        "  Isolated into Lean slices  : {} ({:.1}%)  [L0 exact={}, L1 field_proj={}, L2 err_strip={}, L3 boundary={}]",
+        "  Isolated into Lean slices  : {} ({:.1}%)  [L0={}, L1={}, L2={}, L3={}, L4={}]",
         s.isolated_total,
         s.isolation_coverage_pct,
         s.isolated_l0_exact_pure,
         s.isolated_l1_field_projected,
         s.isolated_l2_error_stripped,
-        s.isolated_l3_boundary_projected
+        s.isolated_l3_boundary_projected,
+        s.isolated_l4_effect_stripped
     );
     let _ = writeln!(
         out,

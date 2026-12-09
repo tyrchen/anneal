@@ -129,6 +129,10 @@ pub struct PureUnitEnum {
 pub struct StructFieldMap {
     /// Maps `field_name -> ScalarTy` for every pure-scalar field on the struct.
     pub scalar_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> ScalarTy` for `Option<ScalarTy>` fields (e.g. `Option<usize>`).
+    pub option_scalar_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> ScalarTy` for `Atomic*` fields (e.g. `AtomicUsize` -> `Usize`).
+    pub atomic_fields: BTreeMap<String, ScalarTy>,
     /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
     /// for cross-file field/method resolution.
     pub field_type_names: BTreeMap<String, String>,
@@ -290,6 +294,12 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
             let entry = index.structs.entry(sname.clone()).or_default();
             for (k, v) in &smap.scalar_fields {
                 entry.scalar_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.option_scalar_fields {
+                entry.option_scalar_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.atomic_fields {
+                entry.atomic_fields.entry(k.clone()).or_insert(*v);
             }
             for (k, v) in &smap.field_type_names {
                 entry.field_type_names.entry(k.clone()).or_insert_with(|| v.clone());
@@ -589,6 +599,10 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                             }
                             if let Some(ty) = parse_scalar_type(&f.ty, &ctx.unit_enums) {
                                 fields.scalar_fields.insert(fname, ty);
+                            } else if let Some(inner_ty) = parse_option_scalar_type(&f.ty, &ctx.unit_enums) {
+                                fields.option_scalar_fields.insert(fname, inner_ty);
+                            } else if let Some(atomic_ty) = parse_atomic_scalar_type(&f.ty) {
+                                fields.atomic_fields.insert(fname, atomic_ty);
                             }
                         }
                     }
@@ -617,6 +631,48 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
     }
 }
 
+fn parse_option_scalar_type(
+    ty: &syn::Type,
+    unit_enums: &BTreeMap<String, PureUnitEnum>,
+) -> Option<ScalarTy> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_none()
+        && let Some(seg) = tp.path.segments.last()
+        && seg.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+    {
+        return parse_scalar_type(inner, unit_enums);
+    }
+    None
+}
+
+fn parse_atomic_scalar_type(ty: &syn::Type) -> Option<ScalarTy> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let ident = tp.path.segments.last()?.ident.to_string();
+    match ident.as_str() {
+        "AtomicU8" => Some(ScalarTy::U8),
+        "AtomicU16" => Some(ScalarTy::U16),
+        "AtomicU32" => Some(ScalarTy::U32),
+        "AtomicU64" => Some(ScalarTy::U64),
+        "AtomicUsize" => Some(ScalarTy::Usize),
+        "AtomicI8" => Some(ScalarTy::I8),
+        "AtomicI16" => Some(ScalarTy::I16),
+        "AtomicI32" => Some(ScalarTy::I32),
+        "AtomicI64" => Some(ScalarTy::I64),
+        "AtomicIsize" => Some(ScalarTy::Isize),
+        "AtomicBool" => Some(ScalarTy::Bool),
+        _ => None,
+    }
+}
+
 fn extract_base_type_ident(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(tp) if tp.qself.is_none() => {
@@ -635,6 +691,13 @@ fn impl_self_type_name(ty: &syn::Type) -> Option<String> {
         return Some(seg.ident.to_string());
     }
     None
+}
+
+fn has_non_lifetime_generics(generics: &syn::Generics) -> bool {
+    generics
+        .params
+        .iter()
+        .any(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
 }
 
 fn collect_functions(
@@ -666,7 +729,7 @@ fn collect_functions(
                     is_const: f.sig.constness.is_some(),
                     is_async: f.sig.asyncness.is_some(),
                     is_unsafe: f.sig.unsafety.is_some(),
-                    has_generics: !f.sig.generics.params.is_empty(),
+                    has_generics: has_non_lifetime_generics(&f.sig.generics),
                     sig: f.sig.clone(),
                     block: (*f.block).clone(),
                 });
@@ -676,7 +739,7 @@ fn collect_functions(
                 let trait_prefix = imp.trait_.as_ref().and_then(|(_, p, _)| {
                     p.segments.last().map(|s| s.ident.to_string())
                 });
-                let impl_has_generics = !imp.generics.params.is_empty();
+                let impl_has_generics = has_non_lifetime_generics(&imp.generics);
                 for impl_item in &imp.items {
                     if let syn::ImplItem::Fn(m) = impl_item
                         && !has_cfg_test_attr(&m.attrs)
@@ -705,7 +768,8 @@ fn collect_functions(
                             is_const: m.sig.constness.is_some(),
                             is_async: m.sig.asyncness.is_some(),
                             is_unsafe: m.sig.unsafety.is_some(),
-                            has_generics: impl_has_generics || !m.sig.generics.params.is_empty(),
+                            has_generics: impl_has_generics
+                                || has_non_lifetime_generics(&m.sig.generics),
                             sig: m.sig.clone(),
                             block: m.block.clone(),
                         });

@@ -14,6 +14,7 @@ pub mod isolate;
 pub mod probe;
 pub mod prove;
 pub mod report;
+mod slice_l4;
 
 use std::{
     collections::BTreeMap,
@@ -59,7 +60,7 @@ pub struct ScanArgs {
     pub jobs: usize,
 
     /// Maximum isolated functions packed into one Lean 4 verification batch.
-    #[arg(long, default_value_t = 12, value_name = "N")]
+    #[arg(long, default_value_t = 20, value_name = "N")]
     pub batch_size: usize,
 
     /// Primary stdout output format (`human` or `json`).
@@ -561,5 +562,106 @@ pub async fn io_call() -> usize { 0 }
         assert!(cex.contains_key(&by_name["FakeArena::reserve"].isolated_name));
         assert!(cex.contains_key(&by_name["FakeBuf::slice_owned"].isolated_name));
         assert!(!cex.contains_key(&by_name["splitmix64"].isolated_name));
+    }
+
+    #[test]
+    fn isolates_l4_effect_stripped_async_gpu_and_loops_without_vacuity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub struct TileParams {
+    pub n: u32,
+    pub s: u32,
+    pub eps: f32,
+}
+
+pub struct FakeBatch;
+impl FakeBatch {
+    pub fn set_buffer(&mut self, _idx: u32) -> Result<(), String> { Ok(()) }
+    pub fn dispatch(&mut self, _grid: (usize, usize, usize)) -> Result<(), String> { Ok(()) }
+}
+
+pub fn encode_tile(batch: &mut FakeBatch, params: TileParams) -> Result<(), String> {
+    batch.set_buffer(0)?;
+    let grid_x = ((params.n as usize) + 255) / 256;
+    batch.dispatch((grid_x, params.s as usize, 1))
+}
+
+pub async fn fetch_page(page: usize, per_page: usize) -> Result<usize, String> {
+    if per_page == 0 {
+        return Err("empty page".to_owned());
+    }
+    let offset = page * per_page;
+    Ok(offset)
+}
+
+pub struct View<'a> {
+    pub marker: &'a str,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl<'a> View<'a> {
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+}
+
+pub struct PureIoHandle {
+    pub name: String,
+}
+
+impl PureIoHandle {
+    pub fn close(&self) {
+        let _ = self.name.as_str();
+    }
+}
+
+pub unsafe fn raw_ptr_op(x: usize) -> usize {
+    x + 1
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let sysroot = resolve_host_rustc_sysroot().unwrap();
+        let rustc = sysroot.join("bin/rustc");
+        let rustc = if rustc.is_file() {
+            rustc
+        } else {
+            PathBuf::from("rustc")
+        };
+        let host_triple = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        let iso = isolate_repo(&census.files, &census.type_index, &rustc, host_triple);
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        // Lifetime-only `View<'a>::offset` is L1 (NOT excluded as generic_item!).
+        assert_eq!(by_name["View::offset"].tier, IsolationTier::L1FieldProjected);
+        // Side-effecting GPU encoder & async fn are isolated cleanly at L4.
+        assert_eq!(by_name["encode_tile"].tier, IsolationTier::L4EffectStripped);
+        assert_eq!(by_name["fetch_page"].tier, IsolationTier::L4EffectStripped);
+        // Anti-vacuity: pure IO glue & unsafe fn MUST NOT be isolated.
+        assert!(!by_name.contains_key("PureIoHandle::close"));
+        assert!(!by_name.contains_key("raw_ptr_op"));
+        // Single-exit Lean source must have zero early `return` tokens!
+        assert!(!by_name["fetch_page"].fn_source.contains("return "));
+
+        // Prober catches `page * per_page` overflow in async `fetch_page`!
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let empty_mir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let cex = probe_counterexamples(&refs, &empty_mir, &rustc);
+        assert!(cex.contains_key(&by_name["fetch_page"].isolated_name));
     }
 }

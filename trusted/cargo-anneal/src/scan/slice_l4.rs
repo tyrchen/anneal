@@ -1,0 +1,1688 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+// <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+// license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+// This file may not be copied, modified, or distributed except according to
+// those terms.
+
+//! Level-4 (`L4:effect_stripped`) statement-level scalar computation and
+//! validation slicer.
+//!
+//! For arbitrary real-world Rust functions (GPU kernel encoders, async HTTP
+//! handlers, config validators, protocol parsers, DB routines) that interleave
+//! external side effects with critical integer arithmetic and bounds guards,
+//! this pass cleanly strips pure side-effect statements while preserving:
+//! - every pure scalar `let` binding and assignment,
+//! - every scalar validation `if` guard (including early returns so downstream
+//!   arithmetic inherits caller/guard preconditions without false positives),
+//! - every pure scalar arithmetic argument passed into stripped external calls
+//!   (such as GPU dispatch grid dimensions and byte-size calculations),
+//! - `Option<Scalar>` `matches!`, `Atomic*` operations, `T::from` conversions,
+//!   and same-file pure helper inlining.
+//!
+//! Strict soundness & anti-vacuity bars:
+//! - Never slices `unsafe fn` or functions containing `unsafe` blocks.
+//! - Rejects any slice with zero scalar input parameters or zero meaningful
+//!   scalar arithmetic/guard operations (no vacuous `0u64` stubs).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use quote::quote;
+use syn::{BinOp, Expr, Pat, Stmt, visit::Visit};
+
+use super::{
+    discovery::{DiscoveredFunction, ScalarTy},
+    isolate::{
+        ExternalQueryProjection, InlinableHelper, IsolatedFunction, IsolatedParam, IsolationTier,
+        ResolvedContext, canonical_expr_key, extract_field_chain, humanize_expr_key,
+        match_checked_pred, match_checked_try, param_struct_ident, parse_matches_macro,
+        projected_field_ident, standard_external_query_return,
+    },
+};
+
+struct UnsafeDetector {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for UnsafeDetector {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.found {
+            return;
+        }
+        if matches!(expr, Expr::Unsafe(_)) {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+}
+
+fn contains_unsafe_block(block: &syn::Block) -> bool {
+    let mut det = UnsafeDetector { found: false };
+    det.visit_block(block);
+    det.found
+}
+
+/// Extract the root field chain of a zero-arg receiver method chain such as
+/// `self.model_dir.as_os_str()` -> `("self", ["model_dir"])`.
+fn extract_deep_receiver_root(expr: &Expr) -> Option<(String, Vec<String>)> {
+    if let Some(fc) = extract_field_chain(expr) {
+        return Some(fc);
+    }
+    if let Expr::MethodCall(mc) = expr
+        && mc.args.is_empty()
+    {
+        return extract_deep_receiver_root(&mc.receiver);
+    }
+    None
+}
+
+/// Check if an expression references any local variable, field, or external
+/// query (so we don't bother folding bare constants like `0` or `256` into
+/// `__slice_acc`).
+fn expr_is_nontrivial_scalar(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => false,
+        Expr::Unary(u) => expr_is_nontrivial_scalar(&u.expr),
+        Expr::Paren(p) => expr_is_nontrivial_scalar(&p.expr),
+        Expr::Group(g) => expr_is_nontrivial_scalar(&g.expr),
+        Expr::Cast(c) => expr_is_nontrivial_scalar(&c.expr),
+        _ => true,
+    }
+}
+
+struct OuterMutDetector<'a> {
+    outer: &'a BTreeMap<String, Option<ScalarTy>>,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for OuterMutDetector<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.found {
+            return;
+        }
+        match expr {
+            Expr::Assign(a) => {
+                if let Some((root, _)) = extract_field_chain(&a.left)
+                    && (root == "self" || self.outer.contains_key(&root))
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            Expr::Binary(b) if is_compound_assign(&b.op) => {
+                if let Some((root, _)) = extract_field_chain(&b.left)
+                    && (root == "self" || self.outer.contains_key(&root))
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+}
+
+fn block_mutates_outer(block: &syn::Block, outer: &BTreeMap<String, Option<ScalarTy>>) -> bool {
+    let mut det = OuterMutDetector { outer, found: false };
+    det.visit_block(block);
+    det.found
+}
+
+fn parse_option_scalar_param(ty: &syn::Type, rctx: &ResolvedContext<'_>) -> Option<ScalarTy> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_none()
+        && let Some(seg) = tp.path.segments.last()
+        && seg.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+    {
+        return rctx.parse_scalar(inner);
+    }
+    None
+}
+
+/// Shared state collected during L4 slicing so Lean-mode and Probe-mode
+/// rewrites emit identical parameter lists and support declarations.
+struct L4State<'a> {
+    rctx: &'a ResolvedContext<'a>,
+    impl_type: Option<&'a str>,
+    inlinable_helpers: &'a BTreeMap<String, InlinableHelper>,
+    struct_params: BTreeMap<String, String>,
+    opaque_params: BTreeSet<String>,
+    /// `Option<Scalar>` parameters (`param_name -> inner ScalarTy`).
+    opt_scalar_params: BTreeMap<String, ScalarTy>,
+    /// Currently in-scope pure scalar variables (name -> known ScalarTy if any).
+    scalar_locals: BTreeMap<String, Option<ScalarTy>>,
+    /// `Option<Scalar>` parameters or fields projected to `(is_some_ident, val_ident, ty)`.
+    opt_scalar_proj: BTreeMap<String, (String, String, String, ScalarTy)>,
+    /// Projected field chains `(root, chain) -> ScalarTy`.
+    projected_fields: BTreeMap<(String, Vec<String>), ScalarTy>,
+    /// Projected external scalar queries `canonical_key -> ExternalQueryProjection`.
+    ext_queries: BTreeMap<String, ExternalQueryProjection>,
+    /// External scalar `let x: ScalarTy = ext_call()` projections.
+    ext_let_bindings: Vec<(String, String, ScalarTy)>,
+    used_unit_enums: BTreeSet<String>,
+    used_assoc_consts: BTreeSet<String>,
+    used_inlined_helpers: BTreeSet<String>,
+    used_self_enum: bool,
+    meaningful_ops: usize,
+    kept_stmt_count: usize,
+    is_async: bool,
+    has_stripped_effects: bool,
+}
+
+impl<'a> L4State<'a> {
+    fn root_type_name(&self, root: &str) -> Option<&str> {
+        if root == "self" {
+            self.impl_type
+        } else {
+            self.struct_params.get(root).map(String::as_str)
+        }
+    }
+
+    fn record_ext_query(&mut self, key: String, display: String, ty: ScalarTy) -> String {
+        if let Some(existing) = self.ext_queries.get(&key) {
+            return existing.param_name.clone();
+        }
+        let idx = self.ext_queries.len();
+        let pname = format!("__ext_{idx}");
+        self.ext_queries.insert(
+            key,
+            ExternalQueryProjection {
+                param_name: pname.clone(),
+                display_name: display,
+                ty,
+            },
+        );
+        pname
+    }
+
+    fn record_opt_scalar(
+        &mut self,
+        key: String,
+        display: String,
+        ty: ScalarTy,
+    ) -> (String, String) {
+        if let Some((some_p, val_p, _, _)) = self.opt_scalar_proj.get(&key) {
+            return (some_p.clone(), val_p.clone());
+        }
+        let idx = self.opt_scalar_proj.len();
+        let some_p = format!("__opt_{idx}_some");
+        let val_p = format!("__opt_{idx}_val");
+        self.opt_scalar_proj
+            .insert(key, (some_p.clone(), val_p.clone(), display, ty));
+        (some_p, val_p)
+    }
+
+    fn resolve_opt_scalar_expr(&self, expr: &Expr) -> Option<(String, String, ScalarTy)> {
+        if let Expr::Path(ep) = expr
+            && ep.qself.is_none()
+            && ep.path.segments.len() == 1
+        {
+            let name = ep.path.segments[0].ident.to_string();
+            if let Some(&inner_ty) = self.opt_scalar_params.get(&name) {
+                return Some((name.clone(), name, inner_ty));
+            }
+        }
+        if let Some((root, chain)) = extract_field_chain(expr)
+            && chain.len() == 1
+            && let Some(root_ty) = self.root_type_name(&root)
+            && let Some(smap) = self.rctx.struct_map(root_ty)
+            && let Some(&inner_ty) = smap.option_scalar_fields.get(&chain[0])
+        {
+            let key = format!("{root}.{}", chain[0]);
+            return Some((key.clone(), key, inner_ty));
+        }
+        None
+    }
+
+    fn resolve_atomic_field(&self, expr: &Expr) -> Option<(String, String, ScalarTy)> {
+        if let Some((root, chain)) = extract_field_chain(expr)
+            && chain.len() == 1
+            && let Some(root_ty) = self.root_type_name(&root)
+            && let Some(smap) = self.rctx.struct_map(root_ty)
+            && let Some(&atomic_ty) = smap.atomic_fields.get(&chain[0])
+        {
+            let key = format!("{root}.{}", chain[0]);
+            return Some((key.clone(), key, atomic_ty));
+        }
+        None
+    }
+
+    /// Try to translate `expr` into a pair `(lean_expr, probe_expr)` of pure
+    /// scalar expressions. Returns `None` if `expr` depends on unprojected
+    /// non-scalar values or side effects.
+    fn slice_expr(&mut self, expr: &Expr) -> Option<(Expr, Expr)> {
+        match expr {
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(_) | syn::Lit::Bool(_) => Some((expr.clone(), expr.clone())),
+                _ => None,
+            },
+            Expr::Paren(p) => {
+                let (l, pr) = self.slice_expr(&p.expr)?;
+                Some((syn::parse_quote!((#l)), syn::parse_quote!((#pr))))
+            }
+            Expr::Group(g) => self.slice_expr(&g.expr),
+            Expr::Unary(u) => {
+                if !matches!(u.op, syn::UnOp::Not(_) | syn::UnOp::Neg(_)) {
+                    return None;
+                }
+                let (l, pr) = self.slice_expr(&u.expr)?;
+                let op = u.op;
+                if matches!(op, syn::UnOp::Neg(_)) {
+                    self.meaningful_ops += 1;
+                }
+                Some((syn::parse_quote!(#op #l), syn::parse_quote!(#op #pr)))
+            }
+            Expr::Binary(b) => {
+                let (ll, pl) = self.slice_expr(&b.left)?;
+                let (lr, pr) = self.slice_expr(&b.right)?;
+                let op = b.op;
+                if matches!(
+                    op,
+                    BinOp::Add(_)
+                        | BinOp::Sub(_)
+                        | BinOp::Mul(_)
+                        | BinOp::Div(_)
+                        | BinOp::Rem(_)
+                        | BinOp::BitXor(_)
+                        | BinOp::BitAnd(_)
+                        | BinOp::BitOr(_)
+                        | BinOp::Shl(_)
+                        | BinOp::Shr(_)
+                ) {
+                    self.meaningful_ops += 1;
+                }
+                Some((
+                    syn::parse_quote!((#ll #op #lr)),
+                    syn::parse_quote!((#pl #op #pr)),
+                ))
+            }
+            Expr::Cast(c) => {
+                let ty = self.rctx.parse_scalar(&c.ty)?;
+                let (l, pr) = self.slice_expr(&c.expr)?;
+                let ty_ident = syn::Ident::new(ty.rust_str(), proc_macro2::Span::call_site());
+                Some((
+                    syn::parse_quote!(((#l) as #ty_ident)),
+                    syn::parse_quote!(((#pr) as #ty_ident)),
+                ))
+            }
+            Expr::Path(ep) => {
+                if ep.qself.is_some() {
+                    return None;
+                }
+                if ep.path.is_ident("self") {
+                    if self.impl_type.is_some_and(|t| self.rctx.is_unit_enum(t)) {
+                        self.used_self_enum = true;
+                        let e: Expr = syn::parse_quote!(__self_enum);
+                        return Some((e.clone(), e));
+                    }
+                    return None;
+                }
+                if ep.path.segments.len() == 1 {
+                    let name = ep.path.segments[0].ident.to_string();
+                    if self.scalar_locals.contains_key(&name)
+                        || self.rctx.all_consts().iter().any(|c| c.name == name)
+                    {
+                        return Some((expr.clone(), expr.clone()));
+                    }
+                    return None;
+                }
+                if ep.path.segments.len() == 2 {
+                    let first = ep.path.segments[0].ident.to_string();
+                    let second = ep.path.segments[1].ident.to_string();
+                    // Primitive numeric associated constants like `usize::MAX`, `i32::MIN`.
+                    if ScalarTy::from_ident(&first).is_some()
+                        && matches!(second.as_str(), "MIN" | "MAX" | "BITS")
+                    {
+                        return Some((expr.clone(), expr.clone()));
+                    }
+                    let resolved_enum = if first == "Self" {
+                        self.impl_type.filter(|t| self.rctx.is_unit_enum(t))
+                    } else if self.rctx.is_unit_enum(&first) {
+                        Some(first.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(ename) = resolved_enum {
+                        self.used_unit_enums.insert(ename.to_owned());
+                        let ident = syn::Ident::new(
+                            &format!("__ANNEAL_ENUM_{ename}_{second}"),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let e: Expr = syn::parse_quote!(#ident);
+                        return Some((e.clone(), e));
+                    }
+                    let resolved_owner = if first == "Self" {
+                        self.impl_type
+                    } else if self.rctx.struct_map(&first).is_some() {
+                        Some(first.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(owner) = resolved_owner
+                        && self
+                            .rctx
+                            .struct_map(owner)
+                            .is_some_and(|s| s.assoc_consts.iter().any(|c| c.name == second))
+                    {
+                        self.used_assoc_consts.insert(format!("{owner}::{second}"));
+                        let ident = syn::Ident::new(
+                            &format!("__ANNEAL_ASSOC_{owner}_{second}"),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let e: Expr = syn::parse_quote!(#ident);
+                        return Some((e.clone(), e));
+                    }
+                }
+                None
+            }
+            Expr::Field(_) => {
+                let (root, chain) = extract_field_chain(expr)?;
+                if chain.is_empty() {
+                    return None;
+                }
+                let root_ty = self.root_type_name(&root)?;
+                let st = self.rctx.resolve_field_chain(root_ty, &chain)?;
+                let pname = projected_field_ident(&root, &chain);
+                self.projected_fields.insert((root, chain), st);
+                let ident = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                let e: Expr = syn::parse_quote!(#ident);
+                Some((e.clone(), e))
+            }
+            Expr::Macro(m) => {
+                let mname = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if mname != "matches" {
+                    return None;
+                }
+                let (target, pat) = parse_matches_macro(&m.mac)?;
+                // Special case: `matches!(self.opt_field, Some(0))` or `Some(v)`
+                if let Some((okey, odisp, inner_ty)) = self.resolve_opt_scalar_expr(&target) {
+                    if let Pat::TupleStruct(pts) = &pat
+                        && pts.path.is_ident("Some")
+                        && pts.elems.len() == 1
+                        && let Pat::Lit(pl) = &pts.elems[0]
+                    {
+                        let (some_p, val_p) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let val_id = syn::Ident::new(&val_p, proc_macro2::Span::call_site());
+                        self.meaningful_ops += 1;
+                        let e: Expr = syn::parse_quote!((#some_id && #val_id == #pl));
+                        return Some((e.clone(), e));
+                    }
+                    if let Pat::Path(pp) = &pat
+                        && pp.path.is_ident("None")
+                    {
+                        let (some_p, _) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let e: Expr = syn::parse_quote!((!#some_id));
+                        return Some((e.clone(), e));
+                    }
+                }
+                let (lt, pt) = self.slice_expr(&target)?;
+                let rewritten_pat = self.rewrite_enum_pat(&pat)?;
+                self.meaningful_ops += 1;
+                Some((
+                    syn::parse_quote!(match #lt { #rewritten_pat => true, _ => false }),
+                    syn::parse_quote!(match #pt { #rewritten_pat => true, _ => false }),
+                ))
+            }
+            Expr::Call(call) => {
+                let Expr::Path(ep) = call.func.as_ref() else {
+                    return None;
+                };
+                if ep.qself.is_some() {
+                    return None;
+                }
+                let segs: Vec<String> = ep
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                // 1. Scalar conversions: `u32::from(x)`, `usize::from(x)`, etc.
+                if segs.len() == 2
+                    && segs[1] == "from"
+                    && call.args.len() == 1
+                    && let Some(target_ty) = ScalarTy::from_ident(&segs[0])
+                {
+                    let (la, pa) = self.slice_expr(&call.args[0])?;
+                    let ty_id =
+                        syn::Ident::new(target_ty.rust_str(), proc_macro2::Span::call_site());
+                    return Some((
+                        syn::parse_quote!(((#la) as #ty_id)),
+                        syn::parse_quote!(((#pa) as #ty_id)),
+                    ));
+                }
+                // 2. Same-file pure helper AST inlining (`align_up(a, b)`, `Self::foo(...)`).
+                let helper_key = if segs.len() == 1 {
+                    Some(segs[0].clone())
+                } else if segs.len() == 2 && segs[0] == "Self" {
+                    self.impl_type.map(|t| format!("{t}::{}", segs[1]))
+                } else if segs.len() == 2 {
+                    Some(format!("{}::{}", segs[0], segs[1]))
+                } else {
+                    None
+                };
+                if let Some(hk) = helper_key
+                    && let Some(helper) = self.inlinable_helpers.get(&hk).cloned()
+                    && helper.params.len() == call.args.len()
+                {
+                    let mut lean_stmts: Vec<Stmt> = Vec::new();
+                    let mut probe_stmts: Vec<Stmt> = Vec::new();
+                    for (pname, arg) in helper.params.iter().zip(call.args.iter()) {
+                        let (la, pa) = self.slice_expr(arg)?;
+                        let pid = syn::Ident::new(pname, proc_macro2::Span::call_site());
+                        lean_stmts.push(syn::parse_quote!(let #pid = #la;));
+                        probe_stmts.push(syn::parse_quote!(let #pid = #pa;));
+                    }
+                    // Recursively slice the inlined helper body with its params in scope.
+                    let saved_locals = self.scalar_locals.clone();
+                    for pname in &helper.params {
+                        self.scalar_locals.insert(pname.clone(), None);
+                    }
+                    let tail = match helper.block.stmts.last() {
+                        Some(Stmt::Expr(e, None)) if helper.block.stmts.len() == 1 => {
+                            self.slice_expr(e)
+                        }
+                        _ => None,
+                    };
+                    self.scalar_locals = saved_locals;
+                    if let Some((lb, pb)) = tail {
+                        self.used_inlined_helpers.insert(hk);
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ #(#lean_stmts)* #lb }),
+                            syn::parse_quote!({ #(#probe_stmts)* #pb }),
+                        ));
+                    }
+                }
+                None
+            }
+            Expr::Try(t) => {
+                // 1. `a.checked_{add,sub}(b)[.ok_or[_else](...)]?`
+                if let Some(super::isolate::CheckedPattern::TryChecked { op, lhs, rhs }) =
+                    match_checked_try(expr)
+                {
+                    let (ll, pl) = self.slice_expr(lhs)?;
+                    let (lr, pr) = self.slice_expr(rhs)?;
+                    self.meaningful_ops += 1;
+                    let lean_e: Expr = if op == "checked_add" {
+                        syn::parse_quote! {{
+                            let __ca = #ll;
+                            let __cb = #lr;
+                            let __cr = __ca + __cb;
+                            if __cr < __ca { return __slice_acc; }
+                            __cr
+                        }}
+                    } else {
+                        syn::parse_quote! {{
+                            let __ca = #ll;
+                            let __cb = #lr;
+                            if __ca < __cb { return __slice_acc; }
+                            __ca - __cb
+                        }}
+                    };
+                    let op_id = syn::Ident::new(op, proc_macro2::Span::call_site());
+                    let probe_e: Expr = syn::parse_quote! {
+                        match (#pl).#op_id(#pr) {
+                            ::core::option::Option::Some(__v) => __v,
+                            ::core::option::Option::None => return __slice_acc,
+                        }
+                    };
+                    return Some((lean_e, probe_e));
+                }
+                // 2. `u32::try_from(e)?` / `usize::try_from(e)?`
+                if let Expr::Call(call) = t.expr.as_ref()
+                    && let Expr::Path(ep) = call.func.as_ref()
+                    && ep.qself.is_none()
+                    && ep.path.segments.len() == 2
+                    && ep.path.segments[1].ident == "try_from"
+                    && call.args.len() == 1
+                    && let Some(target_ty) =
+                        ScalarTy::from_ident(&ep.path.segments[0].ident.to_string())
+                {
+                    let (la, pa) = self.slice_expr(&call.args[0])?;
+                    let ty_id =
+                        syn::Ident::new(target_ty.rust_str(), proc_macro2::Span::call_site());
+                    return Some((
+                        syn::parse_quote!(((#la) as #ty_id)),
+                        syn::parse_quote!(((#pa) as #ty_id)),
+                    ));
+                }
+                None
+            }
+            Expr::MethodCall(mc) => {
+                // 1. `a.checked_{add,sub}(b).is_none_or(|v| cond)` / `is_some_and`
+                if let Some(super::isolate::CheckedPattern::PredChecked {
+                    op,
+                    lhs,
+                    rhs,
+                    pred_kind,
+                    binding,
+                    body,
+                }) = match_checked_pred(expr)
+                {
+                    let (ll, pl) = self.slice_expr(lhs)?;
+                    let (lr, pr) = self.slice_expr(rhs)?;
+                    let had = self.scalar_locals.contains_key(&binding);
+                    self.scalar_locals.insert(binding.clone(), None);
+                    let res = self.slice_expr(body);
+                    if !had {
+                        self.scalar_locals.remove(&binding);
+                    }
+                    let (lb, pb) = res?;
+                    let bind_id = syn::Ident::new(&binding, proc_macro2::Span::call_site());
+                    self.meaningful_ops += 1;
+                    let none_val: Expr = if pred_kind == "is_none_or" {
+                        syn::parse_quote!(true)
+                    } else {
+                        syn::parse_quote!(false)
+                    };
+                    let lean_e: Expr = if op == "checked_add" {
+                        syn::parse_quote! {{
+                            let __ca = #ll;
+                            let __cb = #lr;
+                            let #bind_id = __ca + __cb;
+                            if #bind_id < __ca { #none_val } else { #lb }
+                        }}
+                    } else {
+                        syn::parse_quote! {{
+                            let __ca = #ll;
+                            let __cb = #lr;
+                            if __ca < __cb {
+                                #none_val
+                            } else {
+                                let #bind_id = __ca - __cb;
+                                #lb
+                            }
+                        }}
+                    };
+                    let op_id = syn::Ident::new(op, proc_macro2::Span::call_site());
+                    let pred_id = syn::Ident::new(pred_kind, proc_macro2::Span::call_site());
+                    let probe_e: Expr =
+                        syn::parse_quote!((#pl).#op_id(#pr).#pred_id(|#bind_id| #pb));
+                    return Some((lean_e, probe_e));
+                }
+
+                let mname = mc.method.to_string();
+
+                // 2. Atomic field methods: `.load(...)`, `.fetch_add(v, ...)`, `.fetch_sub(v, ...)`
+                if let Some((akey, adisp, aty)) = self.resolve_atomic_field(&mc.receiver) {
+                    match mname.as_str() {
+                        "load" => {
+                            let pname = self.record_ext_query(
+                                format!("{akey}.load()"),
+                                format!("{adisp}.load()"),
+                                aty,
+                            );
+                            let id = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                            let e: Expr = syn::parse_quote!(#id);
+                            return Some((e.clone(), e));
+                        }
+                        "fetch_add" | "fetch_sub" if !mc.args.is_empty() => {
+                            let (lv, pv) = self.slice_expr(&mc.args[0])?;
+                            let pname = self.record_ext_query(
+                                format!("{akey}.load()"),
+                                format!("{adisp}.load()"),
+                                aty,
+                            );
+                            let id = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                            self.meaningful_ops += 1;
+                            if mname == "fetch_add" {
+                                return Some((
+                                    syn::parse_quote!((#id + #lv)),
+                                    syn::parse_quote!((#id).wrapping_add(#pv)),
+                                ));
+                            }
+                            return Some((
+                                syn::parse_quote!((#id - #lv)),
+                                syn::parse_quote!((#id).wrapping_sub(#pv)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 3. `T::try_from(e).unwrap_or(d)`
+                if mname == "unwrap_or"
+                    && mc.args.len() == 1
+                    && let Expr::Call(call) = mc.receiver.as_ref()
+                    && let Expr::Path(ep) = call.func.as_ref()
+                    && ep.qself.is_none()
+                    && ep.path.segments.len() == 2
+                    && ep.path.segments[1].ident == "try_from"
+                    && call.args.len() == 1
+                    && let Some(target_ty) =
+                        ScalarTy::from_ident(&ep.path.segments[0].ident.to_string())
+                {
+                    let (la, pa) = self.slice_expr(&call.args[0])?;
+                    let ty_id =
+                        syn::Ident::new(target_ty.rust_str(), proc_macro2::Span::call_site());
+                    return Some((
+                        syn::parse_quote!(((#la) as #ty_id)),
+                        syn::parse_quote!(((#pa) as #ty_id)),
+                    ));
+                }
+
+                // 3b. `Option<Scalar>` methods: `.unwrap_or(default)`, `.is_some()`, `.is_none()`
+                if let Some((okey, odisp, inner_ty)) = self.resolve_opt_scalar_expr(&mc.receiver) {
+                    if mname == "unwrap_or" && mc.args.len() == 1 {
+                        let (ld, pd) = self.slice_expr(&mc.args[0])?;
+                        let (some_p, val_p) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let val_id = syn::Ident::new(&val_p, proc_macro2::Span::call_site());
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!(if #some_id { #val_id } else { #ld }),
+                            syn::parse_quote!(if #some_id { #val_id } else { #pd }),
+                        ));
+                    }
+                    if mname == "is_some" && mc.args.is_empty() {
+                        let (some_p, _) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let e: Expr = syn::parse_quote!(#some_id);
+                        return Some((e.clone(), e));
+                    }
+                    if mname == "is_none" && mc.args.is_empty() {
+                        let (some_p, _) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let e: Expr = syn::parse_quote!((!#some_id));
+                        return Some((e.clone(), e));
+                    }
+                }
+
+                // 4. External scalar query on non-scalar field/param (including chained
+                //    zero-arg calls like `self.model_dir.as_os_str().is_empty()`).
+                if let Some((root, chain)) = extract_deep_receiver_root(&mc.receiver) {
+                    let is_known_root = root == "self"
+                        || self.struct_params.contains_key(&root)
+                        || self.opaque_params.contains(&root);
+                    let is_scalar_field = self
+                        .root_type_name(&root)
+                        .is_some_and(|rt| {
+                            !chain.is_empty() && self.rctx.resolve_field_chain(rt, &chain).is_some()
+                        });
+                    if is_known_root && !is_scalar_field {
+                        // Workspace-wide inherent scalar method return type
+                        if let Some(root_ty) = self.root_type_name(&root)
+                            && let Some(recv_ty) = if chain.is_empty() {
+                                Some(root_ty)
+                            } else {
+                                self.rctx.resolve_chain_type_name(root_ty, &chain)
+                            }
+                            && mc.args.is_empty()
+                            && let Some(ret_ty) = self.rctx.method_return(recv_ty, &mname)
+                        {
+                            let pname = self.record_ext_query(
+                                canonical_expr_key(expr),
+                                humanize_expr_key(expr),
+                                ret_ty,
+                            );
+                            let id = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                            let e: Expr = syn::parse_quote!(#id);
+                            return Some((e.clone(), e));
+                        }
+                        if let Some(ret_ty) = standard_external_query_return(&mname, mc.args.len())
+                        {
+                            let pname = self.record_ext_query(
+                                canonical_expr_key(expr),
+                                humanize_expr_key(expr),
+                                ret_ty,
+                            );
+                            let id = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                            let e: Expr = syn::parse_quote!(#id);
+                            return Some((e.clone(), e));
+                        }
+                    }
+                }
+
+                // 5. Pure scalar methods on sliceable scalar receivers
+                let (lr, pr) = self.slice_expr(&mc.receiver)?;
+                match (mname.as_str(), mc.args.len()) {
+                    ("wrapping_add", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!(((#lr) + (#la))),
+                            syn::parse_quote!((#pr).wrapping_add(#pa)),
+                        ))
+                    }
+                    ("wrapping_sub", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!(((#lr) - (#la))),
+                            syn::parse_quote!((#pr).wrapping_sub(#pa)),
+                        ))
+                    }
+                    ("wrapping_mul", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!(((#lr) * (#la))),
+                            syn::parse_quote!((#pr).wrapping_mul(#pa)),
+                        ))
+                    }
+                    ("max", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __a = #lr; let __b = #la; if __a > __b { __a } else { __b } }),
+                            syn::parse_quote!((#pr).max(#pa)),
+                        ))
+                    }
+                    ("min", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __a = #lr; let __b = #la; if __a < __b { __a } else { __b } }),
+                            syn::parse_quote!((#pr).min(#pa)),
+                        ))
+                    }
+                    ("clamp", 2) => {
+                        let (llo, plo) = self.slice_expr(&mc.args[0])?;
+                        let (lhi, phi) = self.slice_expr(&mc.args[1])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __x = #lr; let __lo = #llo; let __hi = #lhi; if __x < __lo { __lo } else if __x > __hi { __hi } else { __x } }),
+                            syn::parse_quote!((#pr).clamp(#plo, #phi)),
+                        ))
+                    }
+                    ("is_multiple_of", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __x = #lr; let __k = #la; if __k == 0 { __x == 0 } else { __x % __k == 0 } }),
+                            syn::parse_quote!((#pr).is_multiple_of(#pa)),
+                        ))
+                    }
+                    ("div_ceil", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __a = #lr; let __b = #la; (__a / __b) + (if __a % __b != 0 { 1 } else { 0 }) }),
+                            syn::parse_quote!((#pr).div_ceil(#pa)),
+                        ))
+                    }
+                    ("saturating_sub", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({ let __a = #lr; let __b = #la; if __a > __b { __a - __b } else { 0 } }),
+                            syn::parse_quote!((#pr).saturating_sub(#pa)),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::If(eif) => {
+                let (lc, pc) = self.slice_expr(&eif.cond)?;
+                let (_, else_expr) = eif.else_branch.as_ref()?;
+                let (lt, pt) = match eif.then_branch.stmts.last() {
+                    Some(Stmt::Expr(e, None)) if eif.then_branch.stmts.len() == 1 => {
+                        self.slice_expr(e)?
+                    }
+                    _ => return None,
+                };
+                let (le, pe) = match else_expr.as_ref() {
+                    Expr::Block(eb) => match eb.block.stmts.last() {
+                        Some(Stmt::Expr(e, None)) if eb.block.stmts.len() == 1 => {
+                            self.slice_expr(e)?
+                        }
+                        _ => return None,
+                    },
+                    other => self.slice_expr(other)?,
+                };
+                self.meaningful_ops += 1;
+                Some((
+                    syn::parse_quote!(if #lc { #lt } else { #le }),
+                    syn::parse_quote!(if #pc { #pt } else { #pe }),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn rewrite_enum_pat(&mut self, pat: &Pat) -> Option<Pat> {
+        match pat {
+            Pat::Lit(_) | Pat::Wild(_) => Some(pat.clone()),
+            Pat::Or(po) => {
+                let mut cases = syn::punctuated::Punctuated::new();
+                for c in &po.cases {
+                    cases.push(self.rewrite_enum_pat(c)?);
+                }
+                Some(Pat::Or(syn::PatOr {
+                    attrs: Vec::new(),
+                    leading_vert: None,
+                    cases,
+                }))
+            }
+            Pat::Path(pp) if pp.qself.is_none() && pp.path.segments.len() == 2 => {
+                let first = pp.path.segments[0].ident.to_string();
+                let second = pp.path.segments[1].ident.to_string();
+                let resolved_enum = if first == "Self" {
+                    self.impl_type.filter(|t| self.rctx.is_unit_enum(t))
+                } else if self.rctx.is_unit_enum(&first) {
+                    Some(first.as_str())
+                } else {
+                    None
+                };
+                let ename = resolved_enum?;
+                self.used_unit_enums.insert(ename.to_owned());
+                let ident = syn::Ident::new(
+                    &format!("__ANNEAL_ENUM_{ename}_{second}"),
+                    proc_macro2::Span::call_site(),
+                );
+                Some(syn::parse_quote!(#ident))
+            }
+            _ => None,
+        }
+    }
+
+    /// Harvest pure scalar sub-arguments from a stripped external call/struct/
+    /// tuple expression and fold them into `__slice_acc` so arithmetic inside
+    /// GPU dispatches, buffer slices, and allocations remains live in MIR.
+    fn harvest_scalar_args(
+        &mut self,
+        expr: &Expr,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        match expr {
+            Expr::Try(t) => self.harvest_scalar_args(&t.expr, lean_out, probe_out),
+            Expr::Await(a) => self.harvest_scalar_args(&a.base, lean_out, probe_out),
+            Expr::Reference(r) => self.harvest_scalar_args(&r.expr, lean_out, probe_out),
+            Expr::Paren(p) => self.harvest_scalar_args(&p.expr, lean_out, probe_out),
+            Expr::Tuple(tup) => {
+                for elem in &tup.elems {
+                    self.harvest_one_arg(elem, lean_out, probe_out);
+                }
+            }
+            Expr::Struct(es) => {
+                for field in &es.fields {
+                    self.harvest_one_arg(&field.expr, lean_out, probe_out);
+                }
+            }
+            Expr::Call(call) => {
+                // Skip Err(...) payload completely — it is error formatting noise.
+                if let Expr::Path(ep) = call.func.as_ref()
+                    && ep
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "Err")
+                {
+                    return;
+                }
+                for arg in &call.args {
+                    self.harvest_one_arg(arg, lean_out, probe_out);
+                }
+            }
+            Expr::MethodCall(mc) => {
+                // Handle `self.atomic.store(val, Ordering)` / `.fetch_add(val, Ordering)`
+                if let Some((la, pa)) = self.slice_expr(expr) {
+                    lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
+                    probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+                    self.kept_stmt_count += 1;
+                    return;
+                }
+                for arg in &mc.args {
+                    self.harvest_one_arg(arg, lean_out, probe_out);
+                }
+            }
+            _ => {
+                if expr_is_nontrivial_scalar(expr)
+                    && let Some((la, pa)) = self.slice_expr(expr)
+                {
+                    lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
+                    probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+                    self.kept_stmt_count += 1;
+                }
+            }
+        }
+    }
+
+    fn harvest_one_arg(
+        &mut self,
+        arg: &Expr,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        if expr_is_nontrivial_scalar(arg)
+            && let Some((la, pa)) = self.slice_expr(arg)
+        {
+            lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
+            probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+            self.kept_stmt_count += 1;
+            return;
+        }
+        // Recurse into composite arguments like `(params.d as usize, params.s as usize, 1)`
+        // or `&ArgmaxParams { s, v: vocab, use_vocab_map }`.
+        match arg {
+            Expr::Tuple(_) | Expr::Struct(_) | Expr::Reference(_) | Expr::Call(_) | Expr::MethodCall(_) | Expr::Try(_) => {
+                self.harvest_scalar_args(arg, lean_out, probe_out);
+            }
+            _ => {}
+        }
+    }
+
+    fn slice_block(
+        &mut self,
+        block: &syn::Block,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        for stmt in &block.stmts {
+            self.slice_stmt(stmt, lean_out, probe_out);
+        }
+    }
+
+    fn slice_stmt(
+        &mut self,
+        stmt: &Stmt,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        match stmt {
+            Stmt::Local(local) => {
+                let Some(init) = &local.init else {
+                    return;
+                };
+                // Extract simple variable name & optional scalar type annotation.
+                let (ident_opt, is_mut, annotated_ty) = match &local.pat {
+                    Pat::Ident(pi) => (Some(pi.ident.clone()), pi.mutability.is_some(), None),
+                    Pat::Type(pt) => match pt.pat.as_ref() {
+                        Pat::Ident(pi) => (
+                            Some(pi.ident.clone()),
+                            pi.mutability.is_some(),
+                            self.rctx.parse_scalar(&pt.ty),
+                        ),
+                        _ => (None, false, None),
+                    },
+                    _ => (None, false, None),
+                };
+
+                // If there is a `let ... else { return ...; }` diverge branch, skip binding
+                // cleanly (harvesting any scalar args in init).
+                if init.diverge.is_some() {
+                    self.has_stripped_effects = true;
+                    self.harvest_scalar_args(&init.expr, lean_out, probe_out);
+                    return;
+                }
+
+                if let Some(ident) = ident_opt {
+                    let vname = ident.to_string();
+                    // Hoist `let x = a.checked_{add,sub}(b)[.ok_or[_else](...)]?;` into a
+                    // flat early-return statement so `eliminate_early_returns_l4` converts
+                    // it to a single-exit `if-else` DAG that Lean `AutoProve` discharges!
+                    if let Some(super::isolate::CheckedPattern::TryChecked { op, lhs, rhs }) =
+                        match_checked_try(&init.expr)
+                        && let (Some((ll, pl)), Some((lr, pr))) =
+                            (self.slice_expr(lhs), self.slice_expr(rhs))
+                    {
+                        self.meaningful_ops += 1;
+                        self.kept_stmt_count += 1;
+                        self.scalar_locals.insert(vname, annotated_ty);
+                        let ca_id = syn::Ident::new(
+                            &format!("__ca_{}", self.kept_stmt_count),
+                            proc_macro2::Span::call_site(),
+                        );
+                        let cb_id = syn::Ident::new(
+                            &format!("__cb_{}", self.kept_stmt_count),
+                            proc_macro2::Span::call_site(),
+                        );
+                        lean_out.push(syn::parse_quote!(let #ca_id = #ll;));
+                        lean_out.push(syn::parse_quote!(let #cb_id = #lr;));
+                        if op == "checked_add" {
+                            let cr_id = syn::Ident::new(
+                                &format!("__cr_{}", self.kept_stmt_count),
+                                proc_macro2::Span::call_site(),
+                            );
+                            lean_out.push(syn::parse_quote!(let #cr_id = #ca_id + #cb_id;));
+                            lean_out.push(syn::parse_quote!(if #cr_id < #ca_id { return __slice_acc; }));
+                            if is_mut {
+                                lean_out.push(syn::parse_quote!(let mut #ident = #cr_id;));
+                            } else {
+                                lean_out.push(syn::parse_quote!(let #ident = #cr_id;));
+                            }
+                        } else {
+                            lean_out.push(syn::parse_quote!(if #ca_id < #cb_id { return __slice_acc; }));
+                            if is_mut {
+                                lean_out.push(syn::parse_quote!(let mut #ident = #ca_id - #cb_id;));
+                            } else {
+                                lean_out.push(syn::parse_quote!(let #ident = #ca_id - #cb_id;));
+                            }
+                        }
+                        let op_id = syn::Ident::new(op, proc_macro2::Span::call_site());
+                        if is_mut {
+                            probe_out.push(syn::parse_quote! {
+                                let mut #ident = match (#pl).#op_id(#pr) {
+                                    ::core::option::Option::Some(__v) => __v,
+                                    ::core::option::Option::None => return __slice_acc,
+                                };
+                            });
+                        } else {
+                            probe_out.push(syn::parse_quote! {
+                                let #ident = match (#pl).#op_id(#pr) {
+                                    ::core::option::Option::Some(__v) => __v,
+                                    ::core::option::Option::None => return __slice_acc,
+                                };
+                            });
+                        }
+                        lean_out
+                            .push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#ident) as u64);));
+                        probe_out
+                            .push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#ident) as u64);));
+                        return;
+                    }
+                    if let Some((le, pe)) = self.slice_expr(&init.expr) {
+                        self.scalar_locals.insert(vname, annotated_ty);
+                        self.kept_stmt_count += 1;
+                        if let Some(ty) = annotated_ty {
+                            let ty_id =
+                                syn::Ident::new(ty.rust_str(), proc_macro2::Span::call_site());
+                            if is_mut {
+                                lean_out.push(syn::parse_quote!(let mut #ident: #ty_id = #le;));
+                                probe_out.push(syn::parse_quote!(let mut #ident: #ty_id = #pe;));
+                            } else {
+                                lean_out.push(syn::parse_quote!(let #ident: #ty_id = #le;));
+                                probe_out.push(syn::parse_quote!(let #ident: #ty_id = #pe;));
+                            }
+                        } else if is_mut {
+                            lean_out.push(syn::parse_quote!(let mut #ident = #le;));
+                            probe_out.push(syn::parse_quote!(let mut #ident = #pe;));
+                        } else {
+                            lean_out.push(syn::parse_quote!(let #ident = #le;));
+                            probe_out.push(syn::parse_quote!(let #ident = #pe;));
+                        }
+                        // Fold pure local into accumulator so dead-code/unused warnings never lose MIR!
+                        lean_out
+                            .push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#ident) as u64);));
+                        probe_out
+                            .push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#ident) as u64);));
+                        return;
+                    }
+                    // Not directly sliceable: harvest any pure scalar args first!
+                    self.has_stripped_effects = true;
+                    self.harvest_scalar_args(&init.expr, lean_out, probe_out);
+                    // If the binding had an explicit scalar type annotation (`let n: usize = ext()?;`),
+                    // project it to a symbolic scalar parameter so downstream arithmetic is checked!
+                    if let Some(ty) = annotated_ty {
+                        let idx = self.ext_let_bindings.len();
+                        let pname = format!("__ext_let_{idx}");
+                        self.ext_let_bindings.push((pname.clone(), vname.clone(), ty));
+                        self.scalar_locals.insert(vname, Some(ty));
+                        let pid = syn::Ident::new(&pname, proc_macro2::Span::call_site());
+                        if is_mut {
+                            lean_out.push(syn::parse_quote!(let mut #ident = #pid;));
+                            probe_out.push(syn::parse_quote!(let mut #ident = #pid;));
+                        } else {
+                            lean_out.push(syn::parse_quote!(let #ident = #pid;));
+                            probe_out.push(syn::parse_quote!(let #ident = #pid;));
+                        }
+                    }
+                } else {
+                    self.has_stripped_effects = true;
+                    self.harvest_scalar_args(&init.expr, lean_out, probe_out);
+                }
+            }
+            Stmt::Expr(expr, _) => {
+                self.slice_stmt_expr(expr, lean_out, probe_out);
+            }
+            Stmt::Item(_) | Stmt::Macro(_) => {
+                self.has_stripped_effects = true;
+            }
+        }
+    }
+
+    fn slice_stmt_expr(
+        &mut self,
+        expr: &Expr,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        match expr {
+            Expr::Assign(a) => {
+                if let Some((ll, pl)) = self.slice_expr(&a.left)
+                    && let Some((lr, pr)) = self.slice_expr(&a.right)
+                {
+                    lean_out.push(syn::parse_quote!(#ll = #lr;));
+                    probe_out.push(syn::parse_quote!(#pl = #pr;));
+                    self.kept_stmt_count += 1;
+                    return;
+                }
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(&a.right, lean_out, probe_out);
+            }
+            Expr::Binary(b) if is_compound_assign(&b.op) => {
+                if let Some((ll, pl)) = self.slice_expr(&b.left)
+                    && let Some((lr, pr)) = self.slice_expr(&b.right)
+                {
+                    let op = b.op;
+                    lean_out.push(syn::parse_quote!(#ll #op #lr;));
+                    probe_out.push(syn::parse_quote!(#pl #op #pr;));
+                    self.meaningful_ops += 1;
+                    self.kept_stmt_count += 1;
+                    return;
+                }
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(&b.right, lean_out, probe_out);
+            }
+            Expr::Return(eret) => {
+                if let Some(val) = &eret.expr {
+                    self.harvest_scalar_args(val, lean_out, probe_out);
+                }
+                lean_out.push(syn::parse_quote!(return __slice_acc;));
+                probe_out.push(syn::parse_quote!(return __slice_acc;));
+                self.kept_stmt_count += 1;
+            }
+            Expr::If(eif) => {
+                // Support `if let Some(x) = opt_scalar { ... }`!
+                if let Expr::Let(elet) = eif.cond.as_ref() {
+                    if let Pat::TupleStruct(pts) = elet.pat.as_ref()
+                        && pts.path.is_ident("Some")
+                        && pts.elems.len() == 1
+                        && let Pat::Ident(pi) = &pts.elems[0]
+                        && let Some((okey, odisp, inner_ty)) = self.resolve_opt_scalar_expr(&elet.expr)
+                    {
+                        let (some_p, val_p) = self.record_opt_scalar(okey, odisp, inner_ty);
+                        let some_id = syn::Ident::new(&some_p, proc_macro2::Span::call_site());
+                        let val_id = syn::Ident::new(&val_p, proc_macro2::Span::call_site());
+                        let bind_id = &pi.ident;
+                        let saved_locals = self.scalar_locals.clone();
+                        self.scalar_locals.insert(bind_id.to_string(), Some(inner_ty));
+                        let mut lt: Vec<Stmt> = vec![syn::parse_quote!(let #bind_id = #val_id;)];
+                        let mut pt: Vec<Stmt> = vec![syn::parse_quote!(let #bind_id = #val_id;)];
+                        self.slice_block(&eif.then_branch, &mut lt, &mut pt);
+                        self.scalar_locals = saved_locals.clone();
+
+                        let mut le = Vec::new();
+                        let mut pe = Vec::new();
+                        if let Some((_, else_expr)) = &eif.else_branch {
+                            match else_expr.as_ref() {
+                                Expr::Block(eb) => self.slice_block(&eb.block, &mut le, &mut pe),
+                                other => self.slice_stmt_expr(other, &mut le, &mut pe),
+                            }
+                        }
+                        self.scalar_locals = saved_locals;
+                        if lt.len() > 1 || !le.is_empty() {
+                            self.meaningful_ops += 1;
+                            self.kept_stmt_count += 1;
+                            if le.is_empty() {
+                                lean_out.push(syn::parse_quote!(if #some_id { #(#lt)* }));
+                                probe_out.push(syn::parse_quote!(if #some_id { #(#pt)* }));
+                            } else {
+                                lean_out.push(syn::parse_quote!(if #some_id { #(#lt)* } else { #(#le)* }));
+                                probe_out.push(syn::parse_quote!(if #some_id { #(#pt)* } else { #(#pe)* }));
+                            }
+                        }
+                        return;
+                    }
+                    self.has_stripped_effects = true;
+                    return;
+                }
+                if let Some((lc, pc)) = self.slice_expr(&eif.cond) {
+                    let saved_locals = self.scalar_locals.clone();
+                    let mut lt = Vec::new();
+                    let mut pt = Vec::new();
+                    self.slice_block(&eif.then_branch, &mut lt, &mut pt);
+                    self.scalar_locals = saved_locals.clone();
+
+                    let mut le = Vec::new();
+                    let mut pe = Vec::new();
+                    if let Some((_, else_expr)) = &eif.else_branch {
+                        match else_expr.as_ref() {
+                            Expr::Block(eb) => self.slice_block(&eb.block, &mut le, &mut pe),
+                            other => self.slice_stmt_expr(other, &mut le, &mut pe),
+                        }
+                    }
+                    self.scalar_locals = saved_locals;
+
+                    if !lt.is_empty() || !le.is_empty() {
+                        self.meaningful_ops += 1;
+                        self.kept_stmt_count += 1;
+                        if le.is_empty() {
+                            lean_out.push(syn::parse_quote!(if #lc { #(#lt)* }));
+                            probe_out.push(syn::parse_quote!(if #pc { #(#pt)* }));
+                        } else {
+                            lean_out.push(syn::parse_quote!(if #lc { #(#lt)* } else { #(#le)* }));
+                            probe_out.push(syn::parse_quote!(if #pc { #(#pt)* } else { #(#pe)* }));
+                        }
+                    }
+                    return;
+                }
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(&eif.cond, lean_out, probe_out);
+            }
+            Expr::ForLoop(fl) => {
+                self.has_stripped_effects = true;
+                if let Expr::Range(r) = fl.expr.as_ref() {
+                    // For stateless `for i in lo..hi { body }`, slice the body at the
+                    // worst-case maximum index `i = hi - 1` (guarded by `lo < hi`) so
+                    // per-iteration arithmetic (`i * stride + offset`, etc.) is verified
+                    // cleanly without requiring a manual Lean loop invariant!
+                    if let Pat::Ident(pi) = fl.pat.as_ref()
+                        && matches!(r.limits, syn::RangeLimits::HalfOpen(_))
+                        && let (Some(start), Some(end)) = (&r.start, &r.end)
+                        && !block_mutates_outer(&fl.body, &self.scalar_locals)
+                        && let (Some((ls, ps)), Some((le, pe))) =
+                            (self.slice_expr(start), self.slice_expr(end))
+                    {
+                        let loop_var = &pi.ident;
+                        let saved_locals = self.scalar_locals.clone();
+                        self.scalar_locals.insert(loop_var.to_string(), None);
+                        let mut lb = Vec::new();
+                        let mut pb = Vec::new();
+                        self.slice_block(&fl.body, &mut lb, &mut pb);
+                        self.scalar_locals = saved_locals;
+                        if !lb.is_empty() {
+                            self.meaningful_ops += 1;
+                            self.kept_stmt_count += 1;
+                            lean_out.push(syn::parse_quote! {
+                                if (#ls) < (#le) {
+                                    let #loop_var = (#le) - 1;
+                                    #(#lb)*
+                                }
+                            });
+                            probe_out.push(syn::parse_quote! {
+                                if (#ps) < (#pe) {
+                                    let #loop_var = (#pe) - 1;
+                                    #(#pb)*
+                                }
+                            });
+                            return;
+                        }
+                    }
+                    if let Some(start) = &r.start {
+                        self.harvest_one_arg(start, lean_out, probe_out);
+                    }
+                    if let Some(end) = &r.end {
+                        self.harvest_one_arg(end, lean_out, probe_out);
+                    }
+                }
+            }
+            Expr::While(w) => {
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(&w.cond, lean_out, probe_out);
+            }
+            Expr::Block(eb) => {
+                self.slice_block(&eb.block, lean_out, probe_out);
+            }
+            _ => {
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(expr, lean_out, probe_out);
+            }
+        }
+    }
+}
+
+fn is_compound_assign(op: &BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::AddAssign(_)
+            | BinOp::SubAssign(_)
+            | BinOp::MulAssign(_)
+            | BinOp::DivAssign(_)
+            | BinOp::RemAssign(_)
+            | BinOp::BitXorAssign(_)
+            | BinOp::BitAndAssign(_)
+            | BinOp::BitOrAssign(_)
+            | BinOp::ShlAssign(_)
+            | BinOp::ShrAssign(_)
+    )
+}
+
+/// Attempt `L4:effect_stripped` scalar slicing for a function that could not
+/// be isolated at L0–L3. Returns `None` if the function is `unsafe`, generic,
+/// or has no meaningful non-vacuous scalar logic to verify.
+pub(super) fn try_isolate_l4(
+    func: &DiscoveredFunction,
+    rctx: &ResolvedContext<'_>,
+    inlinable_helpers: &BTreeMap<String, InlinableHelper>,
+    id: usize,
+) -> Option<IsolatedFunction> {
+    if func.is_unsafe || func.has_generics || contains_unsafe_block(&func.block) {
+        return None;
+    }
+
+    let mut has_receiver = false;
+    let mut receiver_mut = false;
+    let mut scalar_params: Vec<(String, ScalarTy, bool)> = Vec::new();
+    let mut struct_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut opaque_params: BTreeSet<String> = BTreeSet::new();
+    let mut opt_scalar_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
+    let mut scalar_locals: BTreeMap<String, Option<ScalarTy>> = BTreeMap::new();
+
+    for input in &func.sig.inputs {
+        match input {
+            syn::FnArg::Receiver(r) => {
+                has_receiver = true;
+                receiver_mut = r.mutability.is_some();
+            }
+            syn::FnArg::Typed(pt) => {
+                let (pname, is_mut) = match pt.pat.as_ref() {
+                    Pat::Ident(pi) => (pi.ident.to_string(), pi.mutability.is_some()),
+                    _ => continue,
+                };
+                if let Some(ty) = rctx.parse_scalar(&pt.ty) {
+                    scalar_locals.insert(pname.clone(), Some(ty));
+                    scalar_params.push((pname, ty, is_mut));
+                } else if let Some(inner_ty) = parse_option_scalar_param(&pt.ty, rctx) {
+                    opt_scalar_params.insert(pname, inner_ty);
+                } else if let Some(sname) = param_struct_ident(&pt.ty)
+                    && rctx
+                        .struct_map(&sname)
+                        .is_some_and(|m| !m.scalar_fields.is_empty() || !m.option_scalar_fields.is_empty())
+                {
+                    struct_params.insert(pname, sname);
+                } else {
+                    opaque_params.insert(pname);
+                }
+            }
+        }
+    }
+
+    let mut state = L4State {
+        rctx,
+        impl_type: func.impl_type.as_deref(),
+        inlinable_helpers,
+        struct_params,
+        opaque_params,
+        opt_scalar_params,
+        scalar_locals,
+        opt_scalar_proj: BTreeMap::new(),
+        projected_fields: BTreeMap::new(),
+        ext_queries: BTreeMap::new(),
+        ext_let_bindings: Vec::new(),
+        used_unit_enums: BTreeSet::new(),
+        used_assoc_consts: BTreeSet::new(),
+        used_inlined_helpers: BTreeSet::new(),
+        used_self_enum: false,
+        meaningful_ops: 0,
+        kept_stmt_count: 0,
+        is_async: func.is_async,
+        has_stripped_effects: false,
+    };
+
+    let mut lean_stmts: Vec<Stmt> = Vec::new();
+    let mut probe_stmts: Vec<Stmt> = Vec::new();
+    state.slice_block(&func.block, &mut lean_stmts, &mut probe_stmts);
+
+    // Eliminate early `return __slice_acc;` into structured single-exit `if-else`
+    // DAGs so Lean 4 `AutoProve.autoVerifyAcyclic` proves every acyclic slice!
+    let lean_stmts = eliminate_early_returns_l4(&lean_stmts);
+
+    // Strict Anti-Vacuity Bar: require genuine scalar math/guard operations!
+    if state.meaningful_ops == 0 || state.kept_stmt_count == 0 {
+        return None;
+    }
+
+    // Assemble parameter list.
+    let mut params = Vec::new();
+    let mut param_tokens = Vec::new();
+
+    if has_receiver && state.used_self_enum {
+        let mut_kw = if receiver_mut { "mut " } else { "" };
+        param_tokens.push(format!("{mut_kw}__self_enum: u32"));
+        params.push(IsolatedParam {
+            name: "__self_enum".to_owned(),
+            display_name: "self".to_owned(),
+            ty: "u32".to_owned(),
+        });
+    }
+
+    for ((root, chain), ty) in &state.projected_fields {
+        let pname = projected_field_ident(root, chain);
+        param_tokens.push(format!("mut {pname}: {}", ty.rust_str()));
+        params.push(IsolatedParam {
+            name: pname,
+            display_name: format!("{root}.{}", chain.join(".")),
+            ty: ty.rust_str().to_owned(),
+        });
+    }
+
+    for (some_p, val_p, disp, ty) in state.opt_scalar_proj.values() {
+        param_tokens.push(format!("{some_p}: bool"));
+        params.push(IsolatedParam {
+            name: some_p.clone(),
+            display_name: format!("{disp}.is_some()"),
+            ty: "bool".to_owned(),
+        });
+        param_tokens.push(format!("{val_p}: {}", ty.rust_str()));
+        params.push(IsolatedParam {
+            name: val_p.clone(),
+            display_name: format!("{disp}.unwrap()"),
+            ty: ty.rust_str().to_owned(),
+        });
+    }
+
+    for (pname, ty, is_mut) in &scalar_params {
+        let mut_kw = if *is_mut { "mut " } else { "" };
+        param_tokens.push(format!("{mut_kw}{pname}: {}", ty.rust_str()));
+        params.push(IsolatedParam {
+            name: pname.clone(),
+            display_name: pname.clone(),
+            ty: ty.rust_str().to_owned(),
+        });
+    }
+
+    for proj in state.ext_queries.values() {
+        param_tokens.push(format!("{}: {}", proj.param_name, proj.ty.rust_str()));
+        params.push(IsolatedParam {
+            name: proj.param_name.clone(),
+            display_name: proj.display_name.clone(),
+            ty: proj.ty.rust_str().to_owned(),
+        });
+    }
+
+    for (pname, orig_var, ty) in &state.ext_let_bindings {
+        param_tokens.push(format!("{pname}: {}", ty.rust_str()));
+        params.push(IsolatedParam {
+            name: pname.clone(),
+            display_name: orig_var.clone(),
+            ty: ty.rust_str().to_owned(),
+        });
+    }
+
+    // Require at least one input parameter so the slice is parameterized, not constant.
+    if params.is_empty() {
+        return None;
+    }
+
+    let sanitized_base: String = func
+        .qual_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let isolated_name = format!("__anneal_{id}_{sanitized_base}");
+    let param_list = param_tokens.join(", ");
+
+    let lean_body = quote!({
+        let mut __slice_acc: u64 = 0u64;
+        #(#lean_stmts)*
+        __slice_acc
+    })
+    .to_string();
+    let probe_body = quote!({
+        let mut __slice_acc: u64 = 0u64;
+        #(#probe_stmts)*
+        __slice_acc
+    })
+    .to_string();
+
+    let fn_source = format!(
+        "#[allow(unused_variables, unused_assignments, dead_code, unused_mut, non_snake_case, unreachable_code, clippy::all)]\n\
+         pub fn {isolated_name}({param_list}) -> u64 {lean_body}"
+    );
+    let probe_fn_source = format!(
+        "#[allow(unused_variables, unused_assignments, dead_code, unused_mut, non_snake_case, unreachable_code, clippy::all)]\n\
+         pub fn {isolated_name}({param_list}) -> u64 {probe_body}"
+    );
+
+    // Gather supporting consts, unit-enum discriminants, and assoc consts.
+    let mut support_decls = Vec::new();
+    let mut needed_consts = BTreeSet::new();
+    for hkey in &state.used_inlined_helpers {
+        if let Some(h) = inlinable_helpers.get(hkey) {
+            needed_consts.extend(h.used_consts.iter().cloned());
+        }
+    }
+    for c in rctx.all_consts() {
+        if fn_source.contains(&c.name)
+            || probe_fn_source.contains(&c.name)
+            || needed_consts.contains(&c.name)
+        {
+            support_decls.push(format!(
+                "#[allow(dead_code, non_upper_case_globals)] const {}: {} = {};",
+                c.name,
+                c.ty.rust_str(),
+                c.expr_src
+            ));
+        }
+    }
+    for ename in &state.used_unit_enums {
+        if let Some(e) = rctx.unit_enum(ename) {
+            for (idx, variant) in e.variants.iter().enumerate() {
+                support_decls.push(format!(
+                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{ename}_{variant}: u32 = {idx}u32;"
+                ));
+            }
+        }
+    }
+    for ac in &state.used_assoc_consts {
+        if let Some((owner, cname)) = ac.split_once("::")
+            && let Some(s) = rctx.struct_map(owner)
+            && let Some(c) = s.assoc_consts.iter().find(|x| x.name == cname)
+        {
+            support_decls.push(format!(
+                "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ASSOC_{owner}_{cname}: {} = {};",
+                c.ty.rust_str(),
+                c.expr_src
+            ));
+        }
+    }
+
+    let mut notes = Vec::new();
+    if state.is_async {
+        notes.push("async fn synchronous scalar logic sliced (await side effects stripped)".to_owned());
+    } else if state.has_stripped_effects {
+        notes.push("external side-effect statements stripped; scalar math & guards preserved".to_owned());
+    } else {
+        notes.push("statement-level scalar slice extracted".to_owned());
+    }
+
+    Some(IsolatedFunction {
+        id,
+        crate_name: func.crate_name.clone(),
+        rel_path: func.rel_path.clone(),
+        line: func.line,
+        orig_qual_name: func.qual_name.clone(),
+        isolated_name,
+        tier: IsolationTier::L4EffectStripped,
+        notes,
+        params,
+        ret_ty: ScalarTy::U64,
+        support_decls,
+        fn_source,
+        probe_fn_source,
+    })
+}
+
+fn block_ends_in_return(stmts: &[Stmt]) -> bool {
+    matches!(stmts.last(), Some(Stmt::Expr(Expr::Return(_), _)))
+}
+
+fn strip_trailing_return(stmts: &[Stmt]) -> Vec<Stmt> {
+    if block_ends_in_return(stmts) {
+        eliminate_early_returns_l4(&stmts[..stmts.len() - 1])
+    } else {
+        eliminate_early_returns_l4(stmts)
+    }
+}
+
+/// Transform early `return __slice_acc;` statements into structured single-exit
+/// `if-else` nesting so Lean 4's `AutoProve.autoVerifyAcyclic` verifies the
+/// resulting acyclic MIR without hitting multi-exit CFG rejection.
+fn eliminate_early_returns_l4(stmts: &[Stmt]) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    for (idx, stmt) in stmts.iter().enumerate() {
+        match stmt {
+            Stmt::Expr(Expr::Return(_), _) => {
+                // Early exit: remaining statements in this block are unreachable.
+                break;
+            }
+            Stmt::Expr(Expr::If(eif), _) => {
+                let cond = &eif.cond;
+                let then_ret = block_ends_in_return(&eif.then_branch.stmts);
+                let else_stmts: Option<Vec<Stmt>> =
+                    eif.else_branch.as_ref().map(|(_, e)| match e.as_ref() {
+                        Expr::Block(eb) => eb.block.stmts.clone(),
+                        other => vec![Stmt::Expr(other.clone(), None)],
+                    });
+                let else_ret = else_stmts
+                    .as_deref()
+                    .is_some_and(block_ends_in_return);
+                let rest = &stmts[idx + 1..];
+
+                if then_ret && else_stmts.is_none() {
+                    let then_clean = strip_trailing_return(&eif.then_branch.stmts);
+                    let rest_clean = eliminate_early_returns_l4(rest);
+                    if then_clean.is_empty() && rest_clean.is_empty() {
+                        out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#cond) as u64);));
+                    } else if then_clean.is_empty() {
+                        out.push(syn::parse_quote!(if !(#cond) { #(#rest_clean)* }));
+                    } else if rest_clean.is_empty() {
+                        out.push(syn::parse_quote!(if #cond { #(#then_clean)* }));
+                    } else {
+                        out.push(syn::parse_quote!(if #cond { #(#then_clean)* } else { #(#rest_clean)* }));
+                    }
+                    break;
+                }
+                if then_ret && !else_ret {
+                    let then_clean = strip_trailing_return(&eif.then_branch.stmts);
+                    let mut else_combined = else_stmts.unwrap_or_default();
+                    else_combined.extend(rest.iter().cloned());
+                    let else_clean = eliminate_early_returns_l4(&else_combined);
+                    out.push(syn::parse_quote!(if #cond { #(#then_clean)* } else { #(#else_clean)* }));
+                    break;
+                }
+                if !then_ret && else_ret {
+                    let mut then_combined = eif.then_branch.stmts.clone();
+                    then_combined.extend(rest.iter().cloned());
+                    let then_clean = eliminate_early_returns_l4(&then_combined);
+                    let else_clean = strip_trailing_return(else_stmts.as_deref().unwrap_or(&[]));
+                    out.push(syn::parse_quote!(if #cond { #(#then_clean)* } else { #(#else_clean)* }));
+                    break;
+                }
+                if then_ret && else_ret {
+                    let then_clean = strip_trailing_return(&eif.then_branch.stmts);
+                    let else_clean = strip_trailing_return(else_stmts.as_deref().unwrap_or(&[]));
+                    out.push(syn::parse_quote!(if #cond { #(#then_clean)* } else { #(#else_clean)* }));
+                    break;
+                }
+                // Neither branch ends in return: still recursively clean inside both branches.
+                let then_clean = eliminate_early_returns_l4(&eif.then_branch.stmts);
+                if let Some(es) = else_stmts {
+                    let else_clean = eliminate_early_returns_l4(&es);
+                    out.push(syn::parse_quote!(if #cond { #(#then_clean)* } else { #(#else_clean)* }));
+                } else {
+                    out.push(syn::parse_quote!(if #cond { #(#then_clean)* }));
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}

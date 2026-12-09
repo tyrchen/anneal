@@ -47,6 +47,10 @@ pub enum IsolationTier {
     /// projection (`len`/`is_empty`/workspace scalar methods), struct/slice
     /// parameter projection, or composite/tuple return digesting.
     L3BoundaryProjected,
+    /// Statement-level scalar computation & guard slice extracted from a
+    /// side-effecting or async function (side effects stripped; scalar math,
+    /// bounds guards, and dispatch/size arguments preserved).
+    L4EffectStripped,
 }
 
 impl IsolationTier {
@@ -56,6 +60,7 @@ impl IsolationTier {
             Self::L1FieldProjected => "L1:field_projected",
             Self::L2ErrorStripped => "L2:error_stripped",
             Self::L3BoundaryProjected => "L3:boundary_projected",
+            Self::L4EffectStripped => "L4:effect_stripped",
         }
     }
 }
@@ -261,7 +266,7 @@ const ALLOWED_SCALAR_METHODS: &[&str] = &[
 /// Standard Rust zero-arg (or simple) query methods on non-scalar containers /
 /// options / handles that return a well-known scalar type and can be projected
 /// at L3 isolation boundaries.
-fn standard_external_query_return(method: &str, arg_count: usize) -> Option<ScalarTy> {
+pub(super) fn standard_external_query_return(method: &str, arg_count: usize) -> Option<ScalarTy> {
     match (method, arg_count) {
         (
             "len"
@@ -300,37 +305,37 @@ fn standard_external_query_return(method: &str, arg_count: usize) -> Option<Scal
 }
 
 /// Merged view of file-local + workspace-wide type definitions.
-struct ResolvedContext<'a> {
+pub(super) struct ResolvedContext<'a> {
     file_ctx: &'a FileContext,
     repo_idx: &'a RepoTypeIndex,
     crate_name: &'a str,
 }
 
 impl<'a> ResolvedContext<'a> {
-    fn unit_enum(&self, name: &str) -> Option<&'a PureUnitEnum> {
+    pub(super) fn unit_enum(&self, name: &str) -> Option<&'a PureUnitEnum> {
         self.file_ctx
             .unit_enums
             .get(name)
             .or_else(|| self.repo_idx.unit_enums.get(name))
     }
 
-    fn is_unit_enum(&self, name: &str) -> bool {
+    pub(super) fn is_unit_enum(&self, name: &str) -> bool {
         self.unit_enum(name).is_some()
     }
 
-    fn struct_map(&self, name: &str) -> Option<&'a StructFieldMap> {
+    pub(super) fn struct_map(&self, name: &str) -> Option<&'a StructFieldMap> {
         self.file_ctx
             .structs
             .get(name)
             .or_else(|| self.repo_idx.structs.get(name))
     }
 
-    fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
+    pub(super) fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
         parse_scalar_type(ty, &self.file_ctx.unit_enums)
             .or_else(|| parse_scalar_type(ty, &self.repo_idx.unit_enums))
     }
 
-    fn method_return(&self, ty_name: &str, method: &str) -> Option<ScalarTy> {
+    pub(super) fn method_return(&self, ty_name: &str, method: &str) -> Option<ScalarTy> {
         let key = (ty_name.to_owned(), method.to_owned());
         self.file_ctx
             .method_returns
@@ -339,7 +344,7 @@ impl<'a> ResolvedContext<'a> {
             .copied()
     }
 
-    fn all_consts(&self) -> Vec<&'a PureConst> {
+    pub(super) fn all_consts(&self) -> Vec<&'a PureConst> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         for c in &self.file_ctx.consts {
@@ -359,7 +364,7 @@ impl<'a> ResolvedContext<'a> {
 
     /// Resolve a field access chain like `["self", "lm_head", "out_dim"]` or
     /// `["cfg", "hidden_size"]` given the root variable's type name.
-    fn resolve_field_chain(&self, root_type: &str, fields: &[String]) -> Option<ScalarTy> {
+    pub(super) fn resolve_field_chain(&self, root_type: &str, fields: &[String]) -> Option<ScalarTy> {
         let mut cur_ty = root_type;
         for (idx, fname) in fields.iter().enumerate() {
             let smap = self.struct_map(cur_ty)?;
@@ -381,7 +386,7 @@ impl<'a> ResolvedContext<'a> {
 
     /// Resolve the struct type name of a receiver chain like `["self", "buf"]`
     /// -> `"MetalBuffer"`.
-    fn resolve_chain_type_name(&self, root_type: &str, fields: &[String]) -> Option<&'a str> {
+    pub(super) fn resolve_chain_type_name(&self, root_type: &str, fields: &[String]) -> Option<&'a str> {
         let mut cur_ty: Option<&'a str> = None;
         let mut current = root_type;
         for fname in fields {
@@ -395,7 +400,7 @@ impl<'a> ResolvedContext<'a> {
 }
 
 /// Extract a dotted field chain from an expression: `self.a.b` -> `("self", ["a", "b"])`.
-fn extract_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
+pub(super) fn extract_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
     match expr {
         Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
             Some((ep.path.segments[0].ident.to_string(), Vec::new()))
@@ -413,7 +418,7 @@ fn extract_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
 }
 
 /// Extract base type ident from a parameter type (`&TextConfig` -> `Some("TextConfig")`).
-fn param_struct_ident(ty: &syn::Type) -> Option<String> {
+pub(super) fn param_struct_ident(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             let seg = tp.path.segments.last()?;
@@ -528,10 +533,10 @@ fn resolve_struct_ret_name(
 /// Pure same-file helper function eligible for AST inlining (eliminates `Call`
 /// terminators so Lean 4 `AutoProve` discharges callers automatically).
 #[derive(Clone, Debug)]
-struct InlinableHelper {
-    params: Vec<String>,
-    block: syn::Block,
-    used_consts: Vec<String>,
+pub(super) struct InlinableHelper {
+    pub(super) params: Vec<String>,
+    pub(super) block: syn::Block,
+    pub(super) used_consts: Vec<String>,
 }
 
 /// Pure scalar explicit parameter retained directly in the isolated signature.
@@ -544,15 +549,15 @@ struct ScalarParamSpec {
 
 /// One projected external scalar expression (e.g. `self.buf.len_bytes()` -> `__ext_0: usize`).
 #[derive(Clone, Debug)]
-struct ExternalQueryProjection {
-    param_name: String,
-    display_name: String,
-    ty: ScalarTy,
+pub(super) struct ExternalQueryProjection {
+    pub(super) param_name: String,
+    pub(super) display_name: String,
+    pub(super) ty: ScalarTy,
 }
 
 /// Recognize `a.checked_add(b)` / `a.checked_sub(b)` wrapped in `?`, `.ok_or(...)`,
 /// `.ok_or_else(...)`, `.is_none_or(|v| ...)`, or `.is_some_and(|v| ...)`.
-enum CheckedPattern<'a> {
+pub(super) enum CheckedPattern<'a> {
     TryChecked {
         op: &'static str,
         lhs: &'a Expr,
@@ -568,7 +573,7 @@ enum CheckedPattern<'a> {
     },
 }
 
-fn match_checked_try(expr: &Expr) -> Option<CheckedPattern<'_>> {
+pub(super) fn match_checked_try(expr: &Expr) -> Option<CheckedPattern<'_>> {
     let Expr::Try(t) = expr else {
         return None;
     };
@@ -604,7 +609,7 @@ fn match_checked_try(expr: &Expr) -> Option<CheckedPattern<'_>> {
     None
 }
 
-fn match_checked_pred(expr: &Expr) -> Option<CheckedPattern<'_>> {
+pub(super) fn match_checked_pred(expr: &Expr) -> Option<CheckedPattern<'_>> {
     let Expr::MethodCall(mc) = expr else {
         return None;
     };
@@ -649,7 +654,7 @@ fn match_checked_pred(expr: &Expr) -> Option<CheckedPattern<'_>> {
 }
 
 /// Parse `matches!(expr, pat)` macro tokens into `(expr, pat)`.
-fn parse_matches_macro(mac: &syn::Macro) -> Option<(Expr, Pat)> {
+pub(super) fn parse_matches_macro(mac: &syn::Macro) -> Option<(Expr, Pat)> {
     struct MatchesInput {
         expr: Expr,
         pat: Pat,
@@ -1135,7 +1140,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
     }
 }
 
-fn canonical_expr_key(expr: &Expr) -> String {
+pub(super) fn canonical_expr_key(expr: &Expr) -> String {
     quote!(#expr)
         .to_string()
         .chars()
@@ -1143,7 +1148,7 @@ fn canonical_expr_key(expr: &Expr) -> String {
         .collect()
 }
 
-fn humanize_expr_key(expr: &Expr) -> String {
+pub(super) fn humanize_expr_key(expr: &Expr) -> String {
     quote!(#expr)
         .to_string()
         .replace(" . ", ".")
@@ -1152,7 +1157,7 @@ fn humanize_expr_key(expr: &Expr) -> String {
         .replace("( ", "(")
 }
 
-fn projected_field_ident(root: &str, chain: &[String]) -> String {
+pub(super) fn projected_field_ident(root: &str, chain: &[String]) -> String {
     if root == "self" {
         format!("__self_{}", chain.join("_"))
     } else {
@@ -1756,7 +1761,8 @@ pub fn isolate_repo(
         // Pass 1: gather same-file pure scalar free functions & assoc fns eligible for AST inlining.
         let inlinable_helpers = collect_inlinable_helpers(file, &rctx);
 
-        // Pass 2: isolate every production function in this file.
+        // Pass 2: isolate every production function in this file (L0–L3, falling
+        // back to L4 statement-level scalar slicing for side-effecting functions).
         let mut file_candidates: Vec<IsolatedFunction> = Vec::new();
         for func in &file.functions {
             match try_isolate_function(func, &rctx, &inlinable_helpers, next_id) {
@@ -1765,14 +1771,21 @@ pub fn isolate_repo(
                     file_candidates.push(iso);
                 }
                 Err((reason, detail)) => {
-                    excluded.push(ExcludedFunction {
-                        crate_name: func.crate_name.clone(),
-                        rel_path: func.rel_path.clone(),
-                        line: func.line,
-                        qual_name: func.qual_name.clone(),
-                        reason,
-                        detail,
-                    });
+                    if let Some(l4) =
+                        super::slice_l4::try_isolate_l4(func, &rctx, &inlinable_helpers, next_id)
+                    {
+                        next_id += 1;
+                        file_candidates.push(l4);
+                    } else {
+                        excluded.push(ExcludedFunction {
+                            crate_name: func.crate_name.clone(),
+                            rel_path: func.rel_path.clone(),
+                            line: func.line,
+                            qual_name: func.qual_name.clone(),
+                            reason,
+                            detail,
+                        });
+                    }
                 }
             }
         }
@@ -2078,6 +2091,7 @@ fn try_isolate_function(
     };
     lean_rewriter.rewrite_tail_block(&mut lean_block);
     lean_rewriter.visit_block_mut(&mut lean_block);
+    lean_block.stmts = eliminate_early_returns_value_stmts(&lean_block.stmts);
 
     let mut probe_block = func.block.clone();
     let mut probe_rewriter = SliceRewriter {
@@ -2329,4 +2343,53 @@ fn preflight_compile_source(
             .to_owned();
         Err(first_err)
     }
+}
+
+/// Transform `if cond { <stmts>; return expr; } <rest>` into structured
+/// single-exit `if cond { <stmts>; expr } else { <rest> }` so Lean 4
+/// `AutoProve.autoVerifyAcyclic` verifies L0–L3 functions with early returns.
+fn eliminate_early_returns_value_stmts(stmts: &[Stmt]) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    for (idx, stmt) in stmts.iter().enumerate() {
+        match stmt {
+            Stmt::Expr(Expr::Return(eret), _) => {
+                if let Some(val) = &eret.expr {
+                    out.push(Stmt::Expr((**val).clone(), None));
+                } else {
+                    out.push(Stmt::Expr(syn::parse_quote!(()), None));
+                }
+                break;
+            }
+            Stmt::Expr(Expr::If(eif), _) if eif.else_branch.is_none() => {
+                if let Some(Stmt::Expr(Expr::Return(eret), _)) = eif.then_branch.stmts.last() {
+                    let cond = &eif.cond;
+                    let mut then_stmts: Vec<Stmt> = eif.then_branch.stmts
+                        [..eif.then_branch.stmts.len() - 1]
+                        .to_vec();
+                    if let Some(val) = &eret.expr {
+                        then_stmts.push(Stmt::Expr((**val).clone(), None));
+                    } else {
+                        then_stmts.push(Stmt::Expr(syn::parse_quote!(()), None));
+                    }
+                    let rest_stmts = eliminate_early_returns_value_stmts(&stmts[idx + 1..]);
+                    if !rest_stmts.is_empty() {
+                        out.push(Stmt::Expr(
+                            syn::parse_quote! {
+                                if #cond {
+                                    #(#then_stmts)*
+                                } else {
+                                    #(#rest_stmts)*
+                                }
+                            },
+                            None,
+                        ));
+                        break;
+                    }
+                }
+                out.push(stmt.clone());
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
