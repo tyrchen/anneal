@@ -62,6 +62,9 @@ mod init;
 pub mod inspect;
 #[doc(hidden)]
 pub mod output;
+#[forbid(unsafe_code)]
+#[doc(hidden)]
+pub mod scan;
 #[cfg(feature = "setup")]
 #[doc(hidden)]
 pub mod setup;

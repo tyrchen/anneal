@@ -1,0 +1,478 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+// <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+// license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+// This file may not be copied, modified, or distributed except according to
+// those terms.
+
+//! Coverage summary aggregation and human/JSON report formatting for
+//! `cargo anneal scan`.
+
+use std::{collections::BTreeMap, fmt::Write as _};
+
+use serde::Serialize;
+
+use super::{
+    isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
+    prove::{FunctionVerdict, VerifiedFunctionReport},
+};
+
+/// Per-crate verification and coverage counts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CrateCoverageRow {
+    pub crate_name: String,
+    pub total_functions: usize,
+    pub isolated_functions: usize,
+    pub verified_strict: usize,
+    pub verified_ub_free_overflow_risk: usize,
+    pub refuted_bugs: usize,
+    pub captured_unproven: usize,
+    pub excluded_functions: usize,
+    pub lean_coverage_pct: f64,
+}
+
+/// Top-level summary metrics for the entire repository scan.
+#[derive(Clone, Debug, Serialize)]
+pub struct ScanSummary {
+    pub repo_root: String,
+    pub user_crates: usize,
+    pub external_deps_isolated: usize,
+    pub total_functions: usize,
+    pub isolated_total: usize,
+    pub isolated_l0_exact_pure: usize,
+    pub isolated_l1_field_projected: usize,
+    pub isolated_l2_error_stripped: usize,
+    pub isolated_l3_boundary_projected: usize,
+    pub lean_verified_total: usize,
+    pub verified_strict: usize,
+    pub verified_ub_free_overflow_risk: usize,
+    pub refuted_bugs: usize,
+    pub captured_unproven: usize,
+    pub excluded_total: usize,
+    pub isolation_coverage_pct: f64,
+    pub lean_verified_coverage_pct: f64,
+    pub receipts_emitted: usize,
+    pub total_replayed_declarations: u64,
+    pub sandbox: String,
+    pub elapsed_ms: u128,
+}
+
+/// Complete machine-readable report emitted by `cargo anneal scan`.
+#[derive(Clone, Debug, Serialize)]
+pub struct RepoScanReport {
+    pub schema_version: u32,
+    pub summary: ScanSummary,
+    pub per_crate: Vec<CrateCoverageRow>,
+    pub exclusion_breakdown: BTreeMap<String, usize>,
+    pub refuted_bugs: Vec<VerifiedFunctionReport>,
+    pub overflow_risks: Vec<VerifiedFunctionReport>,
+    pub verified_functions: Vec<VerifiedFunctionReport>,
+    pub unproven_functions: Vec<VerifiedFunctionReport>,
+    pub excluded_functions: Vec<ExcludedFunction>,
+}
+
+/// Aggregate raw per-function verification and exclusion records into a
+/// [`RepoScanReport`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_report(
+    repo_root: String,
+    crate_names: &[String],
+    external_deps_isolated: usize,
+    mut results: Vec<VerifiedFunctionReport>,
+    mut excluded: Vec<ExcludedFunction>,
+    receipts_emitted: usize,
+    total_replayed_declarations: u64,
+    sandbox: Option<String>,
+    elapsed_ms: u128,
+) -> RepoScanReport {
+    results.sort_by(|a, b| {
+        a.crate_name
+            .cmp(&b.crate_name)
+            .then(a.rel_path.cmp(&b.rel_path))
+            .then(a.line.cmp(&b.line))
+            .then(a.qual_name.cmp(&b.qual_name))
+    });
+    excluded.sort_by(|a, b| {
+        a.crate_name
+            .cmp(&b.crate_name)
+            .then(a.rel_path.cmp(&b.rel_path))
+            .then(a.line.cmp(&b.line))
+    });
+
+    let mut crate_map: BTreeMap<String, CrateCoverageRow> = BTreeMap::new();
+    for cname in crate_names {
+        crate_map.insert(
+            cname.clone(),
+            CrateCoverageRow {
+                crate_name: cname.clone(),
+                ..CrateCoverageRow::default()
+            },
+        );
+    }
+
+    let mut isolated_l0 = 0usize;
+    let mut isolated_l1 = 0usize;
+    let mut isolated_l2 = 0usize;
+    let mut isolated_l3 = 0usize;
+    let mut verified_strict = 0usize;
+    let mut verified_risk = 0usize;
+    let mut refuted_count = 0usize;
+    let mut unproven_count = 0usize;
+
+    let mut refuted_bugs = Vec::new();
+    let mut overflow_risks = Vec::new();
+    let mut verified_functions = Vec::new();
+    let mut unproven_functions = Vec::new();
+
+    for r in results {
+        match r.isolation_tier {
+            IsolationTier::L0ExactPure => isolated_l0 += 1,
+            IsolationTier::L1FieldProjected => isolated_l1 += 1,
+            IsolationTier::L2ErrorStripped => isolated_l2 += 1,
+            IsolationTier::L3BoundaryProjected => isolated_l3 += 1,
+        }
+        let row = crate_map
+            .entry(r.crate_name.clone())
+            .or_insert_with(|| CrateCoverageRow {
+                crate_name: r.crate_name.clone(),
+                ..CrateCoverageRow::default()
+            });
+        row.total_functions += 1;
+        row.isolated_functions += 1;
+
+        match r.verdict {
+            FunctionVerdict::VerifiedStrict => {
+                verified_strict += 1;
+                row.verified_strict += 1;
+                verified_functions.push(r);
+            }
+            FunctionVerdict::VerifiedUbFreeOverflowRisk => {
+                verified_risk += 1;
+                row.verified_ub_free_overflow_risk += 1;
+                overflow_risks.push(r);
+            }
+            FunctionVerdict::RefutedBug => {
+                refuted_count += 1;
+                row.refuted_bugs += 1;
+                refuted_bugs.push(r);
+            }
+            FunctionVerdict::CapturedUnproven => {
+                unproven_count += 1;
+                row.captured_unproven += 1;
+                unproven_functions.push(r);
+            }
+        }
+    }
+
+    let mut exclusion_breakdown: BTreeMap<String, usize> = BTreeMap::new();
+    for ex in &excluded {
+        *exclusion_breakdown
+            .entry(ex.reason.as_str().to_owned())
+            .or_insert(0) += 1;
+        let row = crate_map
+            .entry(ex.crate_name.clone())
+            .or_insert_with(|| CrateCoverageRow {
+                crate_name: ex.crate_name.clone(),
+                ..CrateCoverageRow::default()
+            });
+        row.total_functions += 1;
+        row.excluded_functions += 1;
+    }
+
+    let isolated_total = isolated_l0 + isolated_l1 + isolated_l2 + isolated_l3;
+    let excluded_total = excluded.len();
+    let total_functions = isolated_total + excluded_total;
+    let lean_verified_total = verified_strict + verified_risk;
+
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            ((num as f64) * 1000.0 / (den as f64)).round() / 10.0
+        }
+    };
+
+    let mut per_crate: Vec<CrateCoverageRow> = crate_map.into_values().collect();
+    for row in &mut per_crate {
+        let verified_in_crate =
+            row.verified_strict + row.verified_ub_free_overflow_risk + row.refuted_bugs;
+        row.lean_coverage_pct = pct(verified_in_crate, row.total_functions);
+    }
+
+    let summary = ScanSummary {
+        repo_root,
+        user_crates: per_crate.len(),
+        external_deps_isolated,
+        total_functions,
+        isolated_total,
+        isolated_l0_exact_pure: isolated_l0,
+        isolated_l1_field_projected: isolated_l1,
+        isolated_l2_error_stripped: isolated_l2,
+        isolated_l3_boundary_projected: isolated_l3,
+        lean_verified_total,
+        verified_strict,
+        verified_ub_free_overflow_risk: verified_risk,
+        refuted_bugs: refuted_count,
+        captured_unproven: unproven_count,
+        excluded_total,
+        isolation_coverage_pct: pct(isolated_total, total_functions),
+        lean_verified_coverage_pct: pct(lean_verified_total + refuted_count, total_functions),
+        receipts_emitted,
+        total_replayed_declarations,
+        sandbox: sandbox.unwrap_or_else(|| "none".to_owned()),
+        elapsed_ms,
+    };
+
+    RepoScanReport {
+        schema_version: 1,
+        summary,
+        per_crate,
+        exclusion_breakdown,
+        refuted_bugs,
+        overflow_risks,
+        verified_functions,
+        unproven_functions,
+        excluded_functions: excluded,
+    }
+}
+
+/// Render a human-readable terminal summary report.
+pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
+    let s = &report.summary;
+    let mut out = String::new();
+    let badge = if s.refuted_bugs > 0 {
+        "[BUGS FOUND]"
+    } else if s.lean_verified_total > 0 {
+        "[VERIFIED]"
+    } else {
+        "[NO VERIFIED UNITS]"
+    };
+
+    let _ = writeln!(out, "======================================================================");
+    let _ = writeln!(out, "{badge} ANNEAL REPOSITORY LEAN 4 SCAN REPORT");
+    let _ = writeln!(out, "======================================================================");
+    let _ = writeln!(out, "  Repository : {}", s.repo_root);
+    let _ = writeln!(
+        out,
+        "  Workspace  : {} user crate(s) ({} external dep crate(s) isolated)",
+        s.user_crates, s.external_deps_isolated
+    );
+    let _ = writeln!(
+        out,
+        "  Containment: {} ({} Receipt v3 bundle(s), {} con-ron replayed decls)",
+        s.sandbox, s.receipts_emitted, s.total_replayed_declarations
+    );
+    let _ = writeln!(out, "  Timing     : {:.2}s", (s.elapsed_ms as f64) / 1000.0);
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "Coverage Summary:");
+    let _ = writeln!(out, "  Total production functions : {}", s.total_functions);
+    let _ = writeln!(
+        out,
+        "  Isolated into Lean slices  : {} ({:.1}%)  [L0 exact={}, L1 field_proj={}, L2 err_strip={}, L3 boundary={}]",
+        s.isolated_total,
+        s.isolation_coverage_pct,
+        s.isolated_l0_exact_pure,
+        s.isolated_l1_field_projected,
+        s.isolated_l2_error_stripped,
+        s.isolated_l3_boundary_projected
+    );
+    let _ = writeln!(
+        out,
+        "  Lean 4 Checked / Decided   : {} ({:.1}%)",
+        s.lean_verified_total + s.refuted_bugs,
+        s.lean_verified_coverage_pct
+    );
+    let _ = writeln!(
+        out,
+        "    - VERIFIED STRICT        : {}  (Lean UB-free + 0 overflow/div-by-zero asserts)",
+        s.verified_strict
+    );
+    let _ = writeln!(
+        out,
+        "    - UB-FREE (OVF RISK)     : {}  (Lean wrapping UB-free; MIR has unchecked arith assert)",
+        s.verified_ub_free_overflow_risk
+    );
+    let _ = writeln!(
+        out,
+        "    - REFUTED BUGS           : {}  (concrete overflow/div-by-zero panic counterexample!)",
+        s.refuted_bugs
+    );
+    let _ = writeln!(
+        out,
+        "    - CAPTURED UNPROVEN      : {}  (needs manual Lean spec/invariant)",
+        s.captured_unproven
+    );
+    let _ = writeln!(
+        out,
+        "    - EXCLUDED (OUT OF SCOPE): {}",
+        s.excluded_total
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Per-Crate Breakdown:");
+    let _ = writeln!(
+        out,
+        "  {:<26} {:>5} {:>5} {:>6} {:>7} {:>5} {:>6} {:>6}",
+        "Crate", "Total", "Isol", "Strict", "OvfRisk", "Bugs", "Unprv", "Cov%"
+    );
+    let _ = writeln!(
+        out,
+        "  {:-<26} {:->5} {:->5} {:->6} {:->7} {:->5} {:->6} {:->6}",
+        "", "", "", "", "", "", "", ""
+    );
+    for row in &report.per_crate {
+        let _ = writeln!(
+            out,
+            "  {:<26} {:>5} {:>5} {:>6} {:>7} {:>5} {:>6} {:>5.1}%",
+            truncate_label(&row.crate_name, 26),
+            row.total_functions,
+            row.isolated_functions,
+            row.verified_strict,
+            row.verified_ub_free_overflow_risk,
+            row.refuted_bugs,
+            row.captured_unproven,
+            row.lean_coverage_pct
+        );
+    }
+
+    if !report.refuted_bugs.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "REFUTED BUGS (Reproducible Overflow / Div-by-Zero / Panic Counterexamples):");
+        for bug in &report.refuted_bugs {
+            let _ = writeln!(
+                out,
+                "  [BUG] {}:{} `{}` [{}]",
+                bug.rel_path,
+                bug.line,
+                bug.qual_name,
+                bug.isolation_tier.as_str()
+            );
+            if !bug.mir_overflow_asserts.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "        MIR Asserts : {}",
+                    bug.mir_overflow_asserts.join(", ")
+                );
+            }
+            if let Some(cex) = &bug.counterexample {
+                let _ = writeln!(out, "        Input       : ({})", cex.args);
+                let _ = writeln!(out, "        Panic       : {}", cex.panic_message);
+            }
+        }
+    }
+
+    if !report.overflow_risks.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "UB-FREE WITH UNPROVEN OVERFLOW ASSERTS (Lean proved wrapping UB-free; check preconditions):"
+        );
+        let limit = if verbose { report.overflow_risks.len() } else { 15 };
+        for r in report.overflow_risks.iter().take(limit) {
+            let _ = writeln!(
+                out,
+                "  [RISK] {}:{} `{}` [{}] -> {}",
+                r.rel_path,
+                r.line,
+                r.qual_name,
+                r.isolation_tier.as_str(),
+                r.mir_overflow_asserts.join(", ")
+            );
+        }
+        if report.overflow_risks.len() > limit {
+            let _ = writeln!(
+                out,
+                "  ... and {} more (pass -v or --report-out to inspect all)",
+                report.overflow_risks.len() - limit
+            );
+        }
+    }
+
+    if verbose && !report.verified_functions.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "STRICTLY VERIFIED FUNCTIONS (Lean 4 + con-ron, 0 overflow asserts):");
+        for v in &report.verified_functions {
+            let _ = writeln!(
+                out,
+                "  [OK] {}:{} `{}` [{}]",
+                v.rel_path,
+                v.line,
+                v.qual_name,
+                v.isolation_tier.as_str()
+            );
+        }
+    }
+
+    if verbose && !report.unproven_functions.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "CAPTURED UNPROVEN FUNCTIONS (needs manual Lean spec/invariant):");
+        for u in &report.unproven_functions {
+            let _ = writeln!(
+                out,
+                "  [UNPROVEN] {}:{} `{}` [{}] -> {}",
+                u.rel_path,
+                u.line,
+                u.qual_name,
+                u.isolation_tier.as_str(),
+                u.diagnostic.as_deref().unwrap_or("unproven")
+            );
+        }
+    }
+
+    if !report.exclusion_breakdown.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Uncovered Functions Breakdown (External Deps & Out-of-Profile Features):");
+        let mut items: Vec<(&String, &usize)> = report.exclusion_breakdown.iter().collect();
+        items.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (reason, count) in items {
+            let pct = if s.total_functions == 0 {
+                0.0
+            } else {
+                (*count as f64) * 100.0 / (s.total_functions as f64)
+            };
+            let _ = writeln!(
+                out,
+                "  - {:<30} {:>4} ({:>4.1}%)  {}",
+                reason,
+                count,
+                pct,
+                explain_exclusion_reason(reason)
+            );
+        }
+    }
+
+    let _ = writeln!(out, "======================================================================");
+    out
+}
+
+fn truncate_label(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_owned()
+    } else {
+        format!("{}...", &s[..max_len.saturating_sub(3)])
+    }
+}
+
+fn explain_exclusion_reason(reason: &str) -> &'static str {
+    if reason == ExclusionReason::AsyncFn.as_str() {
+        "async state machine / runtime executor"
+    } else if reason == ExclusionReason::UnsafeCode.as_str() {
+        "unsafe fn or unsafe block (needs manual Profile v2/v3 safety proof)"
+    } else if reason == ExclusionReason::GenericItem.as_str() {
+        "polymorphic generic (needs concrete --instantiate)"
+    } else if reason == ExclusionReason::FloatArithmetic.as_str() {
+        "IEEE-754 float ops (outside integer MIR semantics)"
+    } else if reason == ExclusionReason::NonScalarSignature.as_str() {
+        "heap/slice/ref/composite types in signature or body"
+    } else if reason == ExclusionReason::ExternalFieldOrMethod.as_str() {
+        "accesses non-scalar struct field or external self method"
+    } else if reason == ExclusionReason::ExternalDepCall.as_str() {
+        "calls external crate, std IO/alloc, or FFI"
+    } else if reason == ExclusionReason::UnsupportedControlOrMacro.as_str() {
+        "loop, closure, or non-trivial macro"
+    } else {
+        "isolated slice failed rustc metadata preflight"
+    }
+}

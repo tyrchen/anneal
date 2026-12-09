@@ -1,0 +1,735 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+// <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+// license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+// This file may not be copied, modified, or distributed except according to
+// those terms.
+
+//! Workspace discovery and AST-level production function census for
+//! `cargo anneal scan`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::Deserialize;
+use walkdir::WalkDir;
+
+/// One discovered user crate in the target Rust repository.
+#[derive(Clone, Debug)]
+pub struct DiscoveredCrate {
+    pub name: String,
+    pub manifest_dir: PathBuf,
+    pub source_files: Vec<PathBuf>,
+}
+
+/// Pure scalar type recognized by Anneal's Profile v1 automatic prover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarTy {
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    Bool,
+    Unit,
+}
+
+impl ScalarTy {
+    /// Parse a simple Rust scalar type name into [`ScalarTy`].
+    pub fn from_ident(name: &str) -> Option<Self> {
+        match name {
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32),
+            "u64" => Some(Self::U64),
+            "u128" => Some(Self::U128),
+            "usize" => Some(Self::Usize),
+            "i8" => Some(Self::I8),
+            "i16" => Some(Self::I16),
+            "i32" => Some(Self::I32),
+            "i64" => Some(Self::I64),
+            "i128" => Some(Self::I128),
+            "isize" => Some(Self::Isize),
+            "bool" => Some(Self::Bool),
+            _ => None,
+        }
+    }
+
+    /// Return the Rust spelling of this scalar type.
+    pub fn rust_str(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+            Self::Usize => "usize",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+            Self::Isize => "isize",
+            Self::Bool => "bool",
+            Self::Unit => "()",
+        }
+    }
+
+    /// Return a deterministic zero/default literal for sentinel returns.
+    pub fn zero_literal(self) -> &'static str {
+        match self {
+            Self::U8 => "0u8",
+            Self::U16 => "0u16",
+            Self::U32 => "0u32",
+            Self::U64 => "0u64",
+            Self::U128 => "0u128",
+            Self::Usize => "0usize",
+            Self::I8 => "0i8",
+            Self::I16 => "0i16",
+            Self::I32 => "0i32",
+            Self::I64 => "0i64",
+            Self::I128 => "0i128",
+            Self::Isize => "0isize",
+            Self::Bool => "false",
+            Self::Unit => "()",
+        }
+    }
+}
+
+/// Pure file-local constant definition (`const NAME: ScalarTy = expr;`).
+#[derive(Clone, Debug)]
+pub struct PureConst {
+    pub name: String,
+    pub ty: ScalarTy,
+    pub expr_src: String,
+}
+
+/// File-local unit-only enum (`enum E { A, B, ... }`), projected to `u32`
+/// constants in isolated slices so Profile v1 `AutoProve` handles them cleanly.
+#[derive(Clone, Debug)]
+pub struct PureUnitEnum {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+/// Pure scalar fields collected from a local `struct` definition.
+#[derive(Clone, Debug, Default)]
+pub struct StructFieldMap {
+    /// Maps `field_name -> ScalarTy` for every pure-scalar field on the struct.
+    pub scalar_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
+    /// for cross-file field/method resolution.
+    pub field_type_names: BTreeMap<String, String>,
+    /// All known field names (including non-scalar fields) for diagnostics.
+    pub all_fields: BTreeSet<String>,
+    /// Associated pure constants defined on `impl StructName`.
+    pub assoc_consts: Vec<PureConst>,
+}
+
+/// File-local pure declarations available during dependency isolation.
+#[derive(Clone, Debug, Default)]
+pub struct FileContext {
+    pub consts: Vec<PureConst>,
+    pub unit_enums: BTreeMap<String, PureUnitEnum>,
+    pub structs: BTreeMap<String, StructFieldMap>,
+    /// Inherent scalar-returning methods `(TypeName, method_name) -> ScalarTy`.
+    pub method_returns: BTreeMap<(String, String), ScalarTy>,
+}
+
+/// Workspace-wide resolved type & constant index across all user crates so
+/// cross-file unit enums, struct scalar fields, and inherent scalar methods
+/// resolve seamlessly during dependency isolation.
+#[derive(Clone, Debug, Default)]
+pub struct RepoTypeIndex {
+    pub unit_enums: BTreeMap<String, PureUnitEnum>,
+    pub structs: BTreeMap<String, StructFieldMap>,
+    pub method_returns: BTreeMap<(String, String), ScalarTy>,
+    pub crate_consts: BTreeMap<String, Vec<PureConst>>,
+}
+
+/// A single production function or inherent method discovered in a user crate.
+#[derive(Clone, Debug)]
+pub struct DiscoveredFunction {
+    pub crate_name: String,
+    pub file_path: PathBuf,
+    pub rel_path: String,
+    pub line: usize,
+    /// Qualified display name (e.g. `align_up` or `ScratchArena::checkpoint`).
+    pub qual_name: String,
+    /// Bare function identifier (e.g. `align_up` or `checkpoint`).
+    pub bare_name: String,
+    /// Enclosing `impl` type name if this is an inherent or trait method/assoc fn.
+    pub impl_type: Option<String>,
+    pub is_trait_impl: bool,
+    pub is_const: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+    pub has_generics: bool,
+    pub sig: syn::Signature,
+    pub block: syn::Block,
+}
+
+/// Parsed file census: its context declarations and all production functions.
+#[derive(Clone, Debug)]
+pub struct ParsedSourceFile {
+    pub crate_name: String,
+    pub file_path: PathBuf,
+    pub rel_path: String,
+    pub context: FileContext,
+    pub functions: Vec<DiscoveredFunction>,
+    pub parse_error: Option<String>,
+}
+
+/// Complete repository discovery output.
+#[derive(Clone, Debug)]
+pub struct RepoCensus {
+    pub repo_root: PathBuf,
+    pub crates: Vec<DiscoveredCrate>,
+    pub files: Vec<ParsedSourceFile>,
+    pub type_index: RepoTypeIndex,
+    pub external_dep_count: usize,
+}
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    packages: Vec<CargoPackage>,
+    workspace_members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CargoPackage {
+    id: String,
+    name: String,
+    manifest_path: PathBuf,
+    targets: Vec<CargoTarget>,
+    #[serde(default)]
+    dependencies: Vec<CargoDependency>,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct CargoDependency {
+    name: String,
+    kind: Option<String>,
+}
+
+/// Discover all user crates and parse every production `.rs` file in `repo_root`.
+pub fn discover_repo(
+    repo_root: &Path,
+    crate_filter: &[String],
+) -> Result<RepoCensus, String> {
+    let canonical_root = fs::canonicalize(repo_root)
+        .map_err(|e| format!("cannot resolve repository path {}: {e}", repo_root.display()))?;
+    let (crates, external_dep_count) =
+        discover_crates(&canonical_root, crate_filter)?;
+
+    let mut files = Vec::new();
+    for krate in &crates {
+        for path in &krate.source_files {
+            let rel_path = path
+                .strip_prefix(&canonical_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(parse_source_file(&krate.name, path, &rel_path));
+        }
+    }
+
+    let type_index = build_repo_type_index(&mut files);
+
+    Ok(RepoCensus {
+        repo_root: canonical_root,
+        crates,
+        files,
+        type_index,
+        external_dep_count,
+    })
+}
+
+fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
+    let mut index = RepoTypeIndex::default();
+
+    // Pass 1: collect all unit enums across all files so cross-file enum fields
+    // and return types resolve to `u32`.
+    for f in files.iter() {
+        for (k, v) in &f.context.unit_enums {
+            index.unit_enums.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let crate_c = index.crate_consts.entry(f.crate_name.clone()).or_default();
+        crate_c.extend(f.context.consts.iter().cloned());
+    }
+
+    // Pass 2: upgrade struct scalar fields referencing cross-file unit enums,
+    // collect all structs, and record inherent scalar-returning methods.
+    for f in files.iter_mut() {
+        for s in f.context.structs.values_mut() {
+            for (fname, raw_ty) in &s.field_type_names {
+                if !s.scalar_fields.contains_key(fname) && index.unit_enums.contains_key(raw_ty) {
+                    s.scalar_fields.insert(fname.clone(), ScalarTy::U32);
+                }
+            }
+        }
+        for (sname, smap) in &f.context.structs {
+            let entry = index.structs.entry(sname.clone()).or_default();
+            for (k, v) in &smap.scalar_fields {
+                entry.scalar_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.field_type_names {
+                entry.field_type_names.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            entry.all_fields.extend(smap.all_fields.iter().cloned());
+            for ac in &smap.assoc_consts {
+                if !entry.assoc_consts.iter().any(|x| x.name == ac.name) {
+                    entry.assoc_consts.push(ac.clone());
+                }
+            }
+        }
+        for func in &f.functions {
+            if let Some(ty_name) = &func.impl_type
+                && !func.is_trait_impl
+                && func.sig.inputs.iter().any(|a| matches!(a, syn::FnArg::Receiver(_)))
+                && let syn::ReturnType::Type(_, ret_ty) = &func.sig.output
+                && let Some(st) = parse_scalar_type(ret_ty, &index.unit_enums)
+            {
+                f.context
+                    .method_returns
+                    .entry((ty_name.clone(), func.bare_name.clone()))
+                    .or_insert(st);
+                index
+                    .method_returns
+                    .entry((ty_name.clone(), func.bare_name.clone()))
+                    .or_insert(st);
+            }
+        }
+    }
+
+    index
+}
+
+fn discover_crates(
+    repo_root: &Path,
+    crate_filter: &[String],
+) -> Result<(Vec<DiscoveredCrate>, usize), String> {
+    let manifest_path = repo_root.join("Cargo.toml");
+    if manifest_path.is_file() {
+        let output = Command::new("cargo")
+            .arg("metadata")
+            .arg("--no-deps")
+            .arg("--format-version")
+            .arg("1")
+            .arg("--manifest-path")
+            .arg(&manifest_path)
+            .output();
+        if let Ok(out) = output
+            && out.status.success()
+            && let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&out.stdout)
+        {
+            let member_ids: BTreeSet<&str> =
+                meta.workspace_members.iter().map(String::as_str).collect();
+            let member_names: BTreeSet<String> = meta
+                .packages
+                .iter()
+                .filter(|p| member_ids.contains(p.id.as_str()))
+                .map(|p| p.name.clone())
+                .collect();
+
+            let mut external_deps = BTreeSet::new();
+            let mut crates = Vec::new();
+            for pkg in meta.packages {
+                if !member_ids.contains(pkg.id.as_str()) {
+                    continue;
+                }
+                if !crate_filter.is_empty()
+                    && !crate_filter.iter().any(|f| f == &pkg.name)
+                {
+                    continue;
+                }
+                for dep in &pkg.dependencies {
+                    if dep.kind.as_deref() != Some("dev")
+                        && !member_names.contains(dep.name.as_str())
+                    {
+                        external_deps.insert(dep.name.clone());
+                    }
+                }
+                let manifest_dir = pkg
+                    .manifest_path
+                    .parent()
+                    .unwrap_or(repo_root)
+                    .to_path_buf();
+                let mut src_roots = BTreeSet::new();
+                for target in &pkg.targets {
+                    let is_prod = target.kind.iter().any(|k| {
+                        matches!(
+                            k.as_str(),
+                            "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "bin"
+                        )
+                    });
+                    if is_prod
+                        && let Some(dir) = target.src_path.parent()
+                    {
+                        src_roots.insert(dir.to_path_buf());
+                    }
+                }
+                let mut source_files = BTreeSet::new();
+                for src_root in src_roots {
+                    collect_rs_files(&src_root, &mut source_files);
+                }
+                crates.push(DiscoveredCrate {
+                    name: pkg.name,
+                    manifest_dir,
+                    source_files: source_files.into_iter().collect(),
+                });
+            }
+            crates.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok((crates, external_deps.len()));
+        }
+    }
+
+    // Fallback: scan directory directly for `.rs` files (standalone source tree).
+    let mut source_files = BTreeSet::new();
+    collect_rs_files(repo_root, &mut source_files);
+    if source_files.is_empty() {
+        return Err(format!(
+            "no Rust source files found under {}",
+            repo_root.display()
+        ));
+    }
+    let name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("root")
+        .to_owned();
+    Ok((
+        vec![DiscoveredCrate {
+            name,
+            manifest_dir: repo_root.to_path_buf(),
+            source_files: source_files.into_iter().collect(),
+        }],
+        0,
+    ))
+}
+
+fn collect_rs_files(root: &Path, out: &mut BTreeSet<PathBuf>) {
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_str().unwrap_or("");
+            !matches!(
+                name,
+                "target" | ".git" | "vendors" | "vendor" | "node_modules" | "tests" | "benches" | "examples"
+            )
+        })
+        .flatten()
+    {
+        let p = entry.path();
+        if entry.file_type().is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname == "build.rs" {
+                continue;
+            }
+            out.insert(p.to_path_buf());
+        }
+    }
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("test") {
+            return true;
+        }
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let tokens = quote::quote!(#attr).to_string();
+        tokens.contains("test")
+    })
+}
+
+/// Extract a simple scalar type from a `syn::Type`, resolving unit enums to `u32`.
+pub fn parse_scalar_type(
+    ty: &syn::Type,
+    unit_enums: &BTreeMap<String, PureUnitEnum>,
+) -> Option<ScalarTy> {
+    match ty {
+        syn::Type::Tuple(t) if t.elems.is_empty() => Some(ScalarTy::Unit),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            if !matches!(seg.arguments, syn::PathArguments::None) {
+                return None;
+            }
+            let ident = seg.ident.to_string();
+            if let Some(s) = ScalarTy::from_ident(&ident) {
+                return Some(s);
+            }
+            if unit_enums.contains_key(&ident) {
+                return Some(ScalarTy::U32);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSourceFile {
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            return ParsedSourceFile {
+                crate_name: crate_name.to_owned(),
+                file_path: path.to_path_buf(),
+                rel_path: rel_path.to_owned(),
+                context: FileContext::default(),
+                functions: Vec::new(),
+                parse_error: Some(format!("read error: {e}")),
+            };
+        }
+    };
+    let file = match syn::parse_file(&source) {
+        Ok(f) => f,
+        Err(e) => {
+            return ParsedSourceFile {
+                crate_name: crate_name.to_owned(),
+                file_path: path.to_path_buf(),
+                rel_path: rel_path.to_owned(),
+                context: FileContext::default(),
+                functions: Vec::new(),
+                parse_error: Some(format!("syn parse error: {e}")),
+            };
+        }
+    };
+
+    let mut context = FileContext::default();
+    let mut functions = Vec::new();
+    // Pass 1: collect enums, structs, and constants so Pass 2 knows all pure types.
+    collect_context_items(&file.items, &mut context);
+    // Pass 2: collect all production functions and inherent methods.
+    collect_functions(
+        crate_name,
+        path,
+        rel_path,
+        &file.items,
+        "",
+        &mut functions,
+    );
+
+    ParsedSourceFile {
+        crate_name: crate_name.to_owned(),
+        file_path: path.to_path_buf(),
+        rel_path: rel_path.to_owned(),
+        context,
+        functions,
+        parse_error: None,
+    }
+}
+
+fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
+    // First gather unit enums so struct fields/consts can recognize them.
+    for item in items {
+        match item {
+            syn::Item::Enum(e) if !has_cfg_test_attr(&e.attrs) && e.generics.params.is_empty() => {
+                if !e.variants.is_empty()
+                    && e.variants
+                        .iter()
+                        .all(|v| matches!(v.fields, syn::Fields::Unit))
+                {
+                    let name = e.ident.to_string();
+                    let variants = e.variants.iter().map(|v| v.ident.to_string()).collect();
+                    ctx.unit_enums
+                        .insert(name.clone(), PureUnitEnum { name, variants });
+                }
+            }
+            syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
+                if let Some((_, sub_items)) = &m.content {
+                    collect_context_items(sub_items, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for item in items {
+        match item {
+            syn::Item::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                if let Some(ty) = parse_scalar_type(&c.ty, &ctx.unit_enums) {
+                    let expr = &c.expr;
+                    ctx.consts.push(PureConst {
+                        name: c.ident.to_string(),
+                        ty,
+                        expr_src: quote::quote!(#expr).to_string(),
+                    });
+                }
+            }
+            syn::Item::Struct(s) if !has_cfg_test_attr(&s.attrs) => {
+                let mut fields = StructFieldMap::default();
+                if let syn::Fields::Named(named) = &s.fields {
+                    for f in &named.named {
+                        if let Some(ident) = &f.ident {
+                            let fname = ident.to_string();
+                            fields.all_fields.insert(fname.clone());
+                            if let Some(raw_ty) = extract_base_type_ident(&f.ty) {
+                                fields.field_type_names.insert(fname.clone(), raw_ty);
+                            }
+                            if let Some(ty) = parse_scalar_type(&f.ty, &ctx.unit_enums) {
+                                fields.scalar_fields.insert(fname, ty);
+                            }
+                        }
+                    }
+                }
+                ctx.structs.insert(s.ident.to_string(), fields);
+            }
+            syn::Item::Impl(imp) if !has_cfg_test_attr(&imp.attrs) && imp.trait_.is_none() => {
+                if let Some(type_name) = impl_self_type_name(&imp.self_ty) {
+                    let entry = ctx.structs.entry(type_name).or_default();
+                    for impl_item in &imp.items {
+                        if let syn::ImplItem::Const(c) = impl_item
+                            && let Some(ty) = parse_scalar_type(&c.ty, &ctx.unit_enums)
+                        {
+                            let expr = &c.expr;
+                            entry.assoc_consts.push(PureConst {
+                                name: c.ident.to_string(),
+                                ty,
+                                expr_src: quote::quote!(#expr).to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_base_type_ident(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            tp.path.segments.last().map(|s| s.ident.to_string())
+        }
+        syn::Type::Reference(r) => extract_base_type_ident(&r.elem),
+        _ => None,
+    }
+}
+
+fn impl_self_type_name(ty: &syn::Type) -> Option<String> {
+    if let syn::Type::Path(tp) = ty
+        && tp.qself.is_none()
+        && let Some(seg) = tp.path.segments.last()
+    {
+        return Some(seg.ident.to_string());
+    }
+    None
+}
+
+fn collect_functions(
+    crate_name: &str,
+    path: &Path,
+    rel_path: &str,
+    items: &[syn::Item],
+    mod_prefix: &str,
+    out: &mut Vec<DiscoveredFunction>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) if !has_cfg_test_attr(&f.attrs) => {
+                let bare = f.sig.ident.to_string();
+                let qual = if mod_prefix.is_empty() {
+                    bare.clone()
+                } else {
+                    format!("{mod_prefix}::{bare}")
+                };
+                out.push(DiscoveredFunction {
+                    crate_name: crate_name.to_owned(),
+                    file_path: path.to_path_buf(),
+                    rel_path: rel_path.to_owned(),
+                    line: f.sig.ident.span().start().line,
+                    qual_name: qual,
+                    bare_name: bare,
+                    impl_type: None,
+                    is_trait_impl: false,
+                    is_const: f.sig.constness.is_some(),
+                    is_async: f.sig.asyncness.is_some(),
+                    is_unsafe: f.sig.unsafety.is_some(),
+                    has_generics: !f.sig.generics.params.is_empty(),
+                    sig: f.sig.clone(),
+                    block: (*f.block).clone(),
+                });
+            }
+            syn::Item::Impl(imp) if !has_cfg_test_attr(&imp.attrs) => {
+                let type_name = impl_self_type_name(&imp.self_ty);
+                let trait_prefix = imp.trait_.as_ref().and_then(|(_, p, _)| {
+                    p.segments.last().map(|s| s.ident.to_string())
+                });
+                let impl_has_generics = !imp.generics.params.is_empty();
+                for impl_item in &imp.items {
+                    if let syn::ImplItem::Fn(m) = impl_item
+                        && !has_cfg_test_attr(&m.attrs)
+                    {
+                        let bare = m.sig.ident.to_string();
+                        let owner = match (&type_name, &trait_prefix) {
+                            (Some(t), Some(tr)) => format!("<{t} as {tr}>"),
+                            (Some(t), None) => t.clone(),
+                            (None, Some(tr)) => tr.clone(),
+                            (None, None) => "impl".to_owned(),
+                        };
+                        let qual = if mod_prefix.is_empty() {
+                            format!("{owner}::{bare}")
+                        } else {
+                            format!("{mod_prefix}::{owner}::{bare}")
+                        };
+                        out.push(DiscoveredFunction {
+                            crate_name: crate_name.to_owned(),
+                            file_path: path.to_path_buf(),
+                            rel_path: rel_path.to_owned(),
+                            line: m.sig.ident.span().start().line,
+                            qual_name: qual,
+                            bare_name: bare,
+                            impl_type: type_name.clone(),
+                            is_trait_impl: trait_prefix.is_some(),
+                            is_const: m.sig.constness.is_some(),
+                            is_async: m.sig.asyncness.is_some(),
+                            is_unsafe: m.sig.unsafety.is_some(),
+                            has_generics: impl_has_generics || !m.sig.generics.params.is_empty(),
+                            sig: m.sig.clone(),
+                            block: m.block.clone(),
+                        });
+                    }
+                }
+            }
+            syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
+                if let Some((_, sub_items)) = &m.content {
+                    let next_prefix = if mod_prefix.is_empty() {
+                        m.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", m.ident)
+                    };
+                    collect_functions(
+                        crate_name,
+                        path,
+                        rel_path,
+                        sub_items,
+                        &next_prefix,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}

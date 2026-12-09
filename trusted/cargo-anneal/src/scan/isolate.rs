@@ -1,0 +1,2332 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+// <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+// license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+// This file may not be copied, modified, or distributed except according to
+// those terms.
+
+//! Four-tier AST dependency isolation engine (`L0 exact_pure`,
+//! `L1 field_projected`, `L2 error_stripped`, `L3 boundary_projected`),
+//! dual-source Lean/prober emission, pure helper inlining, and batched
+//! `rustc` metadata pre-flight checking.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Command,
+};
+
+use quote::quote;
+use serde::Serialize;
+use syn::{
+    Expr, Pat, ReturnType, Stmt,
+    visit::{self, Visit},
+    visit_mut::{self, VisitMut},
+};
+
+use super::discovery::{
+    DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum, RepoTypeIndex,
+    ScalarTy, StructFieldMap, parse_scalar_type,
+};
+
+/// Degree of AST dependency isolation applied to produce a standalone slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationTier {
+    /// Exact pure scalar function copied verbatim (zero structural rewrites).
+    L0ExactPure,
+    /// `&self`/`self`/`&mut self` method whose accessed fields are all pure
+    /// scalars (including nested scalar fields and unit enums).
+    L1FieldProjected,
+    /// Function returning `Option<PureT>` or `Result<PureT, ExternalErr>` with
+    /// external error construction stripped while preserving all pure logic.
+    L2ErrorStripped,
+    /// Function isolated across external-dependency boundaries via scalar-query
+    /// projection (`len`/`is_empty`/workspace scalar methods), struct/slice
+    /// parameter projection, or composite/tuple return digesting.
+    L3BoundaryProjected,
+}
+
+impl IsolationTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L0ExactPure => "L0:exact_pure",
+            Self::L1FieldProjected => "L1:field_projected",
+            Self::L2ErrorStripped => "L2:error_stripped",
+            Self::L3BoundaryProjected => "L3:boundary_projected",
+        }
+    }
+}
+
+/// Reason a production function could not be isolated into the Lean 4 scalar
+/// verification slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionReason {
+    AsyncFn,
+    UnsafeCode,
+    GenericItem,
+    FloatArithmetic,
+    NonScalarSignature,
+    ExternalFieldOrMethod,
+    ExternalDepCall,
+    UnsupportedControlOrMacro,
+    IsolationCompileFailed,
+}
+
+impl ExclusionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AsyncFn => "async_fn",
+            Self::UnsafeCode => "unsafe_code",
+            Self::GenericItem => "generic_item",
+            Self::FloatArithmetic => "float_arithmetic",
+            Self::NonScalarSignature => "non_scalar_signature",
+            Self::ExternalFieldOrMethod => "external_field_or_method",
+            Self::ExternalDepCall => "external_dep_call",
+            Self::UnsupportedControlOrMacro => "unsupported_control_or_macro",
+            Self::IsolationCompileFailed => "isolation_compile_failed",
+        }
+    }
+}
+
+/// Formal parameter metadata for a generated isolated function (used by the
+/// boundary counterexample prober).
+#[derive(Clone, Debug, Serialize)]
+pub struct IsolatedParam {
+    pub name: String,
+    pub display_name: String,
+    pub ty: String,
+}
+
+/// An isolated standalone Rust function ready to compile into a `#![no_std]`
+/// verification unit for Anneal and a `-C overflow-checks=yes` prober.
+#[derive(Clone, Debug)]
+pub struct IsolatedFunction {
+    pub id: usize,
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub orig_qual_name: String,
+    /// Unique Rust function name in the isolated verification crate.
+    pub isolated_name: String,
+    pub tier: IsolationTier,
+    pub notes: Vec<String>,
+    pub params: Vec<IsolatedParam>,
+    pub ret_ty: ScalarTy,
+    /// Supporting pure consts/enum constants needed by this function.
+    pub support_decls: Vec<String>,
+    /// Standalone Rust function source tuned for Lean 4 Profile v1 `AutoProve`
+    /// (zero external `Call` terminators; `wrapping_*`/`max`/`min`/`clamp`
+    /// lowered to semantically identical wrapping scalar ops).
+    pub fn_source: String,
+    /// Standalone Rust function source preserving original `wrapping_*`,
+    /// `checked_*`, and `clamp` calls for `-C overflow-checks=yes` MIR audit
+    /// and concrete counterexample probing without false positives.
+    pub probe_fn_source: String,
+}
+
+/// A function that was excluded during dependency isolation, with exact cause.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExcludedFunction {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub qual_name: String,
+    pub reason: ExclusionReason,
+    pub detail: String,
+}
+
+/// Isolation outcome for the entire repository.
+#[derive(Clone, Debug)]
+pub struct IsolationOutcome {
+    pub isolated: Vec<IsolatedFunction>,
+    pub excluded: Vec<ExcludedFunction>,
+}
+
+/// Classification of the function's return type for L0/L1/L2/L3 handling.
+#[derive(Clone, Debug)]
+enum RetShape {
+    /// Direct pure scalar (including `()`).
+    Scalar(ScalarTy),
+    /// `Option<ScalarTy>` (projected to `ScalarTy`, or `bool` when `Option<()>`).
+    OptionOf(ScalarTy),
+    /// `Result<ScalarTy, _>` (projected to `ScalarTy`, or `bool` when `Result<()>`).
+    ResultOf(ScalarTy),
+    /// Direct pure scalar tuple `(S1, S2, ...)` folded to `u64`.
+    TupleOf,
+    /// `Option<(S1, ...)>` or `Result<(S1, ...), E>` folded to `u64`.
+    WrappedTupleOf,
+    /// Direct local struct / `Self` return whose scalar field expressions are
+    /// folded to `u64`.
+    CompositeStruct(String),
+    /// `Option<Struct>` or `Result<Struct, E>` whose scalar field expressions
+    /// are folded to `u64`.
+    WrappedCompositeStruct(String),
+}
+
+impl RetShape {
+    fn projected_ret(&self) -> ScalarTy {
+        match self {
+            Self::Scalar(t) => *t,
+            Self::OptionOf(ScalarTy::Unit) | Self::ResultOf(ScalarTy::Unit) => ScalarTy::Bool,
+            Self::OptionOf(t) | Self::ResultOf(t) => *t,
+            Self::TupleOf
+            | Self::WrappedTupleOf
+            | Self::CompositeStruct(_)
+            | Self::WrappedCompositeStruct(_) => ScalarTy::U64,
+        }
+    }
+
+    fn is_wrapped(&self) -> bool {
+        matches!(
+            self,
+            Self::OptionOf(_)
+                | Self::ResultOf(_)
+                | Self::WrappedTupleOf
+                | Self::WrappedCompositeStruct(_)
+        )
+    }
+
+    fn is_composite(&self) -> bool {
+        matches!(
+            self,
+            Self::TupleOf
+                | Self::WrappedTupleOf
+                | Self::CompositeStruct(_)
+                | Self::WrappedCompositeStruct(_)
+        )
+    }
+
+    fn sentinel_expr(&self) -> Expr {
+        let lit = self.projected_ret().zero_literal();
+        syn::parse_str::<Expr>(lit).unwrap_or_else(|_| syn::parse_quote!(0u64))
+    }
+}
+
+/// Pure scalar methods supported natively in Lean/probe slices.
+const ALLOWED_SCALAR_METHODS: &[&str] = &[
+    "max",
+    "min",
+    "clamp",
+    "abs",
+    "unsigned_abs",
+    "abs_diff",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "wrapping_div",
+    "wrapping_rem",
+    "wrapping_neg",
+    "wrapping_shl",
+    "wrapping_shr",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "saturating_div",
+    "saturating_neg",
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "checked_shl",
+    "checked_shr",
+    "leading_zeros",
+    "trailing_zeros",
+    "leading_ones",
+    "trailing_ones",
+    "count_ones",
+    "count_zeros",
+    "swap_bytes",
+    "reverse_bits",
+    "rotate_left",
+    "rotate_right",
+    "is_power_of_two",
+    "next_power_of_two",
+    "div_ceil",
+    "next_multiple_of",
+    "isqrt",
+    "ilog2",
+    "to_le",
+    "to_be",
+    "from_le",
+    "from_be",
+    "unwrap_or",
+    "is_multiple_of",
+];
+
+/// Standard Rust zero-arg (or simple) query methods on non-scalar containers /
+/// options / handles that return a well-known scalar type and can be projected
+/// at L3 isolation boundaries.
+fn standard_external_query_return(method: &str, arg_count: usize) -> Option<ScalarTy> {
+    match (method, arg_count) {
+        (
+            "len"
+            | "capacity"
+            | "len_bytes"
+            | "byte_len"
+            | "allocated_bytes"
+            | "used_bytes"
+            | "count"
+            | "num_elements"
+            | "size"
+            | "remaining"
+            | "bytes_len",
+            0,
+        ) => Some(ScalarTy::Usize),
+        (
+            "is_empty"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "is_valid"
+            | "is_enabled"
+            | "is_finite"
+            | "is_nan"
+            | "is_infinite"
+            | "is_ascii"
+            | "exists"
+            | "is_dir"
+            | "is_file",
+            0,
+        ) => Some(ScalarTy::Bool),
+        ("contains" | "contains_key" | "starts_with" | "ends_with", 1) => Some(ScalarTy::Bool),
+        _ => None,
+    }
+}
+
+/// Merged view of file-local + workspace-wide type definitions.
+struct ResolvedContext<'a> {
+    file_ctx: &'a FileContext,
+    repo_idx: &'a RepoTypeIndex,
+    crate_name: &'a str,
+}
+
+impl<'a> ResolvedContext<'a> {
+    fn unit_enum(&self, name: &str) -> Option<&'a PureUnitEnum> {
+        self.file_ctx
+            .unit_enums
+            .get(name)
+            .or_else(|| self.repo_idx.unit_enums.get(name))
+    }
+
+    fn is_unit_enum(&self, name: &str) -> bool {
+        self.unit_enum(name).is_some()
+    }
+
+    fn struct_map(&self, name: &str) -> Option<&'a StructFieldMap> {
+        self.file_ctx
+            .structs
+            .get(name)
+            .or_else(|| self.repo_idx.structs.get(name))
+    }
+
+    fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
+        parse_scalar_type(ty, &self.file_ctx.unit_enums)
+            .or_else(|| parse_scalar_type(ty, &self.repo_idx.unit_enums))
+    }
+
+    fn method_return(&self, ty_name: &str, method: &str) -> Option<ScalarTy> {
+        let key = (ty_name.to_owned(), method.to_owned());
+        self.file_ctx
+            .method_returns
+            .get(&key)
+            .or_else(|| self.repo_idx.method_returns.get(&key))
+            .copied()
+    }
+
+    fn all_consts(&self) -> Vec<&'a PureConst> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for c in &self.file_ctx.consts {
+            if seen.insert(c.name.as_str()) {
+                out.push(c);
+            }
+        }
+        if let Some(crate_consts) = self.repo_idx.crate_consts.get(self.crate_name) {
+            for c in crate_consts {
+                if seen.insert(c.name.as_str()) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a field access chain like `["self", "lm_head", "out_dim"]` or
+    /// `["cfg", "hidden_size"]` given the root variable's type name.
+    fn resolve_field_chain(&self, root_type: &str, fields: &[String]) -> Option<ScalarTy> {
+        let mut cur_ty = root_type;
+        for (idx, fname) in fields.iter().enumerate() {
+            let smap = self.struct_map(cur_ty)?;
+            if idx + 1 == fields.len() {
+                if let Some(st) = smap.scalar_fields.get(fname).copied() {
+                    return Some(st);
+                }
+                if let Some(raw) = smap.field_type_names.get(fname)
+                    && self.is_unit_enum(raw)
+                {
+                    return Some(ScalarTy::U32);
+                }
+                return None;
+            }
+            cur_ty = smap.field_type_names.get(fname)?.as_str();
+        }
+        None
+    }
+
+    /// Resolve the struct type name of a receiver chain like `["self", "buf"]`
+    /// -> `"MetalBuffer"`.
+    fn resolve_chain_type_name(&self, root_type: &str, fields: &[String]) -> Option<&'a str> {
+        let mut cur_ty: Option<&'a str> = None;
+        let mut current = root_type;
+        for fname in fields {
+            let smap = self.struct_map(current)?;
+            let next = smap.field_type_names.get(fname)?.as_str();
+            cur_ty = Some(next);
+            current = next;
+        }
+        cur_ty
+    }
+}
+
+/// Extract a dotted field chain from an expression: `self.a.b` -> `("self", ["a", "b"])`.
+fn extract_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
+    match expr {
+        Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
+            Some((ep.path.segments[0].ident.to_string(), Vec::new()))
+        }
+        Expr::Field(ef) => {
+            let syn::Member::Named(ident) = &ef.member else {
+                return None;
+            };
+            let (root, mut chain) = extract_field_chain(&ef.base)?;
+            chain.push(ident.to_string());
+            Some((root, chain))
+        }
+        _ => None,
+    }
+}
+
+/// Extract base type ident from a parameter type (`&TextConfig` -> `Some("TextConfig")`).
+fn param_struct_ident(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            Some(seg.ident.to_string())
+        }
+        syn::Type::Reference(r) => param_struct_ident(&r.elem),
+        _ => None,
+    }
+}
+
+fn is_container_or_ref_param(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(_) | syn::Type::Slice(_) => true,
+        syn::Type::Path(tp) if tp.qself.is_none() => tp.path.segments.last().is_some_and(|s| {
+            matches!(
+                s.ident.to_string().as_str(),
+                "String" | "Vec" | "Option" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet" | "VecDeque" | "PathBuf"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn contains_float_type(ty: &syn::Type) -> bool {
+    let s = quote!(#ty).to_string();
+    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| matches!(tok, "f16" | "f32" | "f64" | "f128"))
+}
+
+fn classify_return_type(
+    ret: &ReturnType,
+    impl_type: Option<&str>,
+    rctx: &ResolvedContext<'_>,
+) -> Result<RetShape, ExclusionReason> {
+    let ty = match ret {
+        ReturnType::Default => return Ok(RetShape::Scalar(ScalarTy::Unit)),
+        ReturnType::Type(_, ty) => ty.as_ref(),
+    };
+    if contains_float_type(ty) {
+        return Err(ExclusionReason::FloatArithmetic);
+    }
+    if let Some(s) = rctx.parse_scalar(ty) {
+        return Ok(RetShape::Scalar(s));
+    }
+    if let syn::Type::Tuple(tup) = ty
+        && !tup.elems.is_empty()
+        && tup.elems.iter().all(|e| rctx.parse_scalar(e).is_some())
+    {
+        return Ok(RetShape::TupleOf);
+    }
+    if let syn::Type::Path(tp) = ty
+        && tp.qself.is_none()
+        && let Some(seg) = tp.path.segments.last()
+    {
+        let name = seg.ident.to_string();
+        if (name == "Option" || name == "Result")
+            && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+            && let Some(syn::GenericArgument::Type(inner_ty)) = ab.args.first()
+        {
+            if contains_float_type(inner_ty) {
+                return Err(ExclusionReason::FloatArithmetic);
+            }
+            if let Some(inner) = rctx.parse_scalar(inner_ty) {
+                return Ok(if name == "Option" {
+                    RetShape::OptionOf(inner)
+                } else {
+                    RetShape::ResultOf(inner)
+                });
+            }
+            if let syn::Type::Tuple(tup) = inner_ty
+                && !tup.elems.is_empty()
+                && tup.elems.iter().all(|e| rctx.parse_scalar(e).is_some())
+            {
+                return Ok(RetShape::WrappedTupleOf);
+            }
+            if let Some(sname) = resolve_struct_ret_name(inner_ty, impl_type, rctx) {
+                return Ok(RetShape::WrappedCompositeStruct(sname));
+            }
+        }
+        if let Some(sname) = resolve_struct_ret_name(ty, impl_type, rctx) {
+            return Ok(RetShape::CompositeStruct(sname));
+        }
+    }
+    Err(ExclusionReason::NonScalarSignature)
+}
+
+fn resolve_struct_ret_name(
+    ty: &syn::Type,
+    impl_type: Option<&str>,
+    rctx: &ResolvedContext<'_>,
+) -> Option<String> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let seg = tp.path.segments.last()?;
+    let ident = seg.ident.to_string();
+    let resolved = if ident == "Self" {
+        impl_type?.to_owned()
+    } else {
+        ident
+    };
+    let smap = rctx.struct_map(&resolved)?;
+    if smap.scalar_fields.is_empty() {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Pure same-file helper function eligible for AST inlining (eliminates `Call`
+/// terminators so Lean 4 `AutoProve` discharges callers automatically).
+#[derive(Clone, Debug)]
+struct InlinableHelper {
+    params: Vec<String>,
+    block: syn::Block,
+    used_consts: Vec<String>,
+}
+
+/// Pure scalar explicit parameter retained directly in the isolated signature.
+#[derive(Clone, Debug)]
+struct ScalarParamSpec {
+    name: String,
+    ty: ScalarTy,
+    is_mut: bool,
+}
+
+/// One projected external scalar expression (e.g. `self.buf.len_bytes()` -> `__ext_0: usize`).
+#[derive(Clone, Debug)]
+struct ExternalQueryProjection {
+    param_name: String,
+    display_name: String,
+    ty: ScalarTy,
+}
+
+/// Recognize `a.checked_add(b)` / `a.checked_sub(b)` wrapped in `?`, `.ok_or(...)`,
+/// `.ok_or_else(...)`, `.is_none_or(|v| ...)`, or `.is_some_and(|v| ...)`.
+enum CheckedPattern<'a> {
+    TryChecked {
+        op: &'static str,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+    },
+    PredChecked {
+        op: &'static str,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+        pred_kind: &'static str, // "is_none_or" | "is_some_and"
+        binding: String,
+        body: &'a Expr,
+    },
+}
+
+fn match_checked_try(expr: &Expr) -> Option<CheckedPattern<'_>> {
+    let Expr::Try(t) = expr else {
+        return None;
+    };
+    let inner = t.expr.as_ref();
+    // Case A: `lhs.checked_add(rhs)?`
+    if let Expr::MethodCall(mc) = inner {
+        let m = mc.method.to_string();
+        if (m == "checked_add" || m == "checked_sub") && mc.args.len() == 1 {
+            return Some(CheckedPattern::TryChecked {
+                op: if m == "checked_add" { "checked_add" } else { "checked_sub" },
+                lhs: &mc.receiver,
+                rhs: &mc.args[0],
+            });
+        }
+        // Case B: `lhs.checked_add(rhs).ok_or(...)?` or `.ok_or_else(|| ...)?`
+        if (m == "ok_or" || m == "ok_or_else")
+            && let Expr::MethodCall(inner_mc) = mc.receiver.as_ref()
+        {
+            let im = inner_mc.method.to_string();
+            if (im == "checked_add" || im == "checked_sub") && inner_mc.args.len() == 1 {
+                return Some(CheckedPattern::TryChecked {
+                    op: if im == "checked_add" {
+                        "checked_add"
+                    } else {
+                        "checked_sub"
+                    },
+                    lhs: &inner_mc.receiver,
+                    rhs: &inner_mc.args[0],
+                });
+            }
+        }
+    }
+    None
+}
+
+fn match_checked_pred(expr: &Expr) -> Option<CheckedPattern<'_>> {
+    let Expr::MethodCall(mc) = expr else {
+        return None;
+    };
+    let m = mc.method.to_string();
+    let pred_kind = match m.as_str() {
+        "is_none_or" => "is_none_or",
+        "is_some_and" => "is_some_and",
+        _ => return None,
+    };
+    if mc.args.len() != 1 {
+        return None;
+    }
+    let Expr::Closure(cl) = &mc.args[0] else {
+        return None;
+    };
+    if cl.inputs.len() != 1 {
+        return None;
+    }
+    let binding = match &cl.inputs[0] {
+        Pat::Ident(pi) => pi.ident.to_string(),
+        _ => return None,
+    };
+    let Expr::MethodCall(inner_mc) = mc.receiver.as_ref() else {
+        return None;
+    };
+    let im = inner_mc.method.to_string();
+    if (im == "checked_add" || im == "checked_sub") && inner_mc.args.len() == 1 {
+        return Some(CheckedPattern::PredChecked {
+            op: if im == "checked_add" {
+                "checked_add"
+            } else {
+                "checked_sub"
+            },
+            lhs: &inner_mc.receiver,
+            rhs: &inner_mc.args[0],
+            pred_kind,
+            binding,
+            body: &cl.body,
+        });
+    }
+    None
+}
+
+/// Parse `matches!(expr, pat)` macro tokens into `(expr, pat)`.
+fn parse_matches_macro(mac: &syn::Macro) -> Option<(Expr, Pat)> {
+    struct MatchesInput {
+        expr: Expr,
+        pat: Pat,
+    }
+    impl syn::parse::Parse for MatchesInput {
+        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+            let expr: Expr = input.parse()?;
+            let _comma: syn::Token![,] = input.parse()?;
+            let pat: Pat = Pat::parse_multi_with_leading_vert(input)?;
+            if !input.is_empty() {
+                return Err(input.error("matches! guard not supported"));
+            }
+            Ok(Self { expr, pat })
+        }
+    }
+    let parsed: MatchesInput = syn::parse2(mac.tokens.clone()).ok()?;
+    Some((parsed.expr, parsed.pat))
+}
+
+struct BodyInspector<'a> {
+    rctx: &'a ResolvedContext<'a>,
+    impl_type: Option<&'a str>,
+    ret_shape: &'a RetShape,
+    inlinable_helpers: &'a BTreeMap<String, InlinableHelper>,
+    struct_params: &'a BTreeMap<String, String>,
+    opaque_params: &'a BTreeSet<String>,
+    /// Projected field chains `(root, chain) -> ScalarTy` (for `self.*` and struct params).
+    projected_fields: BTreeMap<(String, Vec<String>), ScalarTy>,
+    /// Projected external scalar queries `canonical_key -> ExternalQueryProjection`.
+    ext_queries: BTreeMap<String, ExternalQueryProjection>,
+    used_helpers: BTreeSet<String>,
+    used_l3: bool,
+    saw_meaningful_scalar_work: bool,
+    rejection: Option<(ExclusionReason, String)>,
+}
+
+impl<'a> BodyInspector<'a> {
+    fn reject(&mut self, reason: ExclusionReason, detail: impl Into<String>) {
+        if self.rejection.is_none() {
+            self.rejection = Some((reason, detail.into()));
+        }
+    }
+
+    fn record_ext_query(&mut self, expr: &Expr, ty: ScalarTy) {
+        let key = canonical_expr_key(expr);
+        self.used_l3 = true;
+        if !self.ext_queries.contains_key(&key) {
+            let idx = self.ext_queries.len();
+            self.ext_queries.insert(
+                key.clone(),
+                ExternalQueryProjection {
+                    param_name: format!("__ext_{idx}"),
+                    display_name: humanize_expr_key(expr),
+                    ty,
+                },
+            );
+        }
+    }
+
+    /// Try to interpret `mc` as an L3 external scalar query (e.g. `self.buf.len_bytes()`,
+    /// `self.items.is_empty()`, `s.len()`, `self.mtp.is_some()`).
+    fn try_project_ext_method(&mut self, mc: &syn::ExprMethodCall) -> Option<ScalarTy> {
+        let mname = mc.method.to_string();
+        // Do NOT project methods called directly on pure scalar values (like `val.max(16)`).
+        if ALLOWED_SCALAR_METHODS.contains(&mname.as_str()) {
+            return None;
+        }
+        // Check if receiver is a field chain rooted at `self`, a struct param, or an opaque param.
+        if let Some((root, chain)) = extract_field_chain(&mc.receiver) {
+            let is_known_root = root == "self"
+                || self.struct_params.contains_key(&root)
+                || self.opaque_params.contains(&root);
+            if !is_known_root {
+                return None;
+            }
+            // If `chain` already resolves to a pure scalar field, do not treat as external query.
+            if let Some(root_ty) = self.root_type_name(&root) {
+                if !chain.is_empty() && self.rctx.resolve_field_chain(root_ty, &chain).is_some() {
+                    return None;
+                }
+                // Check workspace-wide inherent scalar method return type first!
+                if let Some(recv_ty) = if chain.is_empty() {
+                    Some(root_ty)
+                } else {
+                    self.rctx.resolve_chain_type_name(root_ty, &chain)
+                } && mc.args.is_empty()
+                    && let Some(ret_ty) = self.rctx.method_return(recv_ty, &mname)
+                {
+                    return Some(ret_ty);
+                }
+            }
+            // Fall back to standard Rust scalar query methods (`len`, `is_empty`, `is_some`, ...).
+            if let Some(ret_ty) = standard_external_query_return(&mname, mc.args.len()) {
+                return Some(ret_ty);
+            }
+        }
+        None
+    }
+
+    fn root_type_name(&self, root: &str) -> Option<&str> {
+        if root == "self" {
+            self.impl_type
+        } else {
+            self.struct_params.get(root).map(String::as_str)
+        }
+    }
+
+    fn inspect_composite_return_expr(&mut self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(call) => {
+                if let Expr::Path(ep) = call.func.as_ref()
+                    && let Some(last) = ep.path.segments.last()
+                {
+                    let name = last.ident.to_string();
+                    if self.ret_shape.is_wrapped() && name == "Err" {
+                        return true;
+                    }
+                    if self.ret_shape.is_wrapped()
+                        && (name == "Ok" || name == "Some")
+                        && call.args.len() == 1
+                    {
+                        return self.inspect_composite_return_expr(&call.args[0]);
+                    }
+                }
+                false
+            }
+            Expr::Path(ep) if self.ret_shape.is_wrapped() && ep.path.is_ident("None") => true,
+            Expr::Tuple(tup)
+                if matches!(self.ret_shape, RetShape::TupleOf | RetShape::WrappedTupleOf) =>
+            {
+                for elem in &tup.elems {
+                    self.visit_expr(elem);
+                }
+                self.saw_meaningful_scalar_work = true;
+                true
+            }
+            Expr::Struct(es)
+                if matches!(
+                    self.ret_shape,
+                    RetShape::CompositeStruct(_) | RetShape::WrappedCompositeStruct(_)
+                ) =>
+            {
+                let target_struct = match self.ret_shape {
+                    RetShape::CompositeStruct(s) | RetShape::WrappedCompositeStruct(s) => {
+                        s.as_str()
+                    }
+                    _ => "",
+                };
+                let smap = self.rctx.struct_map(target_struct);
+                let mut kept_any = false;
+                for field in &es.fields {
+                    let syn::Member::Named(fname) = &field.member else {
+                        continue;
+                    };
+                    let fstr = fname.to_string();
+                    let is_scalar_field = smap.is_some_and(|m| {
+                        m.scalar_fields.contains_key(&fstr)
+                            || m.field_type_names
+                                .get(&fstr)
+                                .is_some_and(|t| self.rctx.is_unit_enum(t))
+                    });
+                    if is_scalar_field {
+                        self.visit_expr(&field.expr);
+                        kept_any = true;
+                        self.saw_meaningful_scalar_work = true;
+                    }
+                    // Non-scalar fields (e.g. `raw: self.raw.clone()`) are cleanly
+                    // projected out at the L3 return boundary!
+                }
+                kept_any
+            }
+            Expr::If(eif) => {
+                self.visit_expr(&eif.cond);
+                self.saw_meaningful_scalar_work = true;
+                self.inspect_composite_block(&eif.then_branch)
+                    && eif
+                        .else_branch
+                        .as_ref()
+                        .is_some_and(|(_, e)| self.inspect_composite_return_expr(e))
+            }
+            Expr::Block(eb) => self.inspect_composite_block(&eb.block),
+            Expr::Match(em) => {
+                self.visit_expr(&em.expr);
+                self.saw_meaningful_scalar_work = true;
+                em.arms
+                    .iter()
+                    .all(|arm| self.inspect_composite_return_expr(&arm.body))
+            }
+            _ => false,
+        }
+    }
+
+    fn inspect_composite_block(&mut self, block: &syn::Block) -> bool {
+        let len = block.stmts.len();
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            if idx + 1 == len
+                && let Stmt::Expr(expr, None) = stmt
+            {
+                return self.inspect_composite_return_expr(expr);
+            }
+            self.visit_stmt(stmt);
+            if self.rejection.is_some() {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+impl<'ast> Visit<'ast> for BodyInspector<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.rejection.is_some() {
+            return;
+        }
+        match expr {
+            Expr::Unsafe(_) => {
+                self.reject(ExclusionReason::UnsafeCode, "body contains unsafe block");
+                return;
+            }
+            Expr::Async(_) | Expr::Await(_) => {
+                self.reject(ExclusionReason::AsyncFn, "body contains async/await");
+                return;
+            }
+            Expr::Binary(_) | Expr::If(_) | Expr::Match(_) => {
+                self.saw_meaningful_scalar_work = true;
+            }
+            Expr::Lit(l) => {
+                if matches!(l.lit, syn::Lit::Float(_)) {
+                    self.reject(
+                        ExclusionReason::FloatArithmetic,
+                        "body uses floating-point literal",
+                    );
+                    return;
+                }
+                if matches!(
+                    l.lit,
+                    syn::Lit::Str(_) | syn::Lit::ByteStr(_) | syn::Lit::CStr(_)
+                ) {
+                    self.reject(
+                        ExclusionReason::ExternalDepCall,
+                        "body uses string/byte-slice literal outside stripped error branch",
+                    );
+                    return;
+                }
+            }
+            Expr::Cast(c) => {
+                if contains_float_type(&c.ty) {
+                    self.reject(ExclusionReason::FloatArithmetic, "body casts to/from float");
+                    return;
+                }
+                if self.rctx.parse_scalar(&c.ty).is_none() {
+                    let cast_ty = &c.ty;
+                    self.reject(
+                        ExclusionReason::NonScalarSignature,
+                        format!("non-scalar cast target `{}`", quote!(#cast_ty)),
+                    );
+                    return;
+                }
+            }
+            Expr::Closure(_) => {
+                self.reject(
+                    ExclusionReason::UnsupportedControlOrMacro,
+                    "body contains closure",
+                );
+                return;
+            }
+            Expr::Loop(_) | Expr::While(_) | Expr::ForLoop(_) => {
+                self.reject(
+                    ExclusionReason::UnsupportedControlOrMacro,
+                    "body contains loop (requires manual loop invariant)",
+                );
+                return;
+            }
+            Expr::Macro(m) => {
+                let mname = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if mname == "matches"
+                    && let Some((target_expr, _pat)) = parse_matches_macro(&m.mac)
+                {
+                    self.visit_expr(&target_expr);
+                    self.saw_meaningful_scalar_work = true;
+                    return;
+                }
+                self.reject(
+                    ExclusionReason::UnsupportedControlOrMacro,
+                    format!("body invokes macro `{mname}!`"),
+                );
+                return;
+            }
+            Expr::Return(eret) => {
+                if self.ret_shape.is_composite() {
+                    if let Some(val) = &eret.expr {
+                        if !self.inspect_composite_return_expr(val) {
+                            self.reject(
+                                ExclusionReason::NonScalarSignature,
+                                "return expression is not a projectable composite/error value",
+                            );
+                        }
+                    } else {
+                        self.reject(
+                            ExclusionReason::NonScalarSignature,
+                            "bare return in composite-return function",
+                        );
+                    }
+                    return;
+                }
+            }
+            Expr::Field(_) => {
+                if let Some((root, chain)) = extract_field_chain(expr)
+                    && !chain.is_empty()
+                    && let Some(root_ty) = self.root_type_name(&root)
+                {
+                    if let Some(st) = self.rctx.resolve_field_chain(root_ty, &chain) {
+                        if root != "self" || chain.len() > 1 {
+                            self.used_l3 = true;
+                        }
+                        self.projected_fields.insert((root, chain), st);
+                        return;
+                    }
+                    self.reject(
+                        ExclusionReason::ExternalFieldOrMethod,
+                        format!(
+                            "{root}.{} is not a pure scalar field on {root_ty}",
+                            chain.join(".")
+                        ),
+                    );
+                    return;
+                }
+                self.reject(
+                    ExclusionReason::ExternalFieldOrMethod,
+                    format!("non-scalar field access `{}`", quote!(#expr)),
+                );
+                return;
+            }
+            Expr::Path(ep) => {
+                if ep.path.is_ident("self") {
+                    let is_unit_enum = self
+                        .impl_type
+                        .is_some_and(|t| self.rctx.is_unit_enum(t));
+                    if !is_unit_enum {
+                        self.reject(
+                            ExclusionReason::ExternalFieldOrMethod,
+                            "uses bare `self` value (cannot project to pure fields)",
+                        );
+                        return;
+                    }
+                } else if ep.qself.is_none()
+                    && ep.path.segments.len() == 1
+                {
+                    let ident = ep.path.segments[0].ident.to_string();
+                    if self.struct_params.contains_key(&ident)
+                        || self.opaque_params.contains(&ident)
+                    {
+                        self.reject(
+                            ExclusionReason::NonScalarSignature,
+                            format!("uses non-scalar parameter `{ident}` as a whole value"),
+                        );
+                        return;
+                    }
+                }
+            }
+            Expr::Call(call) => {
+                if let Expr::Path(ep) = call.func.as_ref() {
+                    let segs: Vec<String> = ep
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    let last = segs.last().map(String::as_str).unwrap_or("");
+                    if self.ret_shape.is_wrapped() && last == "Err" {
+                        return;
+                    }
+                    if self.ret_shape.is_wrapped() && (last == "Ok" || last == "Some") {
+                        for arg in &call.args {
+                            self.visit_expr(arg);
+                        }
+                        return;
+                    }
+                    // Same-file pure helper inlining (`align_up(...)` or `Self::foo(...)`).
+                    let helper_key = if segs.len() == 1 {
+                        Some(last.to_owned())
+                    } else if segs.len() == 2 && segs[0] == "Self" {
+                        self.impl_type.map(|t| format!("{t}::{last}"))
+                    } else if segs.len() == 2 {
+                        Some(format!("{}::{last}", segs[0]))
+                    } else {
+                        None
+                    };
+                    if let Some(hk) = helper_key
+                        && self.inlinable_helpers.contains_key(&hk)
+                    {
+                        self.used_helpers.insert(hk);
+                        self.saw_meaningful_scalar_work = true;
+                        for arg in &call.args {
+                            self.visit_expr(arg);
+                        }
+                        return;
+                    }
+                    self.reject(
+                        ExclusionReason::ExternalDepCall,
+                        format!("calls external/non-pure function `{}`", segs.join("::")),
+                    );
+                    return;
+                }
+                self.reject(ExclusionReason::ExternalDepCall, "indirect function call");
+                return;
+            }
+            Expr::Try(_) => {
+                if !self.ret_shape.is_wrapped() {
+                    self.reject(
+                        ExclusionReason::UnsupportedControlOrMacro,
+                        "uses `?` in non-Option/Result function",
+                    );
+                    return;
+                }
+                if let Some(CheckedPattern::TryChecked { lhs, rhs, .. }) = match_checked_try(expr) {
+                    self.saw_meaningful_scalar_work = true;
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                    return;
+                }
+                self.reject(
+                    ExclusionReason::ExternalDepCall,
+                    "uses `?` on non-checked-scalar expression",
+                );
+                return;
+            }
+            Expr::MethodCall(mc) => {
+                // 1. Checked arithmetic predicate combinator: `a.checked_add(b).is_none_or(|v| cond)`
+                if let Some(CheckedPattern::PredChecked { lhs, rhs, body, .. }) =
+                    match_checked_pred(expr)
+                {
+                    self.saw_meaningful_scalar_work = true;
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                    self.visit_expr(body);
+                    return;
+                }
+                // 2. L3 external scalar query projection (`self.buf.len_bytes()`, `s.is_empty()`, ...)
+                if let Some(proj_ty) = self.try_project_ext_method(mc) {
+                    self.record_ext_query(expr, proj_ty);
+                    return;
+                }
+                let mname = mc.method.to_string();
+                if let Expr::Path(ep) = mc.receiver.as_ref()
+                    && ep.path.is_ident("self")
+                {
+                    self.reject(
+                        ExclusionReason::ExternalFieldOrMethod,
+                        format!("calls method `self.{mname}(...)`"),
+                    );
+                    return;
+                }
+                if !ALLOWED_SCALAR_METHODS.contains(&mname.as_str()) {
+                    self.reject(
+                        ExclusionReason::ExternalDepCall,
+                        format!("calls non-scalar method `.{mname}(...)`"),
+                    );
+                    return;
+                }
+                self.saw_meaningful_scalar_work = true;
+            }
+            Expr::Struct(_)
+            | Expr::Array(_)
+            | Expr::Repeat(_)
+            | Expr::Index(_)
+            | Expr::Reference(_) => {
+                self.reject(
+                    ExclusionReason::NonScalarSignature,
+                    "uses aggregate/reference/indexing expression",
+                );
+                return;
+            }
+            _ => {}
+        }
+        visit::visit_expr(self, expr);
+    }
+}
+
+fn canonical_expr_key(expr: &Expr) -> String {
+    quote!(#expr)
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+fn humanize_expr_key(expr: &Expr) -> String {
+    quote!(#expr)
+        .to_string()
+        .replace(" . ", ".")
+        .replace(" ( ", "(")
+        .replace(" )", ")")
+        .replace("( ", "(")
+}
+
+fn projected_field_ident(root: &str, chain: &[String]) -> String {
+    if root == "self" {
+        format!("__self_{}", chain.join("_"))
+    } else {
+        format!("__p_{root}_{}", chain.join("_"))
+    }
+}
+
+/// AST rewriter that emits either Lean 4 Profile v1 (`lean_mode = true`) or
+/// `-C overflow-checks=yes` prober (`lean_mode = false`) slices.
+struct SliceRewriter<'a> {
+    rctx: &'a ResolvedContext<'a>,
+    impl_type: Option<&'a str>,
+    ret_shape: &'a RetShape,
+    inlinable_helpers: &'a BTreeMap<String, InlinableHelper>,
+    ext_queries: &'a BTreeMap<String, ExternalQueryProjection>,
+    lean_mode: bool,
+    used_unit_enums: BTreeSet<String>,
+    used_assoc_consts: BTreeSet<String>,
+    used_inlined_helpers: BTreeSet<String>,
+}
+
+impl SliceRewriter<'_> {
+    fn enum_const_ident(enum_name: &str, variant: &str) -> syn::Ident {
+        syn::Ident::new(
+            &format!("__ANNEAL_ENUM_{enum_name}_{variant}"),
+            proc_macro2::Span::call_site(),
+        )
+    }
+
+    fn assoc_const_ident(ty_name: &str, const_name: &str) -> syn::Ident {
+        syn::Ident::new(
+            &format!("__ANNEAL_ASSOC_{ty_name}_{const_name}"),
+            proc_macro2::Span::call_site(),
+        )
+    }
+
+    fn fold_scalar_exprs_to_u64(exprs: Vec<Expr>) -> Expr {
+        let mut iter = exprs.into_iter();
+        let Some(first) = iter.next() else {
+            return syn::parse_quote!(0u64);
+        };
+        let mut acc: Expr = syn::parse_quote!(((#first) as u64));
+        for e in iter {
+            acc = syn::parse_quote!((#acc ^ ((#e) as u64)));
+        }
+        acc
+    }
+
+    fn rewrite_composite_value_expr(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Call(call) => {
+                if let Expr::Path(ep) = call.func.as_ref()
+                    && let Some(last) = ep.path.segments.last()
+                {
+                    let name = last.ident.to_string();
+                    if self.ret_shape.is_wrapped() && name == "Err" {
+                        *expr = self.ret_shape.sentinel_expr();
+                        return;
+                    }
+                    if self.ret_shape.is_wrapped()
+                        && (name == "Ok" || name == "Some")
+                        && let Some(inner) = call.args.first()
+                    {
+                        let mut cloned = inner.clone();
+                        self.rewrite_composite_value_expr(&mut cloned);
+                        *expr = cloned;
+                    }
+                }
+            }
+            Expr::Path(ep) if self.ret_shape.is_wrapped() && ep.path.is_ident("None") => {
+                *expr = self.ret_shape.sentinel_expr();
+            }
+            Expr::Tuple(tup) => {
+                let mut elems = Vec::new();
+                for e in &tup.elems {
+                    let mut c = e.clone();
+                    self.visit_expr_mut(&mut c);
+                    elems.push(c);
+                }
+                *expr = Self::fold_scalar_exprs_to_u64(elems);
+            }
+            Expr::Struct(es) => {
+                let target_struct = match self.ret_shape {
+                    RetShape::CompositeStruct(s) | RetShape::WrappedCompositeStruct(s) => {
+                        s.as_str()
+                    }
+                    _ => "",
+                };
+                let smap = self.rctx.struct_map(target_struct);
+                let mut kept = Vec::new();
+                for field in &es.fields {
+                    let syn::Member::Named(fname) = &field.member else {
+                        continue;
+                    };
+                    let fstr = fname.to_string();
+                    let is_scalar = smap.is_some_and(|m| {
+                        m.scalar_fields.contains_key(&fstr)
+                            || m.field_type_names
+                                .get(&fstr)
+                                .is_some_and(|t| self.rctx.is_unit_enum(t))
+                    });
+                    if is_scalar {
+                        let mut c = field.expr.clone();
+                        self.visit_expr_mut(&mut c);
+                        kept.push(c);
+                    }
+                }
+                *expr = Self::fold_scalar_exprs_to_u64(kept);
+            }
+            Expr::If(eif) => {
+                self.visit_expr_mut(&mut eif.cond);
+                self.rewrite_tail_block(&mut eif.then_branch);
+                if let Some((_, else_expr)) = &mut eif.else_branch {
+                    self.rewrite_composite_value_expr(else_expr);
+                }
+            }
+            Expr::Match(em) => {
+                self.visit_expr_mut(&mut em.expr);
+                for arm in &mut em.arms {
+                    self.rewrite_composite_value_expr(&mut arm.body);
+                }
+            }
+            Expr::Block(eb) => {
+                self.rewrite_tail_block(&mut eb.block);
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_wrapped_value_expr(&mut self, expr: &mut Expr) {
+        if self.ret_shape.is_composite() {
+            self.rewrite_composite_value_expr(expr);
+            return;
+        }
+        if !self.ret_shape.is_wrapped() {
+            return;
+        }
+        match expr {
+            Expr::Call(call) => {
+                if let Expr::Path(ep) = call.func.as_ref()
+                    && let Some(last) = ep.path.segments.last()
+                {
+                    let name = last.ident.to_string();
+                    if name == "Err" {
+                        *expr = self.ret_shape.sentinel_expr();
+                        return;
+                    }
+                    if name == "Ok" || name == "Some" {
+                        if matches!(
+                            self.ret_shape,
+                            RetShape::OptionOf(ScalarTy::Unit) | RetShape::ResultOf(ScalarTy::Unit)
+                        ) {
+                            *expr = syn::parse_quote!(true);
+                        } else if let Some(inner) = call.args.first() {
+                            let mut inner_clone = inner.clone();
+                            self.visit_expr_mut(&mut inner_clone);
+                            *expr = inner_clone;
+                        }
+                    }
+                }
+            }
+            Expr::Path(ep) if ep.path.is_ident("None") => {
+                *expr = self.ret_shape.sentinel_expr();
+            }
+            Expr::If(eif) => {
+                self.rewrite_tail_block(&mut eif.then_branch);
+                if let Some((_, else_expr)) = &mut eif.else_branch {
+                    self.rewrite_wrapped_value_expr(else_expr);
+                }
+            }
+            Expr::Match(em) => {
+                for arm in &mut em.arms {
+                    self.rewrite_wrapped_value_expr(&mut arm.body);
+                }
+            }
+            Expr::Block(eb) => {
+                self.rewrite_tail_block(&mut eb.block);
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_tail_block(&mut self, block: &mut syn::Block) {
+        if let Some(Stmt::Expr(expr, None)) = block.stmts.last_mut() {
+            self.rewrite_wrapped_value_expr(expr);
+        }
+    }
+}
+
+fn pat_uses_anneal_enum(pat: &Pat) -> bool {
+    quote!(#pat).to_string().contains("__ANNEAL_ENUM_")
+}
+
+fn pat_is_wildcard(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) => true,
+        Pat::Ident(pi) if pi.subpat.is_none() => {
+            let s = pi.ident.to_string();
+            !s.starts_with("__ANNEAL_ENUM_") && s.chars().next().is_some_and(char::is_lowercase)
+        }
+        Pat::Or(po) => po.cases.iter().any(pat_is_wildcard),
+        _ => false,
+    }
+}
+
+impl VisitMut for SliceRewriter<'_> {
+    fn visit_pat_mut(&mut self, pat: &mut Pat) {
+        if let Pat::Path(pp) = pat
+            && pp.qself.is_none()
+            && pp.path.segments.len() == 2
+        {
+            let first = pp.path.segments[0].ident.to_string();
+            let second = pp.path.segments[1].ident.to_string();
+            let resolved_enum = if first == "Self" {
+                self.impl_type.filter(|t| self.rctx.is_unit_enum(t))
+            } else if self.rctx.is_unit_enum(&first) {
+                Some(first.as_str())
+            } else {
+                None
+            };
+            if let Some(ename) = resolved_enum {
+                self.used_unit_enums.insert(ename.to_owned());
+                let ident = Self::enum_const_ident(ename, &second);
+                *pat = syn::parse_quote!(#ident);
+                return;
+            }
+        }
+        visit_mut::visit_pat_mut(self, pat);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        // 0. L3 external scalar query substitution (`self.buf.len_bytes()` -> `__ext_0`)
+        let key = canonical_expr_key(expr);
+        if let Some(proj) = self.ext_queries.get(&key) {
+            let ident = syn::Ident::new(&proj.param_name, proc_macro2::Span::call_site());
+            *expr = syn::parse_quote!(#ident);
+            return;
+        }
+
+        // 0b. `matches!(e, pat)` -> `match e { pat => true, _ => false }`
+        if let Expr::Macro(m) = expr
+            && m.mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "matches")
+            && let Some((mut target, mut pat)) = parse_matches_macro(&m.mac)
+        {
+            self.visit_expr_mut(&mut target);
+            self.visit_pat_mut(&mut pat);
+            *expr = syn::parse_quote! {
+                match #target {
+                    #pat => true,
+                    _ => false,
+                }
+            };
+            return;
+        }
+
+        // 1. Field chain projection (`self.a.b` -> `__self_a_b`, `cfg.x` -> `__p_cfg_x`)
+        if let Expr::Field(_) = expr
+            && let Some((root, chain)) = extract_field_chain(expr)
+            && !chain.is_empty()
+        {
+            let proj = syn::Ident::new(
+                &projected_field_ident(&root, &chain),
+                proc_macro2::Span::call_site(),
+            );
+            *expr = syn::parse_quote!(#proj);
+            return;
+        }
+        if let Expr::Path(ep) = expr
+            && ep.path.is_ident("self")
+            && self.impl_type.is_some_and(|t| self.rctx.is_unit_enum(t))
+        {
+            *expr = syn::parse_quote!(__self_enum);
+            return;
+        }
+
+        // 2. `return ...` in wrapped or composite functions
+        if (self.ret_shape.is_wrapped() || self.ret_shape.is_composite())
+            && let Expr::Return(eret) = expr
+            && let Some(val) = &mut eret.expr
+        {
+            self.rewrite_wrapped_value_expr(val);
+            self.visit_expr_mut(val);
+            return;
+        }
+
+        // 3. `a.checked_{add,sub}(b)[.ok_or[_else](...)]?`
+        if self.ret_shape.is_wrapped()
+            && let Some(CheckedPattern::TryChecked { op, lhs, rhs }) = match_checked_try(expr)
+        {
+            let mut l = lhs.clone();
+            let mut r = rhs.clone();
+            self.visit_expr_mut(&mut l);
+            self.visit_expr_mut(&mut r);
+            let sentinel = self.ret_shape.sentinel_expr();
+            if self.lean_mode {
+                *expr = if op == "checked_add" {
+                    syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        let __cr = __ca + __cb;
+                        if __cr < __ca { return #sentinel; }
+                        __cr
+                    }}
+                } else {
+                    syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        if __ca < __cb { return #sentinel; }
+                        __ca - __cb
+                    }}
+                };
+            } else {
+                let op_ident = syn::Ident::new(op, proc_macro2::Span::call_site());
+                *expr = syn::parse_quote! {
+                    match (#l).#op_ident(#r) {
+                        ::core::option::Option::Some(__v) => __v,
+                        ::core::option::Option::None => return #sentinel,
+                    }
+                };
+            }
+            return;
+        }
+
+        // 3b. `a.checked_{add,sub}(b).is_none_or(|v| cond)` / `is_some_and(|v| cond)`
+        if let Some(CheckedPattern::PredChecked {
+            op,
+            lhs,
+            rhs,
+            pred_kind,
+            binding,
+            body,
+        }) = match_checked_pred(expr)
+        {
+            let mut l = lhs.clone();
+            let mut r = rhs.clone();
+            let mut b = body.clone();
+            self.visit_expr_mut(&mut l);
+            self.visit_expr_mut(&mut r);
+            self.visit_expr_mut(&mut b);
+            let bind_ident = syn::Ident::new(&binding, proc_macro2::Span::call_site());
+            if self.lean_mode {
+                let none_val: Expr = if pred_kind == "is_none_or" {
+                    syn::parse_quote!(true)
+                } else {
+                    syn::parse_quote!(false)
+                };
+                *expr = if op == "checked_add" {
+                    syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        let #bind_ident = __ca + __cb;
+                        if #bind_ident < __ca { #none_val } else { #b }
+                    }}
+                } else {
+                    syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        if __ca < __cb {
+                            #none_val
+                        } else {
+                            let #bind_ident = __ca - __cb;
+                            #b
+                        }
+                    }}
+                };
+            } else {
+                let op_ident = syn::Ident::new(op, proc_macro2::Span::call_site());
+                let pred_ident = syn::Ident::new(pred_kind, proc_macro2::Span::call_site());
+                *expr = syn::parse_quote!((#l).#op_ident(#r).#pred_ident(|#bind_ident| #b));
+            }
+            return;
+        }
+
+        // 4. Lean Profile v1 scalar method lowering (zero `Call` terminators!)
+        if self.lean_mode
+            && let Expr::MethodCall(mc) = expr
+        {
+            let mname = mc.method.to_string();
+            match (mname.as_str(), mc.args.len()) {
+                ("wrapping_add", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!(((#l) + (#r)));
+                    return;
+                }
+                ("wrapping_sub", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!(((#l) - (#r)));
+                    return;
+                }
+                ("wrapping_mul", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!(((#l) * (#r)));
+                    return;
+                }
+                ("max", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __a > __b { __a } else { __b }
+                    });
+                    return;
+                }
+                ("min", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __a < __b { __a } else { __b }
+                    });
+                    return;
+                }
+                ("clamp", 2) => {
+                    let mut x = (*mc.receiver).clone();
+                    let mut lo = mc.args[0].clone();
+                    let mut hi = mc.args[1].clone();
+                    self.visit_expr_mut(&mut x);
+                    self.visit_expr_mut(&mut lo);
+                    self.visit_expr_mut(&mut hi);
+                    *expr = syn::parse_quote!({
+                        let __x = #x;
+                        let __lo = #lo;
+                        let __hi = #hi;
+                        if __x < __lo { __lo } else if __x > __hi { __hi } else { __x }
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Same-file pure helper AST inlining (`align_up(a, b)` -> `{ let val = a; let align = b; ... }`)
+        if let Expr::Call(call) = expr
+            && let Expr::Path(ep) = call.func.as_ref()
+            && ep.qself.is_none()
+        {
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let helper_key = if segs.len() == 1 {
+                Some(segs[0].clone())
+            } else if segs.len() == 2 && segs[0] == "Self" {
+                self.impl_type.map(|t| format!("{t}::{}", segs[1]))
+            } else if segs.len() == 2 {
+                Some(format!("{}::{}", segs[0], segs[1]))
+            } else {
+                None
+            };
+            if let Some(hk) = helper_key
+                && let Some(helper) = self.inlinable_helpers.get(&hk)
+                && helper.params.len() == call.args.len()
+            {
+                self.used_inlined_helpers.insert(hk);
+                let mut stmts: Vec<Stmt> = Vec::new();
+                for (pname, arg) in helper.params.iter().zip(call.args.iter()) {
+                    let mut rewritten_arg = arg.clone();
+                    self.visit_expr_mut(&mut rewritten_arg);
+                    let pident = syn::Ident::new(pname, proc_macro2::Span::call_site());
+                    stmts.push(syn::parse_quote!(let #pident = #rewritten_arg;));
+                }
+                let mut inlined_body = helper.block.clone();
+                self.visit_block_mut(&mut inlined_body);
+                *expr = syn::parse_quote!({
+                    #(#stmts)*
+                    #inlined_body
+                });
+                return;
+            }
+        }
+
+        // 6. Enum variants & `Self::CONST` paths
+        if let Expr::Path(ep) = expr
+            && ep.qself.is_none()
+            && ep.path.segments.len() == 2
+        {
+            let first = ep.path.segments[0].ident.to_string();
+            let second = ep.path.segments[1].ident.to_string();
+            let resolved_enum = if first == "Self" {
+                self.impl_type.filter(|t| self.rctx.is_unit_enum(t))
+            } else if self.rctx.is_unit_enum(&first) {
+                Some(first.as_str())
+            } else {
+                None
+            };
+            if let Some(ename) = resolved_enum {
+                self.used_unit_enums.insert(ename.to_owned());
+                let ident = Self::enum_const_ident(ename, &second);
+                *expr = syn::parse_quote!(#ident);
+                return;
+            }
+            let resolved_owner = if first == "Self" {
+                self.impl_type
+            } else if self.rctx.struct_map(&first).is_some() {
+                Some(first.as_str())
+            } else {
+                None
+            };
+            if let Some(owner) = resolved_owner
+                && self
+                    .rctx
+                    .struct_map(owner)
+                    .is_some_and(|s| s.assoc_consts.iter().any(|c| c.name == second))
+            {
+                self.used_assoc_consts.insert(format!("{owner}::{second}"));
+                let ident = Self::assoc_const_ident(owner, &second);
+                *expr = syn::parse_quote!(#ident);
+                return;
+            }
+        }
+
+        // 7. `as` casts referencing unit enums -> `u32`
+        if let Expr::Cast(c) = expr
+            && let Some(ty) = self.rctx.parse_scalar(&c.ty)
+        {
+            let ty_ident = syn::Ident::new(ty.rust_str(), proc_macro2::Span::call_site());
+            *c.ty = syn::parse_quote!(#ty_ident);
+        }
+
+        visit_mut::visit_expr_mut(self, expr);
+
+        // 8. After visiting arms of a `match`, ensure unit-enum `u32` matches are exhaustive!
+        if let Expr::Match(em) = expr {
+            let uses_enum = em.arms.iter().any(|a| pat_uses_anneal_enum(&a.pat));
+            let has_wild = em.arms.iter().any(|a| pat_is_wildcard(&a.pat));
+            if uses_enum && !has_wild && let Some(fallback_arm) = em.arms.last() {
+                let fallback_body = (*fallback_arm.body).clone();
+                let wild_arm: syn::Arm = syn::parse_quote!(_ => #fallback_body);
+                em.arms.push(wild_arm);
+            }
+        }
+    }
+
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if let Stmt::Local(local) = stmt {
+            local.attrs.clear();
+            if let Pat::Type(pt) = &mut local.pat
+                && let Some(ty) = self.rctx.parse_scalar(&pt.ty)
+            {
+                let ty_ident = syn::Ident::new(ty.rust_str(), proc_macro2::Span::call_site());
+                *pt.ty = syn::parse_quote!(#ty_ident);
+            }
+        }
+        visit_mut::visit_stmt_mut(self, stmt);
+    }
+}
+
+/// Isolate all verifiable functions across all parsed files, then run a fast
+/// batched `rustc --emit=metadata` pre-flight check to guarantee 100% clean
+/// Rust compilation for both Lean and prober sources.
+pub fn isolate_repo(
+    files: &[ParsedSourceFile],
+    repo_idx: &RepoTypeIndex,
+    rustc_bin: &Path,
+    target_triple: &str,
+) -> IsolationOutcome {
+    let mut isolated = Vec::new();
+    let mut excluded = Vec::new();
+    let mut next_id = 0usize;
+
+    for file in files {
+        if let Some(err) = &file.parse_error {
+            excluded.push(ExcludedFunction {
+                crate_name: file.crate_name.clone(),
+                rel_path: file.rel_path.clone(),
+                line: 1,
+                qual_name: "<file>".to_owned(),
+                reason: ExclusionReason::IsolationCompileFailed,
+                detail: err.clone(),
+            });
+            continue;
+        }
+
+        let rctx = ResolvedContext {
+            file_ctx: &file.context,
+            repo_idx,
+            crate_name: &file.crate_name,
+        };
+
+        // Pass 1: gather same-file pure scalar free functions & assoc fns eligible for AST inlining.
+        let inlinable_helpers = collect_inlinable_helpers(file, &rctx);
+
+        // Pass 2: isolate every production function in this file.
+        let mut file_candidates: Vec<IsolatedFunction> = Vec::new();
+        for func in &file.functions {
+            match try_isolate_function(func, &rctx, &inlinable_helpers, next_id) {
+                Ok(iso) => {
+                    next_id += 1;
+                    file_candidates.push(iso);
+                }
+                Err((reason, detail)) => {
+                    excluded.push(ExcludedFunction {
+                        crate_name: func.crate_name.clone(),
+                        rel_path: func.rel_path.clone(),
+                        line: func.line,
+                        qual_name: func.qual_name.clone(),
+                        reason,
+                        detail,
+                    });
+                }
+            }
+        }
+
+        // Pass 3: batched rustc --emit=metadata pre-flight (1-2 calls per file,
+        // falling back to per-candidate only when a file has a compile error).
+        if file_candidates.is_empty() {
+            continue;
+        }
+        let all_refs: Vec<&IsolatedFunction> = file_candidates.iter().collect();
+        if preflight_compile_batch(&all_refs, rustc_bin, target_triple).is_ok() {
+            isolated.extend(file_candidates);
+        } else {
+            for cand in file_candidates {
+                match preflight_compile_batch(&[&cand], rustc_bin, target_triple) {
+                    Ok(()) => isolated.push(cand),
+                    Err(msg) => {
+                        excluded.push(ExcludedFunction {
+                            crate_name: cand.crate_name,
+                            rel_path: cand.rel_path,
+                            line: cand.line,
+                            qual_name: cand.orig_qual_name,
+                            reason: ExclusionReason::IsolationCompileFailed,
+                            detail: msg,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    IsolationOutcome { isolated, excluded }
+}
+
+fn collect_inlinable_helpers(
+    file: &ParsedSourceFile,
+    rctx: &ResolvedContext<'_>,
+) -> BTreeMap<String, InlinableHelper> {
+    let empty_helpers = BTreeMap::new();
+    let empty_structs = BTreeMap::new();
+    let empty_opaque = BTreeSet::new();
+    let mut helpers = BTreeMap::new();
+
+    for f in &file.functions {
+        if f.is_async || f.is_unsafe || f.has_generics || f.is_trait_impl {
+            continue;
+        }
+        // Only inline functions without `self` receiver and with direct scalar return.
+        let Ok(ret_shape) = classify_return_type(&f.sig.output, f.impl_type.as_deref(), rctx)
+        else {
+            continue;
+        };
+        if !matches!(ret_shape, RetShape::Scalar(_)) {
+            continue;
+        }
+        let mut pnames = Vec::new();
+        let mut ok_params = true;
+        for arg in &f.sig.inputs {
+            match arg {
+                syn::FnArg::Receiver(_) => {
+                    ok_params = false;
+                    break;
+                }
+                syn::FnArg::Typed(pt) => {
+                    if rctx.parse_scalar(&pt.ty).is_none() {
+                        ok_params = false;
+                        break;
+                    }
+                    if let Pat::Ident(pi) = pt.pat.as_ref() {
+                        pnames.push(pi.ident.to_string());
+                    } else {
+                        ok_params = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok_params {
+            continue;
+        }
+        let mut inspector = BodyInspector {
+            rctx,
+            impl_type: f.impl_type.as_deref(),
+            ret_shape: &ret_shape,
+            inlinable_helpers: &empty_helpers,
+            struct_params: &empty_structs,
+            opaque_params: &empty_opaque,
+            projected_fields: BTreeMap::new(),
+            ext_queries: BTreeMap::new(),
+            used_helpers: BTreeSet::new(),
+            used_l3: false,
+            saw_meaningful_scalar_work: false,
+            rejection: None,
+        };
+        inspector.visit_block(&f.block);
+        if inspector.rejection.is_some() || !inspector.ext_queries.is_empty() {
+            continue;
+        }
+        // Do not inline bodies containing `return` statements (would return from caller!).
+        let block_tokens = quote!(#(&f.block)).to_string();
+        if block_tokens.split(|c: char| !c.is_alphanumeric() && c != '_').any(|t| t == "return") {
+            continue;
+        }
+        let key = match &f.impl_type {
+            Some(ty) => format!("{ty}::{}", f.bare_name),
+            None => f.bare_name.clone(),
+        };
+        let used_consts: Vec<String> = rctx
+            .all_consts()
+            .into_iter()
+            .filter(|c| block_tokens.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect();
+        helpers.insert(
+            key,
+            InlinableHelper {
+                params: pnames,
+                block: f.block.clone(),
+                used_consts,
+            },
+        );
+    }
+    helpers
+}
+
+fn try_isolate_function(
+    func: &DiscoveredFunction,
+    rctx: &ResolvedContext<'_>,
+    inlinable_helpers: &BTreeMap<String, InlinableHelper>,
+    id: usize,
+) -> Result<IsolatedFunction, (ExclusionReason, String)> {
+    if func.is_async {
+        return Err((ExclusionReason::AsyncFn, "async fn".to_owned()));
+    }
+    if func.is_unsafe {
+        return Err((ExclusionReason::UnsafeCode, "unsafe fn".to_owned()));
+    }
+    if func.has_generics {
+        return Err((
+            ExclusionReason::GenericItem,
+            "generic function or impl".to_owned(),
+        ));
+    }
+
+    let out_ty = &func.sig.output;
+    let ret_shape = classify_return_type(out_ty, func.impl_type.as_deref(), rctx)
+        .map_err(|r| (r, format!("return type `{}`", quote!(#out_ty))))?;
+
+    let mut has_receiver = false;
+    let mut receiver_mut = false;
+    let mut scalar_params: Vec<ScalarParamSpec> = Vec::new();
+    let mut struct_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut opaque_params: BTreeSet<String> = BTreeSet::new();
+
+    for input in &func.sig.inputs {
+        match input {
+            syn::FnArg::Receiver(r) => {
+                has_receiver = true;
+                receiver_mut = r.mutability.is_some();
+            }
+            syn::FnArg::Typed(pt) => {
+                if contains_float_type(&pt.ty) {
+                    return Err((
+                        ExclusionReason::FloatArithmetic,
+                        format!("float parameter `{}`", quote!(#pt)),
+                    ));
+                }
+                let (pname, is_mut) = match pt.pat.as_ref() {
+                    Pat::Ident(pi) => (pi.ident.to_string(), pi.mutability.is_some()),
+                    _ => {
+                        let pat = &pt.pat;
+                        return Err((
+                            ExclusionReason::NonScalarSignature,
+                            format!("complex parameter pattern `{}`", quote!(#pat)),
+                        ));
+                    }
+                };
+                if let Some(ty) = rctx.parse_scalar(&pt.ty) {
+                    scalar_params.push(ScalarParamSpec {
+                        name: pname,
+                        ty,
+                        is_mut,
+                    });
+                } else if let Some(sname) = param_struct_ident(&pt.ty)
+                    && rctx
+                        .struct_map(&sname)
+                        .is_some_and(|m| !m.scalar_fields.is_empty())
+                {
+                    struct_params.insert(pname, sname);
+                } else if is_container_or_ref_param(&pt.ty) {
+                    opaque_params.insert(pname);
+                } else {
+                    return Err((
+                        ExclusionReason::NonScalarSignature,
+                        format!("non-scalar parameter `{}`", quote!(#pt)),
+                    ));
+                }
+            }
+        }
+    }
+
+    if has_receiver && func.impl_type.is_none() {
+        return Err((
+            ExclusionReason::ExternalFieldOrMethod,
+            "method receiver without known type".to_owned(),
+        ));
+    }
+
+    let mut inspector = BodyInspector {
+        rctx,
+        impl_type: func.impl_type.as_deref(),
+        ret_shape: &ret_shape,
+        inlinable_helpers,
+        struct_params: &struct_params,
+        opaque_params: &opaque_params,
+        projected_fields: BTreeMap::new(),
+        ext_queries: BTreeMap::new(),
+        used_helpers: BTreeSet::new(),
+        used_l3: !struct_params.is_empty()
+            || !opaque_params.is_empty()
+            || ret_shape.is_composite(),
+        saw_meaningful_scalar_work: false,
+        rejection: None,
+    };
+
+    if ret_shape.is_composite() {
+        if !inspector.inspect_composite_block(&func.block) && inspector.rejection.is_none() {
+            inspector.reject(
+                ExclusionReason::NonScalarSignature,
+                "composite return body is not a projectable struct/tuple expression",
+            );
+        }
+    } else {
+        inspector.visit_block(&func.block);
+    }
+
+    if let Some((reason, detail)) = inspector.rejection {
+        return Err((reason, detail));
+    }
+
+    // Prevent vacuous L3 composite-return slices with zero scalar params and zero logic.
+    if ret_shape.is_composite() && !inspector.saw_meaningful_scalar_work {
+        return Err((
+            ExclusionReason::NonScalarSignature,
+            "composite return has no scalar logic to verify".to_owned(),
+        ));
+    }
+
+    // Determine isolation tier & human-readable projection notes.
+    let mut notes = Vec::new();
+    let tier = if inspector.used_l3 {
+        if !inspector.ext_queries.is_empty() {
+            notes.push(format!(
+                "projected {} external scalar query(ies)",
+                inspector.ext_queries.len()
+            ));
+        }
+        if ret_shape.is_composite() {
+            notes.push("composite/tuple return scalar fields folded to u64".to_owned());
+        }
+        if !struct_params.is_empty() || !opaque_params.is_empty() {
+            notes.push("non-scalar parameter(s) projected to accessed scalars".to_owned());
+        }
+        IsolationTier::L3BoundaryProjected
+    } else if ret_shape.is_wrapped() {
+        notes.push(match ret_shape {
+            RetShape::OptionOf(_) => "Option<T> stripped to scalar sentinel".to_owned(),
+            RetShape::ResultOf(_) => "Result<T, E> external error stripped".to_owned(),
+            _ => String::new(),
+        });
+        if has_receiver {
+            notes.push("self scalar fields projected to parameters".to_owned());
+        }
+        IsolationTier::L2ErrorStripped
+    } else if has_receiver {
+        let self_count = inspector
+            .projected_fields
+            .keys()
+            .filter(|(r, _)| r == "self")
+            .count();
+        notes.push(format!(
+            "projected {self_count} pure field(s) from `{}`",
+            func.impl_type.as_deref().unwrap_or("Self")
+        ));
+        IsolationTier::L1FieldProjected
+    } else {
+        IsolationTier::L0ExactPure
+    };
+
+    // Rewrite body twice: once for Lean Profile v1 (`lean_mode = true`), once for
+    // `-C overflow-checks=yes` MIR audit & counterexample probing (`lean_mode = false`).
+    let mut lean_block = func.block.clone();
+    let mut lean_rewriter = SliceRewriter {
+        rctx,
+        impl_type: func.impl_type.as_deref(),
+        ret_shape: &ret_shape,
+        inlinable_helpers,
+        ext_queries: &inspector.ext_queries,
+        lean_mode: true,
+        used_unit_enums: BTreeSet::new(),
+        used_assoc_consts: BTreeSet::new(),
+        used_inlined_helpers: BTreeSet::new(),
+    };
+    lean_rewriter.rewrite_tail_block(&mut lean_block);
+    lean_rewriter.visit_block_mut(&mut lean_block);
+
+    let mut probe_block = func.block.clone();
+    let mut probe_rewriter = SliceRewriter {
+        rctx,
+        impl_type: func.impl_type.as_deref(),
+        ret_shape: &ret_shape,
+        inlinable_helpers,
+        ext_queries: &inspector.ext_queries,
+        lean_mode: false,
+        used_unit_enums: BTreeSet::new(),
+        used_assoc_consts: BTreeSet::new(),
+        used_inlined_helpers: BTreeSet::new(),
+    };
+    probe_rewriter.rewrite_tail_block(&mut probe_block);
+    probe_rewriter.visit_block_mut(&mut probe_block);
+
+    // Assemble parameter list cleanly.
+    let mut params = Vec::new();
+    let mut param_tokens = Vec::new();
+
+    if has_receiver {
+        let owner = func.impl_type.as_deref().unwrap_or("");
+        if rctx.is_unit_enum(owner) {
+            let mut_kw = if receiver_mut { "mut " } else { "" };
+            param_tokens.push(format!("{mut_kw}__self_enum: u32"));
+            params.push(IsolatedParam {
+                name: "__self_enum".to_owned(),
+                display_name: "self".to_owned(),
+                ty: "u32".to_owned(),
+            });
+        }
+    }
+
+    for ((root, chain), ty) in &inspector.projected_fields {
+        let pname = projected_field_ident(root, chain);
+        let mut_kw = if root == "self" && receiver_mut {
+            "mut "
+        } else {
+            ""
+        };
+        param_tokens.push(format!("{mut_kw}{pname}: {}", ty.rust_str()));
+        params.push(IsolatedParam {
+            name: pname,
+            display_name: format!("{root}.{}", chain.join(".")),
+            ty: ty.rust_str().to_owned(),
+        });
+    }
+
+    for sp in &scalar_params {
+        let mut_kw = if sp.is_mut { "mut " } else { "" };
+        param_tokens.push(format!("{mut_kw}{}: {}", sp.name, sp.ty.rust_str()));
+        params.push(IsolatedParam {
+            name: sp.name.clone(),
+            display_name: sp.name.clone(),
+            ty: sp.ty.rust_str().to_owned(),
+        });
+    }
+
+    for proj in inspector.ext_queries.values() {
+        param_tokens.push(format!("{}: {}", proj.param_name, proj.ty.rust_str()));
+        params.push(IsolatedParam {
+            name: proj.param_name.clone(),
+            display_name: proj.display_name.clone(),
+            ty: proj.ty.rust_str().to_owned(),
+        });
+    }
+
+    let ret_ty = ret_shape.projected_ret();
+    let sanitized_base: String = func
+        .qual_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let isolated_name = format!("__anneal_{id}_{sanitized_base}");
+
+    let param_list = param_tokens.join(", ");
+    let lean_body_src = quote!(#lean_block).to_string();
+    let probe_body_src = quote!(#probe_block).to_string();
+
+    let fn_source = format!(
+        "#[allow(unused_variables, unused_assignments, dead_code, unused_mut, non_snake_case, clippy::all)]\n\
+         pub fn {isolated_name}({param_list}) -> {} {lean_body_src}",
+        ret_ty.rust_str()
+    );
+    let probe_fn_source = format!(
+        "#[allow(unused_variables, unused_assignments, dead_code, unused_mut, non_snake_case, clippy::all)]\n\
+         pub fn {isolated_name}({param_list}) -> {} {probe_body_src}",
+        ret_ty.rust_str()
+    );
+
+    // Collect supporting pure consts, unit-enum discriminants, and assoc consts.
+    let mut support_decls = Vec::new();
+    let mut needed_consts = BTreeSet::new();
+    for hkey in &lean_rewriter.used_inlined_helpers {
+        if let Some(h) = inlinable_helpers.get(hkey) {
+            needed_consts.extend(h.used_consts.iter().cloned());
+        }
+    }
+    for c in rctx.all_consts() {
+        if fn_source.contains(&c.name)
+            || probe_fn_source.contains(&c.name)
+            || needed_consts.contains(&c.name)
+        {
+            support_decls.push(format_const_decl(c, None));
+        }
+    }
+    let all_enums: BTreeSet<String> = lean_rewriter
+        .used_unit_enums
+        .union(&probe_rewriter.used_unit_enums)
+        .cloned()
+        .collect();
+    for ename in &all_enums {
+        if let Some(e) = rctx.unit_enum(ename) {
+            for (idx, variant) in e.variants.iter().enumerate() {
+                support_decls.push(format!(
+                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{ename}_{variant}: u32 = {idx}u32;"
+                ));
+            }
+        }
+    }
+    let all_assoc: BTreeSet<String> = lean_rewriter
+        .used_assoc_consts
+        .union(&probe_rewriter.used_assoc_consts)
+        .cloned()
+        .collect();
+    for ac in &all_assoc {
+        if let Some((owner, cname)) = ac.split_once("::")
+            && let Some(s) = rctx.struct_map(owner)
+            && let Some(c) = s.assoc_consts.iter().find(|x| x.name == cname)
+        {
+            support_decls.push(format_const_decl(
+                c,
+                Some(&format!("__ANNEAL_ASSOC_{owner}_{cname}")),
+            ));
+        }
+    }
+
+    Ok(IsolatedFunction {
+        id,
+        crate_name: func.crate_name.clone(),
+        rel_path: func.rel_path.clone(),
+        line: func.line,
+        orig_qual_name: func.qual_name.clone(),
+        isolated_name,
+        tier,
+        notes,
+        params,
+        ret_ty,
+        support_decls,
+        fn_source,
+        probe_fn_source,
+    })
+}
+
+fn format_const_decl(c: &PureConst, override_name: Option<&str>) -> String {
+    let name = override_name.unwrap_or(&c.name);
+    format!(
+        "#[allow(dead_code, non_upper_case_globals)] const {name}: {} = {};",
+        c.ty.rust_str(),
+        c.expr_src
+    )
+}
+
+/// Build a `#![no_std]` standalone crate source tuned for Lean 4 Profile v1.
+pub fn assemble_isolated_crate(funcs: &[&IsolatedFunction]) -> String {
+    assemble_crate_impl(funcs, false)
+}
+
+/// Build a `#![no_std]` standalone crate source preserving original
+/// `wrapping_*`/`checked_*`/`clamp` calls for `-C overflow-checks=yes` auditing.
+pub fn assemble_probe_crate(funcs: &[&IsolatedFunction]) -> String {
+    assemble_crate_impl(funcs, true)
+}
+
+fn assemble_crate_impl(funcs: &[&IsolatedFunction], probe_mode: bool) -> String {
+    let mut out = String::from(
+        "#![no_std]\n#![allow(dead_code, unused_variables, unused_mut, unused_assignments, non_upper_case_globals, non_snake_case)]\n\n",
+    );
+    let mut seen_decls = BTreeSet::new();
+    for f in funcs {
+        for decl in &f.support_decls {
+            if seen_decls.insert(decl.clone()) {
+                out.push_str(decl);
+                out.push('\n');
+            }
+        }
+    }
+    out.push('\n');
+    for f in funcs {
+        out.push_str(&format!(
+            "// Source: {}:{} (`{}` [{}])\n",
+            f.rel_path,
+            f.line,
+            f.orig_qual_name,
+            f.tier.as_str()
+        ));
+        out.push_str(if probe_mode {
+            &f.probe_fn_source
+        } else {
+            &f.fn_source
+        });
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn preflight_compile_batch(
+    cands: &[&IsolatedFunction],
+    rustc_bin: &Path,
+    target_triple: &str,
+) -> Result<(), String> {
+    preflight_compile_source(&assemble_isolated_crate(cands), rustc_bin, target_triple)?;
+    preflight_compile_source(&assemble_probe_crate(cands), rustc_bin, target_triple)?;
+    Ok(())
+}
+
+fn preflight_compile_source(
+    src: &str,
+    rustc_bin: &Path,
+    target_triple: &str,
+) -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
+    let rs_path = tmp.path().join("lib.rs");
+    let rmeta_path = tmp.path().join("libcheck.rmeta");
+    fs::write(&rs_path, src).map_err(|e| format!("write error: {e}"))?;
+
+    let out = Command::new(rustc_bin)
+        .arg("--crate-type=lib")
+        .arg("--crate-name=anneal_preflight")
+        .arg("--edition=2024")
+        .arg("--emit=metadata")
+        .arg("--target")
+        .arg(target_triple)
+        .arg("-o")
+        .arg(&rmeta_path)
+        .arg(&rs_path)
+        .output()
+        .map_err(|e| format!("failed to invoke rustc preflight: {e}"))?;
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first_err = stderr
+            .lines()
+            .find(|l| l.starts_with("error"))
+            .unwrap_or("rustc preflight failed")
+            .trim()
+            .to_owned();
+        Err(first_err)
+    }
+}

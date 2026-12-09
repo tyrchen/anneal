@@ -48,8 +48,11 @@ setup = ["dep:exocrate"]
 anneal-lean-host = { version = "=0.0.0-dev", path = "../anneal-lean-host" }
 clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
 exocrate = { version = "0.3.1", optional = true }
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
+quote = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+syn = { version = "2.0", features = ["full", "visit", "visit-mut", "extra-traits"] }
 tempfile = "3.27"
 walkdir = "2.5"
 

@@ -11,7 +11,7 @@
 #[cfg(feature = "setup")]
 use crate::setup;
 use crate::{
-    init, inspect,
+    init, inspect, scan,
     unstable::{
         UnstableFlagResolution, format_graduated_warning, render_unstable_help,
         resolve_unstable_flag,
@@ -112,6 +112,9 @@ enum Command {
     Inspect(Box<inspect::InspectArgs>),
     /// Compute, write, or check a static-DAG `anneal-shards.json` plan.
     ShardPlan(Box<verify::ShardPlanArgs>),
+    /// Scan a Rust repository, isolate dependencies, run automatic Lean 4
+    /// verification + overflow bug probing, and emit a coverage report.
+    Scan(Box<scan::ScanArgs>),
 }
 
 /// Names a `cargo anneal skill` topic.
@@ -192,6 +195,7 @@ enum Action {
     Verify { args: Box<verify::VerifyArgs>, color: ColorChoice, quiet: bool, verbose: bool },
     Inspect { args: Box<inspect::InspectArgs>, color: ColorChoice, quiet: bool, verbose: bool },
     ShardPlan(Box<verify::ShardPlanArgs>),
+    Scan { args: Box<scan::ScanArgs>, quiet: bool, verbose: bool },
 }
 
 #[derive(Debug)]
@@ -317,6 +321,7 @@ fn dispatch(
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
+        Some(Command::Scan(args)) => Ok(Action::Scan { args, quiet, verbose }),
     }
 }
 
@@ -345,6 +350,7 @@ fn dispatch(cli: Cli) -> Result<Action, Failure> {
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
+        Some(Command::Scan(args)) => Ok(Action::Scan { args, quiet, verbose }),
     }
 }
 
@@ -402,6 +408,7 @@ pub fn main() -> ExitCode {
             inspect::main(*args, color, quiet, verbose)
         }
         Ok(Action::ShardPlan(args)) => verify::main_shard_plan(*args),
+        Ok(Action::Scan { args, quiet, verbose }) => scan::run(*args, quiet, verbose),
         Err(Failure::Arguments(error)) => {
             let (mut session, _) =
                 OutputSession::live(ColorChoice::Auto, false, false, VerifyFormat::Human);
@@ -445,7 +452,10 @@ mod tests {
     fn output(action: Action) -> String {
         match action {
             Action::Print { output, .. } => output,
-            Action::Verify { .. } | Action::Inspect { .. } | Action::ShardPlan(_) => {
+            Action::Verify { .. }
+            | Action::Inspect { .. }
+            | Action::ShardPlan(_)
+            | Action::Scan { .. } => {
                 panic!("expected printable output")
             }
         }
