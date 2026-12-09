@@ -133,6 +133,10 @@ pub struct StructFieldMap {
     pub option_scalar_fields: BTreeMap<String, ScalarTy>,
     /// Maps `field_name -> ScalarTy` for `Atomic*` fields (e.g. `AtomicUsize` -> `Usize`).
     pub atomic_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> ScalarTy` for `NonZero*` fields (automatically `!= 0`).
+    pub nonzero_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> ScalarTy` for `Vec<Scalar>` / `&[Scalar]` / `[Scalar; N]` fields.
+    pub slice_elem_fields: BTreeMap<String, ScalarTy>,
     /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
     /// for cross-file field/method resolution.
     pub field_type_names: BTreeMap<String, String>,
@@ -140,6 +144,8 @@ pub struct StructFieldMap {
     pub all_fields: BTreeSet<String>,
     /// Associated pure constants defined on `impl StructName`.
     pub assoc_consts: Vec<PureConst>,
+    /// Explicit `/// @anneal:invariant <expr>` doc-comment invariants on this struct.
+    pub doc_invariants: Vec<String>,
 }
 
 /// File-local pure declarations available during dependency isolation.
@@ -181,6 +187,10 @@ pub struct DiscoveredFunction {
     pub is_async: bool,
     pub is_unsafe: bool,
     pub has_generics: bool,
+    /// Explicit `/// @anneal:requires <expr>` doc-comment preconditions.
+    pub doc_requires: Vec<String>,
+    /// Explicit `/// @anneal:ensures <expr>` doc-comment postconditions.
+    pub doc_ensures: Vec<String>,
     pub sig: syn::Signature,
     pub block: syn::Block,
 }
@@ -300,6 +310,17 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
             }
             for (k, v) in &smap.atomic_fields {
                 entry.atomic_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.nonzero_fields {
+                entry.nonzero_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.slice_elem_fields {
+                entry.slice_elem_fields.entry(k.clone()).or_insert(*v);
+            }
+            for inv in &smap.doc_invariants {
+                if !entry.doc_invariants.contains(inv) {
+                    entry.doc_invariants.push(inv.clone());
+                }
             }
             for (k, v) in &smap.field_type_names {
                 entry.field_type_names.entry(k.clone()).or_insert_with(|| v.clone());
@@ -473,6 +494,97 @@ fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Extract a `NonZero*` scalar type (e.g. `NonZeroU32` -> `ScalarTy::U32`).
+pub fn parse_nonzero_scalar_type(ty: &syn::Type) -> Option<ScalarTy> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let ident = tp.path.segments.last()?.ident.to_string();
+    match ident.as_str() {
+        "NonZeroU8" => Some(ScalarTy::U8),
+        "NonZeroU16" => Some(ScalarTy::U16),
+        "NonZeroU32" => Some(ScalarTy::U32),
+        "NonZeroU64" => Some(ScalarTy::U64),
+        "NonZeroU128" => Some(ScalarTy::U128),
+        "NonZeroUsize" => Some(ScalarTy::Usize),
+        "NonZeroI8" => Some(ScalarTy::I8),
+        "NonZeroI16" => Some(ScalarTy::I16),
+        "NonZeroI32" => Some(ScalarTy::I32),
+        "NonZeroI64" => Some(ScalarTy::I64),
+        "NonZeroI128" => Some(ScalarTy::I128),
+        "NonZeroIsize" => Some(ScalarTy::Isize),
+        _ => None,
+    }
+}
+
+/// Extract the scalar element type of `&[T]`, `&mut [T]`, `Vec<T>`, or `[T; N]`.
+pub fn parse_slice_elem_scalar_type(
+    ty: &syn::Type,
+    unit_enums: &BTreeMap<String, PureUnitEnum>,
+) -> Option<ScalarTy> {
+    match ty {
+        syn::Type::Reference(r) => parse_slice_elem_scalar_type(&r.elem, unit_enums),
+        syn::Type::Slice(s) => parse_scalar_type(&s.elem, unit_enums),
+        syn::Type::Array(a) => parse_scalar_type(&a.elem, unit_enums),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            if seg.ident == "Vec"
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return parse_scalar_type(inner, unit_enums);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract `(requires, ensures, invariants)` directives from `/// @anneal:...` doc comments.
+pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    let mut invariants = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        let syn::Meta::NameValue(nv) = &attr.meta else {
+            continue;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(ls),
+            ..
+        }) = &nv.value
+        else {
+            continue;
+        };
+        for line in ls.value().lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("@anneal:requires") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    requires.push(expr.to_owned());
+                }
+            } else if let Some(rest) = t.strip_prefix("@anneal:ensures") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    ensures.push(expr.to_owned());
+                }
+            } else if let Some(rest) = t.strip_prefix("@anneal:invariant") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    invariants.push(expr.to_owned());
+                }
+            }
+        }
+    }
+    (requires, ensures, invariants)
+}
+
 /// Extract a simple scalar type from a `syn::Type`, resolving unit enums to `u32`.
 pub fn parse_scalar_type(
     ty: &syn::Type,
@@ -589,6 +701,8 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
             }
             syn::Item::Struct(s) if !has_cfg_test_attr(&s.attrs) => {
                 let mut fields = StructFieldMap::default();
+                let (_, _, invs) = extract_doc_contracts(&s.attrs);
+                fields.doc_invariants = invs;
                 if let syn::Fields::Named(named) = &s.fields {
                     for f in &named.named {
                         if let Some(ident) = &f.ident {
@@ -599,10 +713,15 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                             }
                             if let Some(ty) = parse_scalar_type(&f.ty, &ctx.unit_enums) {
                                 fields.scalar_fields.insert(fname, ty);
+                            } else if let Some(nz_ty) = parse_nonzero_scalar_type(&f.ty) {
+                                fields.scalar_fields.insert(fname.clone(), nz_ty);
+                                fields.nonzero_fields.insert(fname, nz_ty);
                             } else if let Some(inner_ty) = parse_option_scalar_type(&f.ty, &ctx.unit_enums) {
                                 fields.option_scalar_fields.insert(fname, inner_ty);
                             } else if let Some(atomic_ty) = parse_atomic_scalar_type(&f.ty) {
                                 fields.atomic_fields.insert(fname, atomic_ty);
+                            } else if let Some(elem_ty) = parse_slice_elem_scalar_type(&f.ty, &ctx.unit_enums) {
+                                fields.slice_elem_fields.insert(fname, elem_ty);
                             }
                         }
                     }
@@ -717,6 +836,7 @@ fn collect_functions(
                 } else {
                     format!("{mod_prefix}::{bare}")
                 };
+                let (doc_requires, doc_ensures, _) = extract_doc_contracts(&f.attrs);
                 out.push(DiscoveredFunction {
                     crate_name: crate_name.to_owned(),
                     file_path: path.to_path_buf(),
@@ -730,6 +850,8 @@ fn collect_functions(
                     is_async: f.sig.asyncness.is_some(),
                     is_unsafe: f.sig.unsafety.is_some(),
                     has_generics: has_non_lifetime_generics(&f.sig.generics),
+                    doc_requires,
+                    doc_ensures,
                     sig: f.sig.clone(),
                     block: (*f.block).clone(),
                 });
@@ -756,6 +878,7 @@ fn collect_functions(
                         } else {
                             format!("{mod_prefix}::{owner}::{bare}")
                         };
+                        let (doc_requires, doc_ensures, _) = extract_doc_contracts(&m.attrs);
                         out.push(DiscoveredFunction {
                             crate_name: crate_name.to_owned(),
                             file_path: path.to_path_buf(),
@@ -770,6 +893,8 @@ fn collect_functions(
                             is_unsafe: m.sig.unsafety.is_some(),
                             has_generics: impl_has_generics
                                 || has_non_lifetime_generics(&m.sig.generics),
+                            doc_requires,
+                            doc_ensures,
                             sig: m.sig.clone(),
                             block: m.block.clone(),
                         });

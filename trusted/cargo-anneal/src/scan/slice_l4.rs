@@ -32,6 +32,7 @@ use quote::quote;
 use syn::{BinOp, Expr, Pat, Stmt, visit::Visit};
 
 use super::{
+    contracts::ContractBook,
     discovery::{DiscoveredFunction, ScalarTy},
     isolate::{
         ExternalQueryProjection, InlinableHelper, IsolatedFunction, IsolatedParam, IsolationTier,
@@ -156,6 +157,8 @@ struct L4State<'a> {
     opaque_params: BTreeSet<String>,
     /// `Option<Scalar>` parameters (`param_name -> inner ScalarTy`).
     opt_scalar_params: BTreeMap<String, ScalarTy>,
+    /// Slice/Vec/Array parameters with scalar elements (`param_name -> elem ScalarTy`).
+    slice_elem_params: BTreeMap<String, ScalarTy>,
     /// Currently in-scope pure scalar variables (name -> known ScalarTy if any).
     scalar_locals: BTreeMap<String, Option<ScalarTy>>,
     /// `Option<Scalar>` parameters or fields projected to `(is_some_ident, val_ident, ty)`.
@@ -170,6 +173,7 @@ struct L4State<'a> {
     used_assoc_consts: BTreeSet<String>,
     used_inlined_helpers: BTreeSet<String>,
     used_self_enum: bool,
+    has_slice_bounds_checks: bool,
     meaningful_ops: usize,
     kept_stmt_count: usize,
     is_async: bool,
@@ -254,6 +258,37 @@ impl<'a> L4State<'a> {
         None
     }
 
+    fn resolve_slice_receiver(&self, expr: &Expr) -> Option<(String, String, Option<ScalarTy>)> {
+        if let Expr::Path(ep) = expr
+            && ep.qself.is_none()
+            && ep.path.segments.len() == 1
+        {
+            let name = ep.path.segments[0].ident.to_string();
+            if let Some(&elem_ty) = self.slice_elem_params.get(&name) {
+                return Some((name.clone(), name, Some(elem_ty)));
+            }
+            if self.opaque_params.contains(&name) {
+                return Some((name.clone(), name, None));
+            }
+        }
+        if let Some((root, chain)) = extract_field_chain(expr)
+            && !chain.is_empty()
+            && let Some(root_ty) = self.root_type_name(&root)
+            && let Some(smap) = self.rctx.struct_map(root_ty)
+        {
+            let key = format!("{root}.{}", chain.join("."));
+            if chain.len() == 1
+                && let Some(&elem_ty) = smap.slice_elem_fields.get(&chain[0])
+            {
+                return Some((key.clone(), key, Some(elem_ty)));
+            }
+            if chain.len() == 1 && smap.all_fields.contains(&chain[0]) {
+                return Some((key.clone(), key, None));
+            }
+        }
+        None
+    }
+
     /// Try to translate `expr` into a pair `(lean_expr, probe_expr)` of pure
     /// scalar expressions. Returns `None` if `expr` depends on unprojected
     /// non-scalar values or side effects.
@@ -269,6 +304,10 @@ impl<'a> L4State<'a> {
             }
             Expr::Group(g) => self.slice_expr(&g.expr),
             Expr::Unary(u) => {
+                // Deref of projected scalar ref parameter (`*x` -> `x`)
+                if matches!(u.op, syn::UnOp::Deref(_)) && matches!(u.expr.as_ref(), Expr::Path(_)) {
+                    return self.slice_expr(&u.expr);
+                }
                 if !matches!(u.op, syn::UnOp::Not(_) | syn::UnOp::Neg(_)) {
                     return None;
                 }
@@ -278,6 +317,39 @@ impl<'a> L4State<'a> {
                     self.meaningful_ops += 1;
                 }
                 Some((syn::parse_quote!(#op #l), syn::parse_quote!(#op #pr)))
+            }
+            Expr::Index(ei) => {
+                // Profile v2-faithful slice/array element indexing `s[idx]`:
+                // shares the exact same `__ext_k` length param as `s.len()` and emits
+                // a genuine MIR `bounds_check` assert in `probe_expr`!
+                let (skey, sdisp, elem_opt) = self.resolve_slice_receiver(&ei.expr)?;
+                let elem_ty = elem_opt?;
+                let (lidx, pidx) = self.slice_expr(&ei.index)?;
+                let len_param = self.record_ext_query(
+                    format!("{skey}.len()"),
+                    format!("{sdisp}.len()"),
+                    ScalarTy::Usize,
+                );
+                let elem_param = self.record_ext_query(
+                    format!("{skey}[*]"),
+                    format!("{sdisp}[*]"),
+                    elem_ty,
+                );
+                let len_id = syn::Ident::new(&len_param, proc_macro2::Span::call_site());
+                let elem_id = syn::Ident::new(&elem_param, proc_macro2::Span::call_site());
+                let zero_expr: Expr = syn::parse_str(elem_ty.zero_literal()).ok()?;
+                self.has_slice_bounds_checks = true;
+                self.meaningful_ops += 1;
+                let lean_e: Expr = syn::parse_quote! {{
+                    let __idx: usize = #lidx;
+                    if __idx < #len_id { #elem_id } else { #zero_expr }
+                }};
+                let probe_e: Expr = syn::parse_quote! {{
+                    let __idx: usize = #pidx;
+                    let _ = [0u8; 1][if __idx < #len_id { 0usize } else { 1usize }];
+                    #elem_id
+                }};
+                Some((lean_e, probe_e))
             }
             Expr::Binary(b) => {
                 let (ll, pl) = self.slice_expr(&b.left)?;
@@ -703,6 +775,13 @@ impl<'a> L4State<'a> {
                     }
                 }
 
+                // 3c. `NonZero::get()` on projected scalar (`nz.get()` -> `nz`)
+                if mname == "get" && mc.args.is_empty()
+                    && let Some((lr, pr)) = self.slice_expr(&mc.receiver)
+                {
+                    return Some((lr, pr));
+                }
+
                 // 4. External scalar query on non-scalar field/param (including chained
                 //    zero-arg calls like `self.model_dir.as_os_str().is_empty()`).
                 if let Some((root, chain)) = extract_deep_receiver_root(&mc.receiver) {
@@ -732,6 +811,20 @@ impl<'a> L4State<'a> {
                             );
                             let id = syn::Ident::new(&pname, proc_macro2::Span::call_site());
                             let e: Expr = syn::parse_quote!(#id);
+                            return Some((e.clone(), e));
+                        }
+                        if mname == "is_empty" && mc.args.is_empty() {
+                            // Unify `x.is_empty()` with `x.len() == 0usize` so guards like
+                            // `if x.is_empty() { return; } x[0]` share the exact same length!
+                            let recv_key = canonical_expr_key(&mc.receiver);
+                            let recv_disp = humanize_expr_key(&mc.receiver);
+                            let len_param = self.record_ext_query(
+                                format!("{recv_key}.len()"),
+                                format!("{recv_disp}.len()"),
+                                ScalarTy::Usize,
+                            );
+                            let id = syn::Ident::new(&len_param, proc_macro2::Span::call_site());
+                            let e: Expr = syn::parse_quote!((#id == 0usize));
                             return Some((e.clone(), e));
                         }
                         if let Some(ret_ty) = standard_external_query_return(&mname, mc.args.len())
@@ -942,6 +1035,88 @@ impl<'a> L4State<'a> {
                     self.harvest_one_arg(arg, lean_out, probe_out);
                 }
             }
+            Expr::Index(ei) => {
+                // Range slicing `s[lo..hi]` / `s[..hi]` / `s[lo..]` or non-scalar `s[idx]`:
+                // emit a real MIR `bounds_check` assert against `s.len()`!
+                if let Some((skey, sdisp, _)) = self.resolve_slice_receiver(&ei.expr) {
+                    if let Expr::Range(r) = ei.index.as_ref() {
+                        let lo_opt = r.start.as_ref().and_then(|e| self.slice_expr(e));
+                        let hi_opt = r.end.as_ref().and_then(|e| self.slice_expr(e));
+                        if lo_opt.is_some() || hi_opt.is_some() {
+                            let len_param = self.record_ext_query(
+                                format!("{skey}.len()"),
+                                format!("{sdisp}.len()"),
+                                ScalarTy::Usize,
+                            );
+                            let len_id =
+                                syn::Ident::new(&len_param, proc_macro2::Span::call_site());
+                            self.has_slice_bounds_checks = true;
+                            self.meaningful_ops += 1;
+                            self.kept_stmt_count += 1;
+                            match (lo_opt, hi_opt) {
+                                (Some((ll, pl)), Some((lh, ph))) => {
+                                    lean_out.push(syn::parse_quote!({
+                                        let __lo: usize = #ll;
+                                        let __hi: usize = #lh;
+                                        __slice_acc = __slice_acc ^ (__lo as u64) ^ (__hi as u64);
+                                    }));
+                                    probe_out.push(syn::parse_quote!({
+                                        let __lo: usize = #pl;
+                                        let __hi: usize = #ph;
+                                        let _ = [0u8; 1][if __lo <= __hi && __hi <= #len_id { 0usize } else { 1usize }];
+                                        __slice_acc = __slice_acc ^ (__lo as u64) ^ (__hi as u64);
+                                    }));
+                                }
+                                (Some((ll, pl)), None) => {
+                                    lean_out.push(syn::parse_quote!({
+                                        let __lo: usize = #ll;
+                                        __slice_acc = __slice_acc ^ (__lo as u64);
+                                    }));
+                                    probe_out.push(syn::parse_quote!({
+                                        let __lo: usize = #pl;
+                                        let _ = [0u8; 1][if __lo <= #len_id { 0usize } else { 1usize }];
+                                        __slice_acc = __slice_acc ^ (__lo as u64);
+                                    }));
+                                }
+                                (None, Some((lh, ph))) => {
+                                    lean_out.push(syn::parse_quote!({
+                                        let __hi: usize = #lh;
+                                        __slice_acc = __slice_acc ^ (__hi as u64);
+                                    }));
+                                    probe_out.push(syn::parse_quote!({
+                                        let __hi: usize = #ph;
+                                        let _ = [0u8; 1][if __hi <= #len_id { 0usize } else { 1usize }];
+                                        __slice_acc = __slice_acc ^ (__hi as u64);
+                                    }));
+                                }
+                                (None, None) => {}
+                            }
+                            return;
+                        }
+                    } else if let Some((li, pi)) = self.slice_expr(&ei.index) {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let len_id = syn::Ident::new(&len_param, proc_macro2::Span::call_site());
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        self.kept_stmt_count += 1;
+                        lean_out.push(syn::parse_quote!({
+                            let __idx: usize = #li;
+                            __slice_acc = __slice_acc ^ (__idx as u64);
+                        }));
+                        probe_out.push(syn::parse_quote!({
+                            let __idx: usize = #pi;
+                            let _ = [0u8; 1][if __idx < #len_id { 0usize } else { 1usize }];
+                            __slice_acc = __slice_acc ^ (__idx as u64);
+                        }));
+                        return;
+                    }
+                }
+                self.harvest_one_arg(&ei.index, lean_out, probe_out);
+            }
             _ => {
                 if expr_is_nontrivial_scalar(expr)
                     && let Some((la, pa)) = self.slice_expr(expr)
@@ -971,7 +1146,13 @@ impl<'a> L4State<'a> {
         // Recurse into composite arguments like `(params.d as usize, params.s as usize, 1)`
         // or `&ArgmaxParams { s, v: vocab, use_vocab_map }`.
         match arg {
-            Expr::Tuple(_) | Expr::Struct(_) | Expr::Reference(_) | Expr::Call(_) | Expr::MethodCall(_) | Expr::Try(_) => {
+            Expr::Tuple(_)
+            | Expr::Struct(_)
+            | Expr::Reference(_)
+            | Expr::Call(_)
+            | Expr::MethodCall(_)
+            | Expr::Try(_)
+            | Expr::Index(_) => {
                 self.harvest_scalar_args(arg, lean_out, probe_out);
             }
             _ => {}
@@ -1141,7 +1322,28 @@ impl<'a> L4State<'a> {
             Stmt::Expr(expr, _) => {
                 self.slice_stmt_expr(expr, lean_out, probe_out);
             }
-            Stmt::Item(_) | Stmt::Macro(_) => {
+            Stmt::Macro(sm) => {
+                // Support `assert!(cond)` / `debug_assert!(cond)` cleanly!
+                let mname = sm
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if (mname == "assert" || mname == "debug_assert")
+                    && let Some(cond_expr) = parse_first_macro_expr(&sm.mac)
+                    && let Some((lc, pc)) = self.slice_expr(&cond_expr)
+                {
+                    self.meaningful_ops += 1;
+                    self.kept_stmt_count += 1;
+                    lean_out.push(syn::parse_quote!(if !(#lc) { return __slice_acc; }));
+                    probe_out.push(syn::parse_quote!(assert!(#pc);));
+                    return;
+                }
+                self.has_stripped_effects = true;
+            }
+            Stmt::Item(_) => {
                 self.has_stripped_effects = true;
             }
         }
@@ -1344,6 +1546,21 @@ fn is_compound_assign(op: &BinOp) -> bool {
     )
 }
 
+/// Parse the first comma-delimited expression argument of `assert!(cond, ...)`.
+fn parse_first_macro_expr(mac: &syn::Macro) -> Option<Expr> {
+    struct FirstExpr(Expr);
+    impl syn::parse::Parse for FirstExpr {
+        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+            let expr: Expr = input.parse()?;
+            while !input.is_empty() {
+                let _: proc_macro2::TokenTree = input.parse()?;
+            }
+            Ok(Self(expr))
+        }
+    }
+    syn::parse2::<FirstExpr>(mac.tokens.clone()).ok().map(|f| f.0)
+}
+
 /// Attempt `L4:effect_stripped` scalar slicing for a function that could not
 /// be isolated at L0–L3. Returns `None` if the function is `unsafe`, generic,
 /// or has no meaningful non-vacuous scalar logic to verify.
@@ -1351,6 +1568,7 @@ pub(super) fn try_isolate_l4(
     func: &DiscoveredFunction,
     rctx: &ResolvedContext<'_>,
     inlinable_helpers: &BTreeMap<String, InlinableHelper>,
+    contract_book: &ContractBook,
     id: usize,
 ) -> Option<IsolatedFunction> {
     if func.is_unsafe || func.has_generics || contains_unsafe_block(&func.block) {
@@ -1359,10 +1577,11 @@ pub(super) fn try_isolate_l4(
 
     let mut has_receiver = false;
     let mut receiver_mut = false;
-    let mut scalar_params: Vec<(String, ScalarTy, bool)> = Vec::new();
+    let mut scalar_params: Vec<(String, ScalarTy, bool, bool, Option<usize>)> = Vec::new();
     let mut struct_params: BTreeMap<String, String> = BTreeMap::new();
     let mut opaque_params: BTreeSet<String> = BTreeSet::new();
     let mut opt_scalar_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
+    let mut slice_elem_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
     let mut scalar_locals: BTreeMap<String, Option<ScalarTy>> = BTreeMap::new();
 
     for input in &func.sig.inputs {
@@ -1376,11 +1595,20 @@ pub(super) fn try_isolate_l4(
                     Pat::Ident(pi) => (pi.ident.to_string(), pi.mutability.is_some()),
                     _ => continue,
                 };
-                if let Some(ty) = rctx.parse_scalar(&pt.ty) {
+                if let Some((ty, ref_mut, is_nonzero)) = rctx.parse_scalar_or_ref(&pt.ty) {
                     scalar_locals.insert(pname.clone(), Some(ty));
-                    scalar_params.push((pname, ty, is_mut));
+                    scalar_params.push((
+                        pname,
+                        ty,
+                        is_mut || ref_mut,
+                        is_nonzero,
+                        rctx.unit_enum_variant_count(&pt.ty),
+                    ));
                 } else if let Some(inner_ty) = parse_option_scalar_param(&pt.ty, rctx) {
                     opt_scalar_params.insert(pname, inner_ty);
+                } else if let Some(elem_ty) = rctx.parse_slice_elem(&pt.ty) {
+                    slice_elem_params.insert(pname.clone(), elem_ty);
+                    opaque_params.insert(pname);
                 } else if let Some(sname) = param_struct_ident(&pt.ty)
                     && rctx
                         .struct_map(&sname)
@@ -1401,6 +1629,7 @@ pub(super) fn try_isolate_l4(
         struct_params,
         opaque_params,
         opt_scalar_params,
+        slice_elem_params,
         scalar_locals,
         opt_scalar_proj: BTreeMap::new(),
         projected_fields: BTreeMap::new(),
@@ -1410,6 +1639,7 @@ pub(super) fn try_isolate_l4(
         used_assoc_consts: BTreeSet::new(),
         used_inlined_helpers: BTreeSet::new(),
         used_self_enum: false,
+        has_slice_bounds_checks: false,
         meaningful_ops: 0,
         kept_stmt_count: 0,
         is_async: func.is_async,
@@ -1429,27 +1659,47 @@ pub(super) fn try_isolate_l4(
         return None;
     }
 
-    // Assemble parameter list.
+    // Assemble parameter list, collecting unit-enum & NonZero bounds.
     let mut params = Vec::new();
     let mut param_tokens = Vec::new();
+    let mut nonzero_params = BTreeSet::new();
+    let mut enum_param_bounds = BTreeMap::new();
 
     if has_receiver && state.used_self_enum {
         let mut_kw = if receiver_mut { "mut " } else { "" };
+        let cnt = func
+            .impl_type
+            .as_deref()
+            .and_then(|t| rctx.unit_enum(t))
+            .map(|e| e.variants.len());
+        if let Some(c) = cnt {
+            enum_param_bounds.insert("__self_enum".to_owned(), c);
+        }
         param_tokens.push(format!("{mut_kw}__self_enum: u32"));
         params.push(IsolatedParam {
             name: "__self_enum".to_owned(),
             display_name: "self".to_owned(),
             ty: "u32".to_owned(),
+            enum_variant_count: cnt,
         });
     }
 
     for ((root, chain), ty) in &state.projected_fields {
         let pname = projected_field_ident(root, chain);
+        let root_ty = state.root_type_name(root);
+        let enum_cnt = root_ty.and_then(|rt| rctx.field_chain_enum_count(rt, chain));
+        if let Some(c) = enum_cnt {
+            enum_param_bounds.insert(pname.clone(), c);
+        }
+        if root_ty.is_some_and(|rt| rctx.field_chain_is_nonzero(rt, chain)) {
+            nonzero_params.insert(pname.clone());
+        }
         param_tokens.push(format!("mut {pname}: {}", ty.rust_str()));
         params.push(IsolatedParam {
             name: pname,
             display_name: format!("{root}.{}", chain.join(".")),
             ty: ty.rust_str().to_owned(),
+            enum_variant_count: enum_cnt,
         });
     }
 
@@ -1459,22 +1709,31 @@ pub(super) fn try_isolate_l4(
             name: some_p.clone(),
             display_name: format!("{disp}.is_some()"),
             ty: "bool".to_owned(),
+            enum_variant_count: None,
         });
         param_tokens.push(format!("{val_p}: {}", ty.rust_str()));
         params.push(IsolatedParam {
             name: val_p.clone(),
             display_name: format!("{disp}.unwrap()"),
             ty: ty.rust_str().to_owned(),
+            enum_variant_count: None,
         });
     }
 
-    for (pname, ty, is_mut) in &scalar_params {
+    for (pname, ty, is_mut, is_nonzero, enum_cnt) in &scalar_params {
         let mut_kw = if *is_mut { "mut " } else { "" };
+        if *is_nonzero {
+            nonzero_params.insert(pname.clone());
+        }
+        if let Some(c) = enum_cnt {
+            enum_param_bounds.insert(pname.clone(), *c);
+        }
         param_tokens.push(format!("{mut_kw}{pname}: {}", ty.rust_str()));
         params.push(IsolatedParam {
             name: pname.clone(),
             display_name: pname.clone(),
             ty: ty.rust_str().to_owned(),
+            enum_variant_count: *enum_cnt,
         });
     }
 
@@ -1484,6 +1743,7 @@ pub(super) fn try_isolate_l4(
             name: proj.param_name.clone(),
             display_name: proj.display_name.clone(),
             ty: proj.ty.rust_str().to_owned(),
+            enum_variant_count: None,
         });
     }
 
@@ -1493,6 +1753,7 @@ pub(super) fn try_isolate_l4(
             name: pname.clone(),
             display_name: orig_var.clone(),
             ty: ty.rust_str().to_owned(),
+            enum_variant_count: None,
         });
     }
 
@@ -1500,6 +1761,15 @@ pub(super) fn try_isolate_l4(
     if params.is_empty() {
         return None;
     }
+
+    let resolved_contracts = contract_book.resolve_for_function(
+        func,
+        &params,
+        rctx.repo_idx,
+        &state.struct_params,
+        &nonzero_params,
+        &enum_param_bounds,
+    );
 
     let sanitized_base: String = func
         .qual_name
@@ -1509,12 +1779,18 @@ pub(super) fn try_isolate_l4(
     let isolated_name = format!("__anneal_{id}_{sanitized_base}");
     let param_list = param_tokens.join(", ");
 
-    let lean_body = quote!({
+    let inner_lean = quote!({
         let mut __slice_acc: u64 = 0u64;
         #(#lean_stmts)*
         __slice_acc
     })
     .to_string();
+    let lean_body = if resolved_contracts.preconditions.is_empty() {
+        inner_lean
+    } else {
+        let guard = resolved_contracts.preconditions.join(" && ");
+        format!("{{ if {guard} {inner_lean} else {{ 0u64 }} }}")
+    };
     let probe_body = quote!({
         let mut __slice_acc: u64 = 0u64;
         #(#probe_stmts)*
@@ -1575,6 +1851,9 @@ pub(super) fn try_isolate_l4(
     }
 
     let mut notes = Vec::new();
+    if state.has_slice_bounds_checks {
+        notes.push("slice/array indexing bounds-checked against projected length".to_owned());
+    }
     if state.is_async {
         notes.push("async fn synchronous scalar logic sliced (await side effects stripped)".to_owned());
     } else if state.has_stripped_effects {
@@ -1597,6 +1876,7 @@ pub(super) fn try_isolate_l4(
         support_decls,
         fn_source,
         probe_fn_source,
+        contracts: resolved_contracts,
     })
 }
 

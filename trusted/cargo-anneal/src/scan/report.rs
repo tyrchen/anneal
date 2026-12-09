@@ -55,6 +55,9 @@ pub struct ScanSummary {
     pub lean_verified_coverage_pct: f64,
     pub receipts_emitted: usize,
     pub total_replayed_declarations: u64,
+    pub explicit_contracts: usize,
+    pub inferred_invariants: usize,
+    pub v2_scaffolds_emitted: usize,
     pub sandbox: String,
     pub elapsed_ms: u128,
 }
@@ -84,6 +87,9 @@ pub fn build_report(
     mut excluded: Vec<ExcludedFunction>,
     receipts_emitted: usize,
     total_replayed_declarations: u64,
+    explicit_contracts: usize,
+    inferred_invariants: usize,
+    v2_scaffolds_emitted: usize,
     sandbox: Option<String>,
     elapsed_ms: u128,
 ) -> RepoScanReport {
@@ -224,6 +230,9 @@ pub fn build_report(
         lean_verified_coverage_pct: pct(lean_verified_total + refuted_count, total_functions),
         receipts_emitted,
         total_replayed_declarations,
+        explicit_contracts,
+        inferred_invariants,
+        v2_scaffolds_emitted,
         sandbox: sandbox.unwrap_or_else(|| "none".to_owned()),
         elapsed_ms,
     };
@@ -267,6 +276,13 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         "  Containment: {} ({} Receipt v3 bundle(s), {} con-ron replayed decls)",
         s.sandbox, s.receipts_emitted, s.total_replayed_declarations
     );
+    if s.explicit_contracts > 0 || s.inferred_invariants > 0 || s.v2_scaffolds_emitted > 0 {
+        let _ = writeln!(
+            out,
+            "  Contracts  : {} explicit contract(s), {} inferred validate() invariant(s), {} Profile v2 scaffold(s)",
+            s.explicit_contracts, s.inferred_invariants, s.v2_scaffolds_emitted
+        );
+    }
     let _ = writeln!(out, "  Timing     : {:.2}s", (s.elapsed_ms as f64) / 1000.0);
     let _ = writeln!(out);
 

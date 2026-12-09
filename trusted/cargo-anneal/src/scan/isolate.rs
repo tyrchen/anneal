@@ -26,9 +26,13 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
-use super::discovery::{
-    DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum, RepoTypeIndex,
-    ScalarTy, StructFieldMap, parse_scalar_type,
+use super::{
+    contracts::{ContractBook, ResolvedFunctionContracts},
+    discovery::{
+        DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum, RepoTypeIndex,
+        ScalarTy, StructFieldMap, parse_nonzero_scalar_type, parse_scalar_type,
+        parse_slice_elem_scalar_type,
+    },
 };
 
 /// Degree of AST dependency isolation applied to produce a standalone slice.
@@ -104,6 +108,10 @@ pub struct IsolatedParam {
     pub name: String,
     pub display_name: String,
     pub ty: String,
+    /// When this parameter represents a projected unit enum, the number of
+    /// valid variants (`0..N`) so the prober samples only valid discriminants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enum_variant_count: Option<usize>,
 }
 
 /// An isolated standalone Rust function ready to compile into a `#![no_std]`
@@ -128,9 +136,11 @@ pub struct IsolatedFunction {
     /// lowered to semantically identical wrapping scalar ops).
     pub fn_source: String,
     /// Standalone Rust function source preserving original `wrapping_*`,
-    /// `checked_*`, and `clamp` calls for `-C overflow-checks=yes` MIR audit
-    /// and concrete counterexample probing without false positives.
+    /// `checked_*`, `clamp`, and slice `bounds_check` assertions for
+    /// `-C overflow-checks=yes` MIR audit and concrete counterexample probing.
     pub probe_fn_source: String,
+    /// Resolved preconditions, postconditions, and transparent contract notes.
+    pub contracts: ResolvedFunctionContracts,
 }
 
 /// A function that was excluded during dependency isolation, with exact cause.
@@ -261,6 +271,7 @@ const ALLOWED_SCALAR_METHODS: &[&str] = &[
     "from_be",
     "unwrap_or",
     "is_multiple_of",
+    "get",
 ];
 
 /// Standard Rust zero-arg (or simple) query methods on non-scalar containers /
@@ -307,7 +318,7 @@ pub(super) fn standard_external_query_return(method: &str, arg_count: usize) -> 
 /// Merged view of file-local + workspace-wide type definitions.
 pub(super) struct ResolvedContext<'a> {
     file_ctx: &'a FileContext,
-    repo_idx: &'a RepoTypeIndex,
+    pub(super) repo_idx: &'a RepoTypeIndex,
     crate_name: &'a str,
 }
 
@@ -333,6 +344,77 @@ impl<'a> ResolvedContext<'a> {
     pub(super) fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
         parse_scalar_type(ty, &self.file_ctx.unit_enums)
             .or_else(|| parse_scalar_type(ty, &self.repo_idx.unit_enums))
+    }
+
+    pub(super) fn parse_scalar_or_ref(&self, ty: &syn::Type) -> Option<(ScalarTy, bool, bool)> {
+        if let Some(s) = self.parse_scalar(ty) {
+            return Some((s, false, false));
+        }
+        if let Some(nz) = parse_nonzero_scalar_type(ty) {
+            return Some((nz, false, true));
+        }
+        if let syn::Type::Reference(r) = ty {
+            if let Some(s) = self.parse_scalar(&r.elem) {
+                return Some((s, r.mutability.is_some(), false));
+            }
+            if let Some(nz) = parse_nonzero_scalar_type(&r.elem) {
+                return Some((nz, r.mutability.is_some(), true));
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_slice_elem(&self, ty: &syn::Type) -> Option<ScalarTy> {
+        parse_slice_elem_scalar_type(ty, &self.file_ctx.unit_enums)
+            .or_else(|| parse_slice_elem_scalar_type(ty, &self.repo_idx.unit_enums))
+    }
+
+    /// Return the variant count if `ty` (or `&ty`) names a known unit enum.
+    pub(super) fn unit_enum_variant_count(&self, ty: &syn::Type) -> Option<usize> {
+        let base = match ty {
+            syn::Type::Reference(r) => &*r.elem,
+            other => other,
+        };
+        let syn::Type::Path(tp) = base else {
+            return None;
+        };
+        if tp.qself.is_some() {
+            return None;
+        }
+        let name = tp.path.segments.last()?.ident.to_string();
+        self.unit_enum(&name).map(|e| e.variants.len())
+    }
+
+    /// Return the unit-enum variant count of a resolved field chain, if the leaf field is a unit enum.
+    pub(super) fn field_chain_enum_count(&self, root_type: &str, fields: &[String]) -> Option<usize> {
+        let mut cur_ty = root_type;
+        for (idx, fname) in fields.iter().enumerate() {
+            let smap = self.struct_map(cur_ty)?;
+            let raw = smap.field_type_names.get(fname)?;
+            if idx + 1 == fields.len() {
+                return self.unit_enum(raw).map(|e| e.variants.len());
+            }
+            cur_ty = raw.as_str();
+        }
+        None
+    }
+
+    /// Check whether a resolved field chain ends at a `NonZero*` field.
+    pub(super) fn field_chain_is_nonzero(&self, root_type: &str, fields: &[String]) -> bool {
+        let mut cur_ty = root_type;
+        for (idx, fname) in fields.iter().enumerate() {
+            let Some(smap) = self.struct_map(cur_ty) else {
+                return false;
+            };
+            if idx + 1 == fields.len() {
+                return smap.nonzero_fields.contains_key(fname);
+            }
+            let Some(next) = smap.field_type_names.get(fname) else {
+                return false;
+            };
+            cur_ty = next.as_str();
+        }
+        false
     }
 
     pub(super) fn method_return(&self, ty_name: &str, method: &str) -> Option<ScalarTy> {
@@ -545,6 +627,8 @@ struct ScalarParamSpec {
     name: String,
     ty: ScalarTy,
     is_mut: bool,
+    is_nonzero: bool,
+    enum_variant_count: Option<usize>,
 }
 
 /// One projected external scalar expression (e.g. `self.buf.len_bytes()` -> `__ext_0: usize`).
@@ -1417,6 +1501,25 @@ impl VisitMut for SliceRewriter<'_> {
             return;
         }
 
+        // 0c. Deref of scalar ref parameter (`*x` -> `x`) and `NonZero::get()` (`nz.get()` -> `nz`)
+        if let Expr::Unary(u) = expr
+            && matches!(u.op, syn::UnOp::Deref(_))
+            && matches!(u.expr.as_ref(), Expr::Path(_))
+        {
+            *expr = (*u.expr).clone();
+            self.visit_expr_mut(expr);
+            return;
+        }
+        if let Expr::MethodCall(mc) = expr
+            && mc.method == "get"
+            && mc.args.is_empty()
+        {
+            let mut recv = (*mc.receiver).clone();
+            self.visit_expr_mut(&mut recv);
+            *expr = recv;
+            return;
+        }
+
         // 1. Field chain projection (`self.a.b` -> `__self_a_b`, `cfg.x` -> `__p_cfg_x`)
         if let Expr::Field(_) = expr
             && let Some((root, chain)) = extract_field_chain(expr)
@@ -1732,6 +1835,7 @@ impl VisitMut for SliceRewriter<'_> {
 pub fn isolate_repo(
     files: &[ParsedSourceFile],
     repo_idx: &RepoTypeIndex,
+    contracts: &ContractBook,
     rustc_bin: &Path,
     target_triple: &str,
 ) -> IsolationOutcome {
@@ -1765,15 +1869,19 @@ pub fn isolate_repo(
         // back to L4 statement-level scalar slicing for side-effecting functions).
         let mut file_candidates: Vec<IsolatedFunction> = Vec::new();
         for func in &file.functions {
-            match try_isolate_function(func, &rctx, &inlinable_helpers, next_id) {
+            match try_isolate_function(func, &rctx, &inlinable_helpers, contracts, next_id) {
                 Ok(iso) => {
                     next_id += 1;
                     file_candidates.push(iso);
                 }
                 Err((reason, detail)) => {
-                    if let Some(l4) =
-                        super::slice_l4::try_isolate_l4(func, &rctx, &inlinable_helpers, next_id)
-                    {
+                    if let Some(l4) = super::slice_l4::try_isolate_l4(
+                        func,
+                        &rctx,
+                        &inlinable_helpers,
+                        contracts,
+                        next_id,
+                    ) {
                         next_id += 1;
                         file_candidates.push(l4);
                     } else {
@@ -1915,6 +2023,7 @@ fn try_isolate_function(
     func: &DiscoveredFunction,
     rctx: &ResolvedContext<'_>,
     inlinable_helpers: &BTreeMap<String, InlinableHelper>,
+    contract_book: &ContractBook,
     id: usize,
 ) -> Result<IsolatedFunction, (ExclusionReason, String)> {
     if func.is_async {
@@ -1963,11 +2072,13 @@ fn try_isolate_function(
                         ));
                     }
                 };
-                if let Some(ty) = rctx.parse_scalar(&pt.ty) {
+                if let Some((ty, ref_mut, is_nonzero)) = rctx.parse_scalar_or_ref(&pt.ty) {
                     scalar_params.push(ScalarParamSpec {
                         name: pname,
                         ty,
-                        is_mut,
+                        is_mut: is_mut || ref_mut,
+                        is_nonzero,
+                        enum_variant_count: rctx.unit_enum_variant_count(&pt.ty),
                     });
                 } else if let Some(sname) = param_struct_ident(&pt.ty)
                     && rctx
@@ -2108,19 +2219,23 @@ fn try_isolate_function(
     probe_rewriter.rewrite_tail_block(&mut probe_block);
     probe_rewriter.visit_block_mut(&mut probe_block);
 
-    // Assemble parameter list cleanly.
+    // Assemble parameter list cleanly, collecting unit-enum & NonZero bounds.
     let mut params = Vec::new();
     let mut param_tokens = Vec::new();
+    let mut nonzero_params = BTreeSet::new();
+    let mut enum_param_bounds = BTreeMap::new();
 
     if has_receiver {
         let owner = func.impl_type.as_deref().unwrap_or("");
-        if rctx.is_unit_enum(owner) {
+        if let Some(ue) = rctx.unit_enum(owner) {
             let mut_kw = if receiver_mut { "mut " } else { "" };
             param_tokens.push(format!("{mut_kw}__self_enum: u32"));
+            enum_param_bounds.insert("__self_enum".to_owned(), ue.variants.len());
             params.push(IsolatedParam {
                 name: "__self_enum".to_owned(),
                 display_name: "self".to_owned(),
                 ty: "u32".to_owned(),
+                enum_variant_count: Some(ue.variants.len()),
             });
         }
     }
@@ -2132,21 +2247,41 @@ fn try_isolate_function(
         } else {
             ""
         };
+        let root_ty = if root == "self" {
+            func.impl_type.as_deref()
+        } else {
+            struct_params.get(root).map(String::as_str)
+        };
+        let enum_cnt = root_ty.and_then(|rt| rctx.field_chain_enum_count(rt, chain));
+        if let Some(c) = enum_cnt {
+            enum_param_bounds.insert(pname.clone(), c);
+        }
+        if root_ty.is_some_and(|rt| rctx.field_chain_is_nonzero(rt, chain)) {
+            nonzero_params.insert(pname.clone());
+        }
         param_tokens.push(format!("{mut_kw}{pname}: {}", ty.rust_str()));
         params.push(IsolatedParam {
             name: pname,
             display_name: format!("{root}.{}", chain.join(".")),
             ty: ty.rust_str().to_owned(),
+            enum_variant_count: enum_cnt,
         });
     }
 
     for sp in &scalar_params {
         let mut_kw = if sp.is_mut { "mut " } else { "" };
+        if sp.is_nonzero {
+            nonzero_params.insert(sp.name.clone());
+        }
+        if let Some(c) = sp.enum_variant_count {
+            enum_param_bounds.insert(sp.name.clone(), c);
+        }
         param_tokens.push(format!("{mut_kw}{}: {}", sp.name, sp.ty.rust_str()));
         params.push(IsolatedParam {
             name: sp.name.clone(),
             display_name: sp.name.clone(),
             ty: sp.ty.rust_str().to_owned(),
+            enum_variant_count: sp.enum_variant_count,
         });
     }
 
@@ -2156,8 +2291,18 @@ fn try_isolate_function(
             name: proj.param_name.clone(),
             display_name: proj.display_name.clone(),
             ty: proj.ty.rust_str().to_owned(),
+            enum_variant_count: None,
         });
     }
+
+    let resolved_contracts = contract_book.resolve_for_function(
+        func,
+        &params,
+        rctx.repo_idx,
+        &struct_params,
+        &nonzero_params,
+        &enum_param_bounds,
+    );
 
     let ret_ty = ret_shape.projected_ret();
     let sanitized_base: String = func
@@ -2168,7 +2313,14 @@ fn try_isolate_function(
     let isolated_name = format!("__anneal_{id}_{sanitized_base}");
 
     let param_list = param_tokens.join(", ");
-    let lean_body_src = quote!(#lean_block).to_string();
+    let lean_body_src = if resolved_contracts.preconditions.is_empty() {
+        quote!(#lean_block).to_string()
+    } else {
+        let guard = resolved_contracts.preconditions.join(" && ");
+        let body_str = quote!(#lean_block).to_string();
+        let sentinel = ret_ty.zero_literal();
+        format!("{{ if {guard} {body_str} else {{ {sentinel} }} }}")
+    };
     let probe_body_src = quote!(#probe_block).to_string();
 
     let fn_source = format!(
@@ -2243,6 +2395,7 @@ fn try_isolate_function(
         support_decls,
         fn_source,
         probe_fn_source,
+        contracts: resolved_contracts,
     })
 }
 

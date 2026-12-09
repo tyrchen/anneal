@@ -121,12 +121,13 @@ pub fn probe_counterexamples(
         .copied()
         .filter(|f| {
             !f.params.is_empty()
-                && match mir_asserts.get(&f.isolated_name) {
-                    Some(asserts) => !asserts.is_empty(),
-                    // If overflow-capture could not inspect `probe_fn_source` (e.g.
-                    // due to `checked_*.is_none_or(|v| ...)`), still probe it directly!
-                    None => true,
-                }
+                && (!f.contracts.postconditions.is_empty()
+                    || match mir_asserts.get(&f.isolated_name) {
+                        Some(asserts) => !asserts.is_empty(),
+                        // If overflow-capture could not inspect `probe_fn_source` (e.g.
+                        // due to `checked_*.is_none_or(|v| ...)`), still probe it directly!
+                        None => true,
+                    })
         })
         .collect();
     if targets.is_empty() {
@@ -251,14 +252,44 @@ fn emit_probe_block(f: &IsolatedFunction) -> String {
     code.push_str("    {\n");
     code.push_str("        let mut hit = false;\n");
     for (i, p) in f.params.iter().enumerate() {
-        code.push_str(&format!(
-            "        let vals_{i}: &[{}] = {};\n",
-            p.ty,
-            boundary_values_expr(&p.ty)
-        ));
+        let vals = if let Some(n) = p.enum_variant_count
+            && p.ty == "u32"
+            && n > 0
+        {
+            let elems: Vec<String> = (0..n.min(32)).map(|k| format!("{k}u32")).collect();
+            format!("&[{}]", elems.join(", "))
+        } else {
+            boundary_values_expr(&p.ty).to_owned()
+        };
+        code.push_str(&format!("        let vals_{i}: &[{}] = {vals};\n", p.ty));
     }
 
     let call_args: Vec<String> = (0..arity).map(|i| format!("a{i}")).collect();
+    let bind_params: Vec<String> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("let {} = a{i};", p.name))
+        .collect();
+    let pre_guard = if f.contracts.preconditions.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if !({}) {{ continue; }} ",
+            f.contracts.preconditions.join(" && ")
+        )
+    };
+    let post_checks: String = f
+        .contracts
+        .postconditions
+        .iter()
+        .map(|pc| {
+            let escaped = pc.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(
+                "if !({pc}) {{ panic!(\"postcondition violated: {escaped}\"); }} "
+            )
+        })
+        .collect();
     let fmt_parts: Vec<String> = f
         .params
         .iter()
@@ -276,8 +307,11 @@ fn emit_probe_block(f: &IsolatedFunction) -> String {
             ));
         }
         let inner_indent = "    ".repeat(arity + 2);
+        let binds = bind_params.join(" ");
         code.push_str(&format!(
-            "{inner_indent}if let Err(e) = catch_unwind(AssertUnwindSafe(|| {{ let _ = {fname}({}); }})) {{\n\
+            "{inner_indent}{binds}\n\
+             {inner_indent}{pre_guard}\n\
+             {inner_indent}if let Err(e) = catch_unwind(AssertUnwindSafe(|| {{ let result = {fname}({}); let _ = result; {post_checks}}})) {{\n\
              {inner_indent}    println!(\"COUNTEREXAMPLE\\t{fname}\\t{fmt_str}\\t{{}}\", extract_panic(e));\n\
              {inner_indent}    hit = true;\n\
              {inner_indent}}}\n",
@@ -289,8 +323,9 @@ fn emit_probe_block(f: &IsolatedFunction) -> String {
         }
     } else {
         // Deterministic boundary-biased sampling for >= 4 arguments (2048 trials).
+        let binds = bind_params.join(" ");
         code.push_str("        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;\n");
-        code.push_str("        for _ in 0..2048usize {\n");
+        code.push_str("        for _ in 0..4096usize {\n");
         code.push_str("            if hit { break; }\n");
         for i in 0..arity {
             code.push_str(&format!(
@@ -299,7 +334,9 @@ fn emit_probe_block(f: &IsolatedFunction) -> String {
             ));
         }
         code.push_str(&format!(
-            "            if let Err(e) = catch_unwind(AssertUnwindSafe(|| {{ let _ = {fname}({}); }})) {{\n\
+            "            {binds}\n\
+             \x20           {pre_guard}\n\
+             \x20           if let Err(e) = catch_unwind(AssertUnwindSafe(|| {{ let result = {fname}({}); let _ = result; {post_checks}}})) {{\n\
              \x20               println!(\"COUNTEREXAMPLE\\t{fname}\\t{fmt_str}\\t{{}}\", extract_panic(e));\n\
              \x20               hit = true;\n\
              \x20           }}\n",

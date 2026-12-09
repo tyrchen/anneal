@@ -57,6 +57,7 @@ pub struct VerifiedFunctionReport {
     pub isolated_name: String,
     pub isolation_tier: IsolationTier,
     pub isolation_notes: Vec<String>,
+    pub contracts_applied: Vec<String>,
     pub verdict: FunctionVerdict,
     pub lean_replayed: bool,
     pub replay_declarations: Option<u64>,
@@ -404,6 +405,7 @@ fn verify_provable_batch(
             isolated_name: f.isolated_name.clone(),
             isolation_tier: f.tier,
             isolation_notes: f.notes.clone(),
+            contracts_applied: f.contracts.notes.clone(),
             verdict,
             lean_replayed: true,
             replay_declarations: replayed_decls,
@@ -440,6 +442,7 @@ fn build_unproven_report(
         isolated_name: f.isolated_name.clone(),
         isolation_tier: f.tier,
         isolation_notes: f.notes.clone(),
+        contracts_applied: f.contracts.notes.clone(),
         verdict,
         lean_replayed: false,
         replay_declarations: None,
@@ -682,4 +685,84 @@ fn summarize_diagnostic(raw: &str) -> String {
         }
     }
     "AutoProve did not discharge body automatically".to_owned()
+}
+
+/// Emit Profile v2 (`SpecsV2` + `Anneal.MirSymExec.V2`) starter verification
+/// scaffolds for excluded `unsafe` functions into `<base_dir>/v2_scaffolds/`.
+/// Returns the number of starter bundles emitted.
+pub fn emit_profile_v2_scaffolds(
+    excluded: &[super::isolate::ExcludedFunction],
+    base_dir: &Path,
+) -> usize {
+    let v2_root = base_dir.join("v2_scaffolds");
+    let mut emitted = 0usize;
+    for ex in excluded {
+        if ex.reason != super::isolate::ExclusionReason::UnsafeCode {
+            continue;
+        }
+        let safe_name: String = format!("{}_{}_{}", ex.crate_name, ex.line, ex.qual_name)
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let dir = v2_root.join(&safe_name);
+        let proof_dir = dir.join("proof");
+        if fs::create_dir_all(&proof_dir).is_err() {
+            continue;
+        }
+        let spec_v2 = format!(
+            "-- Profile v2 starter specification for {}:{} `{}`\n\
+             -- Fill in `targetSafety` and `targetPost` using `Trusted.MirSemantics.SpecsV2`.\n\
+             module\n\
+             prelude\n\
+             public import Trusted.MirSemantics\n\
+             \n\
+             @[expose] public section\n\
+             \n\
+             namespace Spec\n\
+             \n\
+             open Trusted.MirAst Trusted.MirSemantics\n\
+             \n\
+             def targetIdentity : String := \"rust-path-v1::{}\"\n\
+             \n\
+             def safetyPre (identity : String) (_q : Query) : Prop :=\n\
+             \x20 identity = targetIdentity\n\
+             \n\
+             def targetPost (_p : Program) : Prop := True\n\
+             \n\
+             def specs : SpecsV2 := ⟨safetyPre, targetPost⟩\n\
+             \n\
+             end Spec\n\
+             \n\
+             end\n",
+            ex.rel_path, ex.line, ex.qual_name, ex.qual_name
+        );
+        let proof_v2 = format!(
+            "-- Profile v2 starter proof for {}:{} `{}`\n\
+             -- Use `Anneal.MirSymExec.V2.symExecV2_entry_wpUntilOkV2_forArgs` to discharge\n\
+             -- pointer/slice memory safety obligations against `Spec.specs`.\n\
+             module\n\
+             prelude\n\
+             import Spec\n\
+             public import Expected\n\
+             import Anneal.MirSymExec.V2\n\
+             import Anneal.MirWp.V2ReturnMem\n\
+             import Anneal.MirWp.V2StepShield\n\
+             \n\
+             namespace Proof\n\
+             \n\
+             open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.MirSymExec.V2\n\
+             \n\
+             -- Run `cargo anneal init --profile v2` or adapt `assets/profile_v2/Proof.lean`\n\
+             -- to prove `public theorem verify : Expected.claim`.\n\
+             \n\
+             end Proof\n",
+            ex.rel_path, ex.line, ex.qual_name
+        );
+        if fs::write(proof_dir.join("Spec.lean"), spec_v2).is_ok()
+            && fs::write(proof_dir.join("Proof.lean"), proof_v2).is_ok()
+        {
+            emitted += 1;
+        }
+    }
+    emitted
 }

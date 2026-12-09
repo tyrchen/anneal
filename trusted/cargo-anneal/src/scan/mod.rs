@@ -9,6 +9,7 @@
 //! Whole-repository dependency-isolated Lean 4 formal verification and
 //! coverage scanner (`cargo anneal scan`).
 
+pub mod contracts;
 pub mod discovery;
 pub mod isolate;
 pub mod probe;
@@ -28,9 +29,10 @@ use std::{
 use clap::{Args, ValueEnum};
 
 use self::{
+    contracts::ContractBook,
     discovery::discover_repo,
     isolate::{IsolatedFunction, isolate_repo},
-    prove::{BatchRunOutput, ScanToolchain, run_batch},
+    prove::{BatchRunOutput, ScanToolchain, emit_profile_v2_scaffolds, run_batch},
     report::{build_report, render_human_report},
 };
 
@@ -86,6 +88,18 @@ pub struct ScanArgs {
     /// Per-batch Lean child timeout in seconds.
     #[arg(long, default_value_t = 120, value_name = "SECS")]
     pub timeout_secs: u64,
+
+    /// Optional JSON contract overlay file (defaults to `<repo>/.anneal-scan.json` if present).
+    #[arg(long, value_name = "PATH")]
+    pub contracts: Option<PathBuf>,
+
+    /// Disable automatic struct invariant inference from `Struct::validate(&self)`.
+    #[arg(long)]
+    pub no_infer_invariants: bool,
+
+    /// Emit Profile v2 (`SpecsV2` + `MirSymExec.V2`) starter scaffolds for `unsafe` functions under `--receipts-dir`.
+    #[arg(long)]
+    pub emit_v2_scaffolds: bool,
 }
 
 fn default_scan_jobs() -> usize {
@@ -136,17 +150,27 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
     let crate_names: Vec<String> = census.crates.iter().map(|c| c.name.clone()).collect();
     let raw_fn_count: usize = census.files.iter().map(|f| f.functions.len()).sum();
 
+    let contract_book = ContractBook::build(
+        &census.repo_root,
+        &census.files,
+        args.contracts.as_deref(),
+        !args.no_infer_invariants,
+    )?;
+
     if !quiet {
         eprintln!(
-            "[scan 2/4] Isolating dependencies across {} crate(s), {} file(s), {} function(s) ...",
+            "[scan 2/4] Isolating dependencies across {} crate(s), {} file(s), {} function(s) (contracts={}, inferred_invariants={}) ...",
             census.crates.len(),
             census.files.len(),
-            raw_fn_count
+            raw_fn_count,
+            contract_book.explicit_contract_count,
+            contract_book.inferred_invariant_count()
         );
     }
     let isolation = isolate_repo(
         &census.files,
         &census.type_index,
+        &contract_book,
         &toolchain.rustc_bin,
         &toolchain.target_triple,
     );
@@ -239,6 +263,14 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         eprintln!("[scan 4/4] Aggregating coverage and diagnostic report ...");
     }
 
+    let v2_scaffolds_emitted = if args.emit_v2_scaffolds
+        && let Some(rdir) = &toolchain.receipts_dir
+    {
+        emit_profile_v2_scaffolds(&isolation.excluded, rdir)
+    } else {
+        0
+    };
+
     let report = build_report(
         census.repo_root.to_string_lossy().into_owned(),
         &crate_names,
@@ -247,6 +279,9 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         isolation.excluded,
         total_receipts,
         total_decls,
+        contract_book.explicit_contract_count,
+        contract_book.inferred_invariant_count(),
+        v2_scaffolds_emitted,
         sandbox_used,
         started.elapsed().as_millis(),
     );
@@ -528,7 +563,8 @@ pub async fn io_call() -> usize { 0 }
         } else {
             "x86_64-unknown-linux-gnu"
         };
-        let iso = isolate_repo(&census.files, &census.type_index, &rustc, host_triple);
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
         assert_eq!(
             iso.isolated.len(),
             8,
@@ -640,7 +676,8 @@ pub unsafe fn raw_ptr_op(x: usize) -> usize {
         } else {
             "x86_64-unknown-linux-gnu"
         };
-        let iso = isolate_repo(&census.files, &census.type_index, &rustc, host_triple);
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
         let by_name: BTreeMap<&str, &IsolatedFunction> = iso
             .isolated
             .iter()
@@ -663,5 +700,115 @@ pub unsafe fn raw_ptr_op(x: usize) -> usize {
         let empty_mir: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let cex = probe_counterexamples(&refs, &empty_mir, &rustc);
         assert!(cex.contains_key(&by_name["fetch_page"].isolated_name));
+    }
+
+    #[test]
+    fn verifies_contracts_inferred_invariants_and_slice_bounds_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+use std::num::NonZeroU32;
+
+pub struct ValidatedCfg {
+    pub divisor: u32,
+    pub max_items: u32,
+}
+
+impl ValidatedCfg {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.divisor == 0 || self.max_items > 1024 {
+            return Err("invalid".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn buckets(&self, n: u32) -> u32 {
+        n / self.divisor
+    }
+}
+
+/// @anneal:requires denom > 0
+/// @anneal:ensures result <= numer
+pub fn safe_div_contracted(numer: u32, denom: u32) -> u32 {
+    numer / denom
+}
+
+/// @anneal:ensures result > x
+pub fn broken_postcond(x: u32) -> u32 {
+    x
+}
+
+pub fn nonzero_div(x: u32, d: NonZeroU32) -> u32 {
+    x / d.get()
+}
+
+pub fn unchecked_slice_read(data: &[u32], idx: usize) -> u32 {
+    data[idx]
+}
+
+pub fn guarded_slice_read(data: &[u32], idx: usize) -> u32 {
+    if idx >= data.len() {
+        return 0;
+    }
+    data[idx]
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        assert_eq!(contracts.inferred_invariant_count(), 2);
+
+        let sysroot = resolve_host_rustc_sysroot().unwrap();
+        let rustc = sysroot.join("bin/rustc");
+        let rustc = if rustc.is_file() {
+            rustc
+        } else {
+            PathBuf::from("rustc")
+        };
+        let host_triple = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        assert!(by_name.contains_key("ValidatedCfg::buckets"));
+        assert!(by_name.contains_key("safe_div_contracted"));
+        assert!(by_name.contains_key("broken_postcond"));
+        assert!(by_name.contains_key("nonzero_div"));
+        assert!(by_name.contains_key("unchecked_slice_read"));
+        assert!(by_name.contains_key("guarded_slice_read"));
+
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let empty_mir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let cex = probe_counterexamples(&refs, &empty_mir, &rustc);
+
+        // Inferred `ValidatedCfg::validate` (`divisor != 0`), `@anneal:requires denom > 0`,
+        // `NonZeroU32`, and guarded slice read all pass with ZERO counterexamples!
+        assert!(!cex.contains_key(&by_name["ValidatedCfg::buckets"].isolated_name));
+        assert!(!cex.contains_key(&by_name["safe_div_contracted"].isolated_name));
+        assert!(!cex.contains_key(&by_name["nonzero_div"].isolated_name));
+        assert!(!cex.contains_key(&by_name["guarded_slice_read"].isolated_name));
+
+        // Violated `@anneal:ensures` postcondition AND unchecked `data[idx]` are BOTH caught!
+        let post_bug = cex
+            .get(&by_name["broken_postcond"].isolated_name)
+            .expect("should catch violated @anneal:ensures postcondition");
+        assert!(post_bug.panic_message.contains("postcondition violated"));
+
+        let oob_bug = cex
+            .get(&by_name["unchecked_slice_read"].isolated_name)
+            .expect("should catch out-of-bounds slice indexing");
+        assert!(oob_bug.panic_message.contains("index out of bounds"));
     }
 }
