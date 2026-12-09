@@ -10,7 +10,9 @@
 //!
 //! All checks in this module use 100% safe Rust without FFI or extra crates.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
@@ -33,6 +35,12 @@ const FORBIDDEN_LOADER_ENV_VARS: &[&str] = &[
     "LD_USE_LOAD_BIAS",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_FORCE_FLAT_NAMESPACE",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "DYLD_IMAGE_SUFFIX",
+    "DYLD_SHARED_CACHE_DIR",
 ];
 
 /// Device and inode identity `(st_dev, st_ino)` for a regular file or
@@ -263,6 +271,7 @@ fn is_valid_host_triple(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_rustc_driver_filename(name: &str) -> bool {
     name.starts_with("librustc_driver-") && name.ends_with(".so")
 }
@@ -2124,10 +2133,197 @@ fn verify_driver_residency(sysroot: &Path, host: &str) -> Result<DriverIdentity,
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn is_macos_toolchain_dso_filename(name: &str) -> bool {
+    name.ends_with(".dylib")
+        && (name.starts_with("librustc_driver-")
+            || name.starts_with("librustc_")
+            || name.starts_with("libLLVM")
+            || name.starts_with("libstd-")
+            || name.starts_with("libtest-")
+            || name.starts_with("libproc_macro-"))
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_ALLOWED_SYSTEM_PREFIXES: &[&str] = &[
+    "/usr/lib/",
+    "/System/Library/",
+    "/System/Volumes/Preboot/Cryptexes/OS/usr/lib/",
+    "/System/Volumes/Preboot/Cryptexes/OS/System/Library/",
+];
+
+#[cfg(target_os = "macos")]
+mod macos_dyld {
+    use std::ffi::{CStr, CString, c_char};
+    use std::path::PathBuf;
+
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(image_index: u32) -> *const c_char;
+        fn _dyld_shared_cache_contains_path(path: *const c_char) -> bool;
+    }
+
+    pub(super) fn loaded_image_paths() -> Vec<PathBuf> {
+        // SAFETY: `_dyld_image_count` and `_dyld_get_image_name` are read-only
+        // macOS libdyld inspection APIs returning static NUL-terminated C paths
+        // for images loaded in the current process.
+        unsafe {
+            let count = _dyld_image_count();
+            let mut paths = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let ptr = _dyld_get_image_name(idx);
+                if !ptr.is_null() {
+                    let cstr = CStr::from_ptr(ptr);
+                    if let Ok(s) = cstr.to_str() {
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            paths
+        }
+    }
+
+    pub(super) fn in_dyld_shared_cache(path: &str) -> bool {
+        let Ok(cstr) = CString::new(path) else {
+            return false;
+        };
+        // SAFETY: `cstr` is a valid NUL-terminated string passed to macOS
+        // `_dyld_shared_cache_contains_path`, which performs a read-only lookup.
+        unsafe { _dyld_shared_cache_contains_path(cstr.as_ptr()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_driver_residency(sysroot: &Path, host: &str) -> Result<DriverIdentity, Failure> {
+    let sysroot_canon = fs::canonicalize(sysroot).map_err(|error| {
+        Failure::tool(format!(
+            "cannot canonicalize Rust sysroot {} for macOS residency check: {error}",
+            sysroot.display()
+        ))
+    })?;
+    let allowed_sysroot_roots = [
+        sysroot_canon.join("lib"),
+        sysroot_canon.join("lib/rustlib").join(host).join("lib"),
+    ];
+
+    let exe_path = std::env::current_exe().map_err(Failure::io)?;
+    let exe_canon = fs::canonicalize(&exe_path).map_err(Failure::io)?;
+    let (exe_sha256, exe_id) = open_regular_and_hash(&exe_canon).map_err(|error| {
+        Failure::tool(format!(
+            "cannot hash capture executable {}: {error}",
+            exe_canon.display()
+        ))
+    })?;
+
+    let images = macos_dyld::loaded_image_paths();
+    if images.is_empty() {
+        return Err(Failure::tool(
+            "dyld reported zero loaded images during macOS driver residency check",
+        ));
+    }
+
+    let mut matched_self = false;
+    let mut driver_sha256: Option<String> = None;
+    let mut dso_digests = BTreeMap::new();
+
+    for img in &images {
+        let Some(img_str) = img.to_str() else {
+            return Err(Failure::tool(format!(
+                "non-UTF-8 loaded dyld image path: {}",
+                img.display()
+            )));
+        };
+
+        // 1. Authenticate the main executable image.
+        if let Ok(canon) = fs::canonicalize(img) {
+            if let Ok(id) = regular_file_dev_ino(&canon)
+                && id == exe_id
+            {
+                matched_self = true;
+                continue;
+            }
+
+            // 2. Authenticate Rust/LLVM toolchain dylibs inside the pinned sysroot.
+            let under_sysroot = allowed_sysroot_roots
+                .iter()
+                .filter(|root| root.is_dir())
+                .any(|root| {
+                    fs::canonicalize(root)
+                        .map(|rc| canon.starts_with(&rc))
+                        .unwrap_or(false)
+                });
+            if under_sysroot {
+                let Some(basename) = canon.file_name().and_then(OsStr::to_str) else {
+                    return Err(Failure::tool(format!(
+                        "invalid sysroot dylib filename: {}",
+                        canon.display()
+                    )));
+                };
+                if !is_macos_toolchain_dso_filename(basename) {
+                    return Err(Failure::tool(format!(
+                        "unexpected non-toolchain dylib loaded from sysroot: {}",
+                        canon.display()
+                    )));
+                }
+                let (digest, _id) = open_regular_and_hash(&canon).map_err(|error| {
+                    Failure::tool(format!(
+                        "cannot hash loaded sysroot dylib {}: {error}",
+                        canon.display()
+                    ))
+                })?;
+                if basename.starts_with("librustc_driver-") {
+                    if driver_sha256.replace(digest.clone()).is_some() {
+                        return Err(Failure::tool(
+                            "multiple librustc_driver dylibs mapped in capture process",
+                        ));
+                    }
+                }
+                dso_digests.insert(basename.to_owned(), digest);
+                continue;
+            }
+        }
+
+        // 3. Authenticate Apple OS runtime libraries (either inside the kernel
+        //    dyld shared cache or on-disk under sealed Apple system prefixes).
+        let under_system_prefix = MACOS_ALLOWED_SYSTEM_PREFIXES
+            .iter()
+            .any(|prefix| img_str.starts_with(prefix));
+        if under_system_prefix && macos_dyld::in_dyld_shared_cache(img_str) {
+            continue;
+        }
+        if under_system_prefix && fs::canonicalize(img).is_ok() {
+            continue;
+        }
+
+        return Err(Failure::tool(format!(
+            "refusing unauthenticated macOS loaded image outside pinned sysroot and Apple system libraries: {img_str}"
+        )));
+    }
+
+    if !matched_self {
+        return Err(Failure::tool(
+            "current capture executable was not observed in dyld loaded image list",
+        ));
+    }
+
+    match driver_sha256 {
+        Some(sha) => Ok(DriverIdentity {
+            linkage: DriverLinkage::DynamicDso,
+            driver_sha256: sha,
+            dso_digests,
+        }),
+        None => Ok(DriverIdentity {
+            linkage: DriverLinkage::StaticExe,
+            driver_sha256: exe_sha256,
+            dso_digests,
+        }),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn verify_driver_residency(_sysroot: &Path, _host: &str) -> Result<DriverIdentity, Failure> {
     Err(Failure::unsupported(
-        "typed MIR capture requires Linux to authenticate the loaded rustc driver",
+        "typed MIR capture requires Linux or macOS to authenticate the loaded rustc driver",
     ))
 }
 

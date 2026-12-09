@@ -715,9 +715,12 @@ fn resolve_verify_shard_plan(
 }
 
 fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
-    if args.target != "x86_64-unknown-linux-gnu" {
+    if !matches!(
+        args.target.as_str(),
+        "x86_64-unknown-linux-gnu" | "aarch64-apple-darwin"
+    ) {
         return Err(Failure::unsupported(
-            "the initial adapter supports only x86_64-unknown-linux-gnu",
+            "the adapter supports only x86_64-unknown-linux-gnu and aarch64-apple-darwin",
         ));
     }
     // Declarations, selectors, and cfgs are sets. A declared alias selects its

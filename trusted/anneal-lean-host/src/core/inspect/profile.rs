@@ -69,7 +69,7 @@ pub enum ScopeAxis {
 pub enum ContainmentAxis {
     /// Lean elaboration executed inside an OS containment backend.
     Sandboxed {
-        /// Recorded backend name (`linux_bwrap` or `linux_landlock_seccomp`).
+        /// Recorded backend name (`linux_bwrap`, `linux_landlock_seccomp`, or `macos_seatbelt`).
         mode: String,
     },
     /// Lean elaboration executed without OS containment (`none`).

@@ -106,7 +106,12 @@ pub const RESERVED_OR_SYSROOT_CRATE_NAMES: &[&str] = &[
     "super",
     "crate",
 ];
-const ALLOWED_SANDBOXES: &[&str] = &["linux_bwrap", "linux_landlock_seccomp", "none"];
+const ALLOWED_SANDBOXES: &[&str] = &[
+    "linux_bwrap",
+    "linux_landlock_seccomp",
+    "macos_seatbelt",
+    "none",
+];
 const ALLOWED_FAILURE_REASONS: &[&str] = &["heartbeat_limit_exceeded", "recursion_depth_exceeded"];
 const ALLOWED_FOUNDATION_AXIOMS: &[&str] = &["Classical.choice", "Quot.sound", "propext"];
 const ALLOWED_ASSURANCE_STAGES: &[&str] = &["stage0_alpha", "stage1_audited", "stage2_hardened"];
