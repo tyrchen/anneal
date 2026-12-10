@@ -1030,6 +1030,7 @@ pub struct DocContracts {
     pub binary_search: bool,
     pub collection_invs: Vec<String>,
     pub algebraic: Vec<String>,
+    pub patterns: Vec<String>,
 }
 
 /// Extract `@anneal:*` directives from `/// @anneal:...` doc comments.
@@ -1151,6 +1152,10 @@ pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> DocContracts {
                 && !expr.is_empty()
             {
                 out.algebraic.push(expr);
+            } else if let Some(expr) = strip_directive(t, "@anneal:pattern")
+                && !expr.is_empty()
+            {
+                out.patterns.push(expr);
             }
         }
     }

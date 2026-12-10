@@ -2243,7 +2243,10 @@ pub fn isolate_repo(
             let mut extra_notes: Vec<String> = Vec::new();
             let mut extra_decls: Vec<String> = Vec::new();
             let mut working_func = orig_func.clone();
-            if working_func.has_generics
+            let has_impl_trait = working_func.sig.inputs.iter().any(|arg| {
+                matches!(arg, syn::FnArg::Typed(pt) if matches!(pt.ty.as_ref(), syn::Type::ImplTrait(_)))
+            });
+            if (working_func.has_generics || has_impl_trait)
                 && let Some((mono_fn, mono_note)) =
                     monomorphize_generic_function(&working_func, call_graph)
             {
@@ -3047,9 +3050,102 @@ pub(super) fn resolve_helper_key(
 
 /// Pillar #6: Monomorphize a generic function (`fn foo<T: Copy>(...)` or
 /// `impl Buffer { fn from_slice<T: Copy>(data: &[T]) }`) into a concrete
-/// scalar specialization using observed workspace call-site turbofish types
-/// (falling back to `u32` for unconstrained / `Copy` / `Pod` element types),
-/// and evaluate `size_of::<T>()` / `align_of::<T>()` to exact byte constants.
+/// Generic parameter specialization strategy for automatic monomorphization.
+#[derive(Clone, Debug)]
+enum MonoReplacement {
+    Scalar(ScalarTy),
+    StrRef,
+    ByteSliceRef,
+}
+
+impl MonoReplacement {
+    fn to_syn_type(&self) -> syn::Type {
+        match self {
+            Self::Scalar(st) => {
+                let ident = syn::Ident::new(st.rust_str(), proc_macro2::Span::call_site());
+                syn::parse_quote!(#ident)
+            }
+            Self::StrRef => syn::parse_quote!(&'static str),
+            Self::ByteSliceRef => syn::parse_quote!(&'static [u8]),
+        }
+    }
+
+    fn display_str(&self) -> &'static str {
+        match self {
+            Self::Scalar(st) => st.rust_str(),
+            Self::StrRef => "&str",
+            Self::ByteSliceRef => "&[u8]",
+        }
+    }
+}
+
+fn classify_trait_bounds(bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>) -> Option<Option<MonoReplacement>> {
+    let mut preferred: Option<MonoReplacement> = None;
+    for bound in bounds {
+        if let syn::TypeParamBound::Trait(tb) = bound {
+            let Some(seg) = tb.path.segments.last() else {
+                continue;
+            };
+            let tname = seg.ident.to_string();
+            let args_str = quote!(#seg).to_string();
+            match tname.as_str() {
+                "Copy"
+                | "Clone"
+                | "Sized"
+                | "Default"
+                | "Send"
+                | "Sync"
+                | "PartialEq"
+                | "Eq"
+                | "PartialOrd"
+                | "Ord"
+                | "Debug"
+                | "Hash"
+                | "Unpin"
+                | "Pod"
+                | "Zeroable"
+                | "FromBytes"
+                | "IntoBytes"
+                | "Immutable"
+                | "Serialize"
+                | "Deserialize"
+                | "DeserializeOwned"
+                | "Display"
+                | "ToString" => {}
+                "AsRef" | "Into" | "Borrow" => {
+                    if args_str.contains("[u8]") {
+                        preferred = Some(MonoReplacement::ByteSliceRef);
+                    } else if args_str.contains("Path") || args_str.contains("str") || args_str.contains("String") {
+                        preferred = Some(MonoReplacement::StrRef);
+                    } else if args_str.contains("usize") {
+                        preferred = Some(MonoReplacement::Scalar(ScalarTy::Usize));
+                    } else if args_str.contains("u64") {
+                        preferred = Some(MonoReplacement::Scalar(ScalarTy::U64));
+                    } else if args_str.contains("u32") {
+                        preferred = Some(MonoReplacement::Scalar(ScalarTy::U32));
+                    } else {
+                        // Treat other opaque `AsRef`/`Into` bounds as `&str` so L4 strips IO calls
+                        // while preserving all integer arithmetic in the body.
+                        preferred = Some(MonoReplacement::StrRef);
+                    }
+                }
+                "Read" | "Write" | "BufRead" | "Seek" | "Error" | "Iterator" | "IntoIterator"
+                | "Fn" | "FnMut" | "FnOnce" | "Deref" | "From" => {
+                    // Opaque effect/callback/IO generic parameter: specialize to `&str` so L4
+                    // strips side-effect calls on it and verifies all scalar arithmetic/guards.
+                    preferred.get_or_insert(MonoReplacement::StrRef);
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(preferred)
+}
+
+/// Automatic monomorphization for generic functions, `impl<T>` methods, and
+/// `impl Trait` parameters: specializes type parameters using observed call-site
+/// types or bound-guided defaults (`u32`, `&str`, `&[u8]`), and evaluates
+/// `size_of::<T>()` / `align_of::<T>()` to exact byte constants.
 fn monomorphize_generic_function(
     func: &DiscoveredFunction,
     call_graph: &WorkspaceCallGraph,
@@ -3057,46 +3153,14 @@ fn monomorphize_generic_function(
     if func.is_unsafe {
         return None;
     }
-    let mut type_params: Vec<String> = Vec::new();
+    let mut type_params: Vec<(String, Option<MonoReplacement>)> = Vec::new();
     let mut const_params: Vec<(String, ScalarTy)> = Vec::new();
     for gp in &func.sig.generics.params {
         match gp {
             syn::GenericParam::Lifetime(_) => {}
             syn::GenericParam::Type(tp) => {
-                // Allow only standard scalar-compatible trait bounds.
-                for bound in &tp.bounds {
-                    if let syn::TypeParamBound::Trait(tb) = bound {
-                        let tname = tb
-                            .path
-                            .segments
-                            .last()
-                            .map(|s| s.ident.to_string())
-                            .unwrap_or_default();
-                        let allowed = matches!(
-                            tname.as_str(),
-                            "Copy"
-                                | "Clone"
-                                | "Sized"
-                                | "Default"
-                                | "Send"
-                                | "Sync"
-                                | "PartialEq"
-                                | "Eq"
-                                | "PartialOrd"
-                                | "Ord"
-                                | "Debug"
-                                | "Pod"
-                                | "Zeroable"
-                                | "FromBytes"
-                                | "IntoBytes"
-                                | "Immutable"
-                        );
-                        if !allowed {
-                            return None;
-                        }
-                    }
-                }
-                type_params.push(tp.ident.to_string());
+                let pref = classify_trait_bounds(&tp.bounds)?;
+                type_params.push((tp.ident.to_string(), pref));
             }
             syn::GenericParam::Const(cp) => {
                 let cty = match &cp.ty {
@@ -3111,45 +3175,31 @@ fn monomorphize_generic_function(
             }
         }
     }
-    // Support up to 3 type params and/or up to 2 const generic params (`const N: usize`).
-    if (type_params.is_empty() && const_params.is_empty())
-        || type_params.len() > 3
-        || const_params.len() > 2
-    {
+    // Check whether the signature uses `impl Trait` parameter types (e.g. `p: impl AsRef<Path>`).
+    let has_impl_trait_param = func.sig.inputs.iter().any(|arg| {
+        matches!(arg, syn::FnArg::Typed(pt) if matches!(pt.ty.as_ref(), syn::Type::ImplTrait(_)))
+    });
+    // Also allow `impl<T> Struct<T>` methods whose own `sig.generics` is empty (the type param
+    // lives on the enclosing `impl` block): clear `has_generics` and specialize common impl
+    // type names (`T`, `K`, `V`, `E`) to `u32` so L4 can slice their scalar/index logic!
+    let impl_level_only =
+        type_params.is_empty() && const_params.is_empty() && !has_impl_trait_param && func.has_generics;
+
+    // Support up to 4 type params and/or up to 2 const generic params (`const N: usize`).
+    if type_params.len() > 4 || const_params.len() > 2 {
         return None;
     }
-    // Check optional `where` clause for complex non-scalar bounds.
+    // Check optional `where` clause for complex non-specializable bounds.
+    let mut where_prefs: BTreeMap<String, MonoReplacement> = BTreeMap::new();
     if let Some(wc) = &func.sig.generics.where_clause {
         for pred in &wc.predicates {
             if let syn::WherePredicate::Type(pt) = pred {
-                for bound in &pt.bounds {
-                    if let syn::TypeParamBound::Trait(tb) = bound {
-                        let tname = tb
-                            .path
-                            .segments
-                            .last()
-                            .map(|s| s.ident.to_string())
-                            .unwrap_or_default();
-                        let allowed = matches!(
-                            tname.as_str(),
-                            "Copy"
-                                | "Clone"
-                                | "Sized"
-                                | "Default"
-                                | "Send"
-                                | "Sync"
-                                | "PartialEq"
-                                | "Eq"
-                                | "PartialOrd"
-                                | "Ord"
-                                | "Debug"
-                                | "Pod"
-                                | "Zeroable"
-                        );
-                        if !allowed {
-                            return None;
-                        }
-                    }
+                let pref = classify_trait_bounds(&pt.bounds)?;
+                if let Some(rep) = pref
+                    && let syn::Type::Path(tp) = &pt.bounded_ty
+                    && tp.path.segments.len() == 1
+                {
+                    where_prefs.insert(tp.path.segments[0].ident.to_string(), rep);
                 }
             }
         }
@@ -3160,20 +3210,31 @@ fn monomorphize_generic_function(
         .get(&func.qual_name)
         .or_else(|| call_graph.generic_call_sites.get(&func.bare_name));
 
-    let mut subst: BTreeMap<String, ScalarTy> = BTreeMap::new();
+    let mut subst: BTreeMap<String, MonoReplacement> = BTreeMap::new();
     let mut const_subst: BTreeMap<String, (ScalarTy, u64)> = BTreeMap::new();
     let mut note_parts = Vec::new();
-    for (idx, tp) in type_params.iter().enumerate() {
-        let concrete = observed
-            .and_then(|v| v.get(idx).copied())
-            .unwrap_or(ScalarTy::U32);
-        subst.insert(tp.clone(), concrete);
-        note_parts.push(format!("{tp}={}", concrete.rust_str()));
+    for (idx, (tp, pref)) in type_params.iter().enumerate() {
+        let rep = pref
+            .clone()
+            .or_else(|| where_prefs.get(tp).cloned())
+            .or_else(|| observed.and_then(|v| v.get(idx).copied()).map(MonoReplacement::Scalar))
+            .unwrap_or(MonoReplacement::Scalar(ScalarTy::U32));
+        note_parts.push(format!("{tp}={}", rep.display_str()));
+        subst.insert(tp.clone(), rep);
+    }
+    if impl_level_only {
+        for fallback_tp in ["T", "K", "V", "Item", "Elem"] {
+            subst.insert(fallback_tp.to_owned(), MonoReplacement::Scalar(ScalarTy::U32));
+        }
+        note_parts.push("impl<T>=u32".to_owned());
     }
     for (cname, cty) in &const_params {
         let val = 4u64;
         const_subst.insert(cname.clone(), (*cty, val));
         note_parts.push(format!("{cname}={val}{}", cty.rust_str()));
+    }
+    if has_impl_trait_param && note_parts.is_empty() {
+        note_parts.push("implTrait".to_owned());
     }
 
     let mut mono = func.clone();
@@ -3198,21 +3259,27 @@ fn monomorphize_generic_function(
 }
 
 struct GenericSubstitutor<'a> {
-    subst: &'a BTreeMap<String, ScalarTy>,
+    subst: &'a BTreeMap<String, MonoReplacement>,
     const_subst: &'a BTreeMap<String, (ScalarTy, u64)>,
 }
 
 impl VisitMut for GenericSubstitutor<'_> {
     fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        if let syn::Type::ImplTrait(it) = ty {
+            let rep = classify_trait_bounds(&it.bounds)
+                .flatten()
+                .unwrap_or(MonoReplacement::StrRef);
+            *ty = rep.to_syn_type();
+            return;
+        }
         if let syn::Type::Path(tp) = ty
             && tp.qself.is_none()
             && tp.path.segments.len() == 1
             && tp.path.segments[0].arguments.is_empty()
         {
             let name = tp.path.segments[0].ident.to_string();
-            if let Some(&concrete) = self.subst.get(&name) {
-                let ident = syn::Ident::new(concrete.rust_str(), proc_macro2::Span::call_site());
-                *ty = syn::parse_quote!(#ident);
+            if let Some(concrete) = self.subst.get(&name) {
+                *ty = concrete.to_syn_type();
                 return;
             }
         }
@@ -3255,7 +3322,10 @@ impl VisitMut for GenericSubstitutor<'_> {
                 let resolved = self
                     .subst
                     .get(&tname)
-                    .copied()
+                    .and_then(|r| match r {
+                        MonoReplacement::Scalar(st) => Some(*st),
+                        _ => None,
+                    })
                     .or_else(|| ScalarTy::from_ident(&tname));
                 if let Some(st) = resolved {
                     let bytes = st.byte_size();

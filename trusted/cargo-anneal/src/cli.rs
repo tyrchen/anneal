@@ -123,6 +123,31 @@ enum Command {
     /// Scan a Rust repository, isolate dependencies, run automatic Lean 4
     /// verification + overflow bug probing, and emit a coverage report.
     Scan(Box<scan::ScanArgs>),
+    /// Inspect, export, or kernel-verify the bundled Anneal Verified Prelude
+    /// (`AnnealPrelude.lean` — 36 sorry-free Lean 4.35.0 theorems).
+    Prelude {
+        #[command(subcommand)]
+        action: Option<PreludeAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PreludeAction {
+    /// List all bundled pre-proved Lean 4 theorems and `@anneal:pattern` names.
+    List,
+    /// Print the Lean 4 source of `AnnealPrelude.lean` (optionally filtered by category).
+    Show {
+        /// Category filter (`Arith`, `Stride`, `Collection`, `GpuTensor`, `Crypto`, `Protocol`).
+        category: Option<String>,
+    },
+    /// Export `AnnealPrelude.lean` to a directory or file path for Profile v2 / manual proofs.
+    Export {
+        /// Destination directory or `.lean` file path.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Run the installed Lean 4 kernel over `AnnealPrelude.lean` to certify 0 `sorry` / 0 errors.
+    Verify,
 }
 
 /// Names a `cargo anneal skill` topic.
@@ -400,6 +425,18 @@ fn dispatch(
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
         Some(Command::Scan(args)) => Ok(Action::Scan { args, quiet, verbose }),
+        Some(Command::Prelude { action }) => run_prelude_action(action)
+            .map(|output| Action::Print { output, color, quiet, verbose })
+            .map_err(|error| Failure::Operation { error, color }),
+    }
+}
+
+fn run_prelude_action(action: Option<PreludeAction>) -> Result<String, String> {
+    match action.unwrap_or(PreludeAction::List) {
+        PreludeAction::List => Ok(crate::prelude_lib::list_prelude()),
+        PreludeAction::Show { category } => crate::prelude_lib::show_prelude(category.as_deref()),
+        PreludeAction::Export { path } => crate::prelude_lib::export_prelude(&path),
+        PreludeAction::Verify => crate::prelude_lib::verify_prelude_live(),
     }
 }
 
@@ -444,6 +481,9 @@ fn dispatch(cli: Cli) -> Result<Action, Failure> {
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
         Some(Command::Scan(args)) => Ok(Action::Scan { args, quiet, verbose }),
+        Some(Command::Prelude { action }) => run_prelude_action(action)
+            .map(|output| Action::Print { output, color, quiet, verbose })
+            .map_err(|error| Failure::Operation { error, color }),
     }
 }
 

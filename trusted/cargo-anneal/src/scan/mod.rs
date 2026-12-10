@@ -3960,4 +3960,169 @@ pub fn ring_write_slot(head: usize, len: usize, cap: usize) -> usize {
         assert_eq!(col.proved, 4, "map_double_good, bsearch_good, prefix_sum_sorted, ring_write_slot must be proved; got {:?}", col);
         assert_eq!(col.failed, 1, "filter_pos_bad must fail preserves_len; got {:?}", col);
     }
+
+    #[test]
+    fn v13_prelude_patterns_generic_monomorphization_mut_slice_and_deep_gpu_kernels() {
+        use crate::scan::gpu_ffi::run_gpu_ffi_audit;
+        use crate::scan::smt_bv::run_algebraic_lean_proofs;
+
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"v13_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+use std::path::Path;
+
+pub struct RingBuf<T> {
+    pub head: usize,
+    pub len: usize,
+    pub cap: usize,
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T> RingBuf<T> {
+    /// @anneal:pattern ring_buffer
+    /// @anneal:requires self.cap > 0
+    pub fn next_slot(&self) -> usize {
+        self.head.wrapping_add(self.len) % self.cap
+    }
+}
+
+/// @anneal:pattern ceil_div_tile
+pub fn load_with_path(p: impl AsRef<Path>, n: usize, tile: usize) -> usize {
+    let _ = p.as_ref();
+    if tile == 0 { return 0; }
+    n / tile
+}
+
+pub fn write_and_swap(buf: &mut [u64], i: usize, j: usize, v: u64) {
+    if i < buf.len() && j < buf.len() {
+        buf[i] = v;
+        buf.swap(i, j);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.path().join("kernels.metal"),
+            r#"
+struct KParams {
+    uint S;
+    uint HC;
+    uint D;
+    uint dst_off;
+    uint count;
+};
+
+kernel void copy_offset_1d(
+    device ushort4* dst [[buffer(0)]],
+    constant KParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) {
+        return;
+    }
+    dst[p.dst_off + gid] = ushort4(0);
+}
+
+kernel void fused_3d_grid_stride(
+    device bfloat* out [[buffer(0)]],
+    constant KParams& p [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint c = tgid.y;
+    uint s = tgid.z;
+    if (c >= p.HC || s >= p.S) {
+        return;
+    }
+    size_t base = (size_t(s) * size_t(p.HC) + size_t(c)) * size_t(p.D);
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out + base);
+    uint d4 = p.D >> 2;
+    threadgroup float sg_sums[8];
+    if (lane == 0) {
+        sg_sums[0] = 1.0f;
+    }
+    for (uint i = tid; i < d4; i += 256) {
+        out4[i] = bfloat4(0);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let isolated_names: Vec<&str> = iso
+            .isolated
+            .iter()
+            .map(|f| f.orig_qual_name.as_str())
+            .collect();
+        assert!(
+            isolated_names.iter().any(|n| n.contains("next_slot")),
+            "impl<T> RingBuf<T>::next_slot must auto-monomorphize and isolate; got {isolated_names:?}, excluded={:?}",
+            iso.excluded
+        );
+        assert!(
+            isolated_names.iter().any(|n| n.contains("load_with_path")),
+            "impl AsRef<Path> parameter function must auto-monomorphize and isolate; got {isolated_names:?}"
+        );
+        assert!(
+            isolated_names.iter().any(|n| n.contains("write_and_swap")),
+            "&mut [u64] indexed write + swap must isolate; got {isolated_names:?}"
+        );
+
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+
+        let alg = run_algebraic_lean_proofs(&census.files, &census.type_index.unit_enums, &tc);
+        assert_eq!(alg.proved, 2, "both @anneal:pattern bindings must verify; got {:?}", alg);
+        assert_eq!(alg.failed, 0);
+
+        let gpu = run_gpu_ffi_audit(tmp.path(), &census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(gpu.gpu_kernels_analyzed, 2);
+        assert!(
+            gpu.kernel_bounds_proved >= 3 && gpu.kernel_race_free_proved >= 3,
+            "1D offset + 3D grid-stride pointer alias + threadgroup shared write must all be proved in Lean 4; got {:?}",
+            gpu.kernel_results
+        );
+        assert_eq!(gpu.kernel_violations, 0, "got {:?}", gpu.kernel_results);
+    }
 }

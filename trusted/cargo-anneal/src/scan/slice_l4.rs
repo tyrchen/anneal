@@ -84,6 +84,47 @@ fn extract_deep_receiver_root(expr: &Expr) -> Option<(String, Vec<String>)> {
     None
 }
 
+/// Check if an expression evaluates to `()` (unit) and must NOT be cast `as u64`.
+fn is_unit_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Tuple(t) => t.elems.is_empty(),
+        Expr::Assign(_)
+        | Expr::Return(_)
+        | Expr::Break(_)
+        | Expr::Continue(_)
+        | Expr::Loop(_)
+        | Expr::While(_)
+        | Expr::ForLoop(_) => true,
+        Expr::Binary(b) if is_compound_assign(&b.op) => true,
+        Expr::Block(b) => match b.block.stmts.last() {
+            None => true,
+            Some(Stmt::Expr(e, None)) => is_unit_expr(e),
+            Some(_) => true,
+        },
+        Expr::If(eif) => eif.else_branch.is_none(),
+        Expr::Paren(p) => is_unit_expr(&p.expr),
+        Expr::Group(g) => is_unit_expr(&g.expr),
+        _ => false,
+    }
+}
+
+/// Emit either a side-effect statement (when `la` has type `()`) or an XOR fold
+/// into `__slice_acc` (when `la` has a scalar primitive value).
+fn emit_fold_expr(
+    la: Expr,
+    pa: Expr,
+    lean_out: &mut Vec<Stmt>,
+    probe_out: &mut Vec<Stmt>,
+) {
+    if is_unit_expr(&la) {
+        lean_out.push(syn::parse_quote!(#la;));
+        probe_out.push(syn::parse_quote!(#pa;));
+    } else {
+        lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
+        probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+    }
+}
+
 /// Check if an expression references any local variable, field, or external
 /// query (so we don't bother folding bare constants like `0` or `256` into
 /// `__slice_acc`).
@@ -1599,7 +1640,29 @@ impl<'a> L4State<'a> {
                 // `insert(i, _)`, `split_off(at)`, `split_to(at)`, `drain(a..b)`, `slice(a..b)`.
                 if matches!(
                     mname.as_str(),
-                    "remove" | "swap_remove" | "insert" | "split_off" | "split_to" | "drain" | "slice"
+                    "remove"
+                        | "swap_remove"
+                        | "insert"
+                        | "split_off"
+                        | "split_to"
+                        | "drain"
+                        | "slice"
+                        | "swap"
+                        | "split_at"
+                        | "split_at_mut"
+                        | "chunks"
+                        | "chunks_mut"
+                        | "chunks_exact"
+                        | "chunks_exact_mut"
+                        | "rchunks"
+                        | "rchunks_mut"
+                        | "windows"
+                        | "copy_from_slice"
+                        | "clone_from_slice"
+                        | "truncate"
+                        | "resize"
+                        | "reserve"
+                        | "reserve_exact"
                 ) && let Some((skey, sdisp, elem_opt)) =
                     self.resolve_slice_receiver(&mc.receiver)
                 {
@@ -1609,6 +1672,100 @@ impl<'a> L4State<'a> {
                         ScalarTy::Usize,
                     );
                     let len_id = safe_syn_ident(&len_param);
+                    // `slice.swap(i, j)` panics if `i >= len || j >= len`!
+                    if mname == "swap"
+                        && mc.args.len() == 2
+                        && let Some((li, pi)) = self.slice_expr(&mc.args[0])
+                        && let Some((lj, pj)) = self.slice_expr(&mc.args[1])
+                    {
+                        self.has_vec_mut_checks = true;
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __i: usize = (#li) as usize; let __j: usize = (#lj) as usize; if __i < #len_id && __j < #len_id { __i ^ __j } else { 0usize } }),
+                            syn::parse_quote!({
+                                let __i: usize = (#pi) as usize;
+                                let __j: usize = (#pj) as usize;
+                                let _ = [0u8; 1][if __i < #len_id && __j < #len_id { 0usize } else { 1usize }];
+                                __i ^ __j
+                            }),
+                        ));
+                    }
+                    // `slice.split_at(mid)` / `split_at_mut(mid)` panics if `mid > len`!
+                    if matches!(mname.as_str(), "split_at" | "split_at_mut")
+                        && mc.args.len() == 1
+                        && let Some((lm, pm)) = self.slice_expr(&mc.args[0])
+                    {
+                        self.has_vec_mut_checks = true;
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __m: usize = (#lm) as usize; if __m <= #len_id { __m } else { #len_id } }),
+                            syn::parse_quote!({
+                                let __m: usize = (#pm) as usize;
+                                let _ = [0u8; 1][if __m <= #len_id { 0usize } else { 1usize }];
+                                __m
+                            }),
+                        ));
+                    }
+                    // `slice.chunks(n)` / `windows(n)` / `chunks_exact(n)` panics if `n == 0`!
+                    if matches!(
+                        mname.as_str(),
+                        "chunks"
+                            | "chunks_mut"
+                            | "chunks_exact"
+                            | "chunks_exact_mut"
+                            | "rchunks"
+                            | "rchunks_mut"
+                            | "windows"
+                    ) && mc.args.len() == 1
+                        && let Some((ln, pn)) = self.slice_expr(&mc.args[0])
+                    {
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __n: usize = (#ln) as usize; if __n > 0usize { #len_id / __n } else { 0usize } }),
+                            syn::parse_quote!({
+                                let __n: usize = (#pn) as usize;
+                                let _ = [0u8; 1][if __n > 0usize { 0usize } else { 1usize }];
+                                #len_id / __n
+                            }),
+                        ));
+                    }
+                    // `dst.copy_from_slice(src)` / `clone_from_slice(src)` panics if `dst.len() != src.len()`!
+                    if matches!(mname.as_str(), "copy_from_slice" | "clone_from_slice")
+                        && mc.args.len() == 1
+                        && let Some((rkey, rdisp, _)) = self.resolve_slice_receiver(&mc.args[0])
+                    {
+                        let rlen_param = self.record_ext_query(
+                            format!("{rkey}.len()"),
+                            format!("{rdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let rlen_id = safe_syn_ident(&rlen_param);
+                        self.has_vec_mut_checks = true;
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ if #len_id == #rlen_id { #len_id } else { 0usize } }),
+                            syn::parse_quote!({
+                                let _ = [0u8; 1][if #len_id == #rlen_id { 0usize } else { 1usize }];
+                                #len_id
+                            }),
+                        ));
+                    }
+                    // `vec.truncate(n)` / `resize(n, _)` / `reserve(n)` / `reserve_exact(n)`
+                    if matches!(mname.as_str(), "truncate" | "resize" | "reserve" | "reserve_exact")
+                        && !mc.args.is_empty()
+                        && let Some((ln, pn)) = self.slice_expr(&mc.args[0])
+                    {
+                        self.has_vec_mut_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __n: usize = (#ln) as usize; __n }),
+                            syn::parse_quote!({ let __n: usize = (#pn) as usize; __n }),
+                        ));
+                    }
                     if matches!(mname.as_str(), "remove" | "swap_remove")
                         && mc.args.len() == 1
                         && let Some((lidx, pidx)) = self.slice_expr(&mc.args[0])
@@ -2145,8 +2302,7 @@ impl<'a> L4State<'a> {
             Expr::MethodCall(mc) => {
                 // Handle `self.atomic.store(val, Ordering)` / `.fetch_add(val, Ordering)`
                 if let Some((la, pa)) = self.slice_expr(expr) {
-                    lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
-                    probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+                    emit_fold_expr(la, pa, lean_out, probe_out);
                     self.kept_stmt_count += 1;
                     return;
                 }
@@ -2160,8 +2316,7 @@ impl<'a> L4State<'a> {
                 if self.resolve_map_receiver(&ei.expr).is_some()
                     && let Some((la, pa)) = self.slice_expr(expr)
                 {
-                    lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
-                    probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+                    emit_fold_expr(la, pa, lean_out, probe_out);
                     self.kept_stmt_count += 1;
                     return;
                 }
@@ -2250,8 +2405,7 @@ impl<'a> L4State<'a> {
                 if expr_is_nontrivial_scalar(expr)
                     && let Some((la, pa)) = self.slice_expr(expr)
                 {
-                    lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
-                    probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+                    emit_fold_expr(la, pa, lean_out, probe_out);
                     self.kept_stmt_count += 1;
                 }
             }
@@ -2267,8 +2421,7 @@ impl<'a> L4State<'a> {
         if expr_is_nontrivial_scalar(arg)
             && let Some((la, pa)) = self.slice_expr(arg)
         {
-            lean_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#la) as u64);));
-            probe_out.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pa) as u64);));
+            emit_fold_expr(la, pa, lean_out, probe_out);
             self.kept_stmt_count += 1;
             return;
         }
@@ -2744,29 +2897,48 @@ impl<'a> L4State<'a> {
     ) {
         match expr {
             Expr::Assign(a) => {
+                // If LHS is an indexed slice/vec write `buf[idx] = val`, always harvest
+                // the LHS index bounds check AND any RHS scalar arithmetic!
+                if matches!(a.left.as_ref(), Expr::Index(_)) {
+                    self.has_stripped_effects = true;
+                    self.harvest_scalar_args(&a.left, lean_out, probe_out);
+                    self.harvest_scalar_args(&a.right, lean_out, probe_out);
+                    return;
+                }
                 if let Some((ll, pl)) = self.slice_expr(&a.left)
                     && let Some((lr, pr)) = self.slice_expr(&a.right)
                 {
                     lean_out.push(syn::parse_quote!(#ll = #lr;));
                     probe_out.push(syn::parse_quote!(#pl = #pr;));
+                    emit_fold_expr(ll, pl, lean_out, probe_out);
+                    self.meaningful_ops += 1;
                     self.kept_stmt_count += 1;
                     return;
                 }
                 self.has_stripped_effects = true;
+                self.harvest_scalar_args(&a.left, lean_out, probe_out);
                 self.harvest_scalar_args(&a.right, lean_out, probe_out);
             }
             Expr::Binary(b) if is_compound_assign(&b.op) => {
+                if matches!(b.left.as_ref(), Expr::Index(_)) {
+                    self.has_stripped_effects = true;
+                    self.harvest_scalar_args(&b.left, lean_out, probe_out);
+                    self.harvest_scalar_args(&b.right, lean_out, probe_out);
+                    return;
+                }
                 if let Some((ll, pl)) = self.slice_expr(&b.left)
                     && let Some((lr, pr)) = self.slice_expr(&b.right)
                 {
                     let op = b.op;
                     lean_out.push(syn::parse_quote!(#ll #op #lr;));
                     probe_out.push(syn::parse_quote!(#pl #op #pr;));
+                    emit_fold_expr(ll, pl, lean_out, probe_out);
                     self.meaningful_ops += 1;
                     self.kept_stmt_count += 1;
                     return;
                 }
                 self.has_stripped_effects = true;
+                self.harvest_scalar_args(&b.left, lean_out, probe_out);
                 self.harvest_scalar_args(&b.right, lean_out, probe_out);
             }
             Expr::Return(eret) => {

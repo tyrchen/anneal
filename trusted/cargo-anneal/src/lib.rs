@@ -64,6 +64,9 @@ pub mod inspect;
 pub mod output;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
+pub mod prelude_lib;
+#[forbid(unsafe_code)]
+#[doc(hidden)]
 pub mod scan;
 #[cfg(feature = "setup")]
 #[doc(hidden)]

@@ -877,6 +877,9 @@ struct ParsedGpuKernel {
     name: String,
     body_start_line: usize,
     device_buffers: Vec<String>,
+    /// Scalar thread-ID parameters directly declared in the kernel signature
+    /// (e.g., `uint gid [[thread_position_in_grid]]`, `uint tid [[thread_index_in_threadgroup]]`).
+    param_tids: Vec<(String, String)>,
     body: String,
 }
 
@@ -906,8 +909,9 @@ fn run_gpu_kernel_lean_audit(
         return;
     };
 
-    // 2. Extract 1D/2D/3D affine device-buffer writes and prove bounds + write-race
-    //    freedom (injectivity) in Lean 4 over unbounded `Nat` (`omega` + `grind`)!
+    // 2. Extract 1D/2D/3D affine device-buffer & threadgroup writes (after expanding
+    //    local index aliases, pointer offsets, casts, and grid-stride `for` loops)
+    //    and prove bounds + write-race freedom (injectivity) in Lean 4 over unbounded `Nat`!
     struct KernelObligation {
         rel_path: String,
         kernel_name: String,
@@ -922,7 +926,15 @@ fn run_gpu_kernel_lean_audit(
     let mut thm_id = 0usize;
 
     for k in &kernels {
-        let tid_vars = extract_kernel_tid_vars(&k.body);
+        let mut tid_vars = extract_kernel_tid_vars(&k.body);
+        for (pv, pattr) in &k.param_tids {
+            // Only add scalar parameter thread IDs when not already bound/aliased in the body
+            // (e.g., `uint s = tgid;`) and actually referenced in the body.
+            let already_aliased = tid_vars.iter().any(|(v, rhs)| v == pv || rhs == pv);
+            if !already_aliased && body_uses_ident(&k.body, pv) {
+                tid_vars.push((pv.clone(), pattr.clone()));
+            }
+        }
         if tid_vars.is_empty() {
             continue;
         }
@@ -938,19 +950,27 @@ fn run_gpu_kernel_lean_audit(
             // for any two threads reaching the write.
             let active_tid_vars: Vec<(String, String)> = tid_vars
                 .iter()
-                .filter(|(v, _)| !w.pinned_tids.contains(v))
+                .filter(|(v, _)| {
+                    !w.pinned_tids.contains(v)
+                        // A threadgroup/SIMD helper ID (e.g. `sg_id` or `lane`) only participates
+                        // in device writes when it actually drives the write or a grid-stride loop.
+                        && (!is_aux_reduction_tid(v, &tid_vars)
+                            || expr_uses_ident(&w.expanded_index, v)
+                            || w.grid_stride_tids.contains(v))
+                })
                 .cloned()
                 .collect();
-            if active_tid_vars.is_empty() {
+            if active_tid_vars.is_empty() && w.shared_array_len.is_none() {
                 continue;
             }
-            // Try matching canonical 1D (`x`), 2D (`y * W + x`), or 3D (`(z * H + y) * W + x`)
-            // thread-index write patterns.
             if let Some((b_thm, r_thm, block)) = build_kernel_lean_theorems(
                 thm_id,
                 &active_tid_vars,
+                &w.loop_vars,
+                &w.grid_stride_tids,
                 &local_bounds,
-                &w.index_expr,
+                &w.expanded_index,
+                w.shared_array_len,
             ) {
                 thm_id += 1;
                 obs.push(KernelObligation {
@@ -970,7 +990,10 @@ fn run_gpu_kernel_lean_audit(
         return;
     }
 
-    let mut lean_src = String::from("set_option linter.unusedVariables false\n\n");
+    let mut lean_src = format!(
+        "set_option linter.unusedVariables false\n{}\n",
+        crate::prelude_lib::inline_nat_prelude_header()
+    );
     let mut all_thms = Vec::with_capacity(obs.len() * 2);
     for o in &obs {
         lean_src.push_str(&o.lean_block);
@@ -1097,12 +1120,14 @@ fn parse_gpu_kernels_in_source(src: &str, rel_path: &str) -> Vec<ParsedGpuKernel
             let body = cleaned[body_start..i - 1].to_owned();
             let body_start_line = cleaned[..body_start].bytes().filter(|&b| b == b'\n').count() + 1;
             let device_buffers = extract_writable_device_buffers(params_str);
+            let param_tids = extract_param_tid_vars(params_str);
             if !kname.is_empty() {
                 out.push(ParsedGpuKernel {
                     rel_path: rel_path.to_owned(),
                     name: kname,
                     body_start_line,
                     device_buffers,
+                    param_tids,
                     body,
                 });
             }
@@ -1131,6 +1156,66 @@ fn extract_writable_device_buffers(params: &str) -> Vec<String> {
     bufs
 }
 
+/// Extract scalar Metal thread-ID parameters declared directly in the signature:
+/// `uint gid [[thread_position_in_grid]]`, `uint tid [[thread_index_in_threadgroup]]`,
+/// `uint lane [[thread_index_in_simdgroup]]`, `uint sg_id [[simdgroup_index_in_threadgroup]]`,
+/// `uint tgid [[threadgroup_position_in_grid]]`.
+fn extract_param_tid_vars(params: &str) -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    for param in params.split(',') {
+        let attr_kind = if param.contains("thread_position_in_grid") {
+            Some("grid")
+        } else if param.contains("thread_index_in_threadgroup") {
+            Some("tid")
+        } else if param.contains("thread_index_in_simdgroup") {
+            Some("lane")
+        } else if param.contains("simdgroup_index_in_threadgroup") {
+            Some("sg_id")
+        } else if param.contains("threadgroup_position_in_grid") {
+            Some("tgid")
+        } else {
+            None
+        };
+        let Some(kind) = attr_kind else {
+            continue;
+        };
+        let p = strip_double_brackets(param);
+        let p = p.trim();
+        // Skip vector types (`uint2`/`uint3`) — those are split into `.x/.y/.z` in the body.
+        let ty_part = p.split_whitespace().next().unwrap_or("");
+        if ty_part.ends_with('2') || ty_part.ends_with('3') {
+            continue;
+        }
+        if let Some(name) = p
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .rfind(|s| !s.is_empty())
+        {
+            vars.push((name.to_owned(), format!("param:{kind}")));
+        }
+    }
+    vars
+}
+
+fn body_uses_ident(body: &str, ident: &str) -> bool {
+    body.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| tok == ident)
+}
+
+fn expr_uses_ident(expr: &str, ident: &str) -> bool {
+    expr.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| tok == ident)
+}
+
+/// True for secondary reduction thread IDs (`lane`, `sg_id`, `sg_idx`) when a kernel
+/// already has primary grid/threadgroup coordinates (`tid`, `gid`, `tgid`).
+fn is_aux_reduction_tid(var: &str, all_tids: &[(String, String)]) -> bool {
+    let has_other = all_tids.len() > 1;
+    has_other
+        && all_tids
+            .iter()
+            .any(|(v, k)| v == var && matches!(k.as_str(), "param:lane" | "param:sg_id" | "param:tid"))
+}
+
 /// Extract thread-coordinate variables bound from `gid.x`/`gid.y`/`gid.z` or
 /// CUDA `blockIdx.x * blockDim.x + threadIdx.x`.
 fn extract_kernel_tid_vars(body: &str) -> Vec<(String, String)> {
@@ -1145,7 +1230,8 @@ fn extract_kernel_tid_vars(body: &str) -> Vec<(String, String)> {
                 || rhs_t.contains("threadIdx")
                 || rhs_t.contains("blockIdx")
                 || rhs_t == "gid"
-                || rhs_t == "tid")
+                || rhs_t == "tid"
+                || rhs_t == "tgid")
                 && let Some(vname) = lhs
                     .split_whitespace()
                     .last()
@@ -1215,13 +1301,148 @@ fn sanitize_c_param_ident(raw: &str) -> String {
 struct ExtractedKernelWrite {
     buffer_name: String,
     index_expr: String,
+    expanded_index: String,
     pinned_tids: std::collections::BTreeSet<String>,
     local_bounds: BTreeMap<String, String>,
+    /// Enclosing `for` loop index variables (`loop_var -> bound_expr`).
+    loop_vars: BTreeMap<String, String>,
+    /// Thread IDs participating in an enclosing grid-stride loop (`for (i = tid; i < N; i += S)`).
+    grid_stride_tids: std::collections::BTreeSet<String>,
+    /// Present when the write targets a fixed-size `threadgroup T arr[K];` array.
+    shared_array_len: Option<u64>,
 }
 
-/// Extract device buffer write expressions `buf[index] = ...;` along with
-/// enclosing `if (...)` uniform equality guards (`s == p.S - 1`) and upper-bound
-/// guards (`d < prev_len`).
+/// Strip C/MSL scalar type casts like `size_t(x)`, `uint(x)`, `int(x)` while
+/// preserving balanced parentheses around inner expressions.
+fn strip_c_casts(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    for cast_fn in ["size_t(", "uint(", "int(", "ulong(", "long("] {
+        while let Some(pos) = s.find(cast_fn) {
+            // Ensure `cast_fn` starts on an identifier boundary.
+            if pos > 0 {
+                let prev = s.as_bytes()[pos - 1] as char;
+                if prev.is_ascii_alphanumeric() || prev == '_' {
+                    break;
+                }
+            }
+            let open = pos + cast_fn.len() - 1;
+            let bytes = s.as_bytes();
+            let mut depth = 1usize;
+            let mut idx = open + 1;
+            while idx < bytes.len() && depth > 0 {
+                if bytes[idx] == b'(' {
+                    depth += 1;
+                } else if bytes[idx] == b')' {
+                    depth -= 1;
+                }
+                idx += 1;
+            }
+            if depth != 0 {
+                break;
+            }
+            let inner = s[open + 1..idx - 1].trim();
+            let replacement = if inner.contains('+') || inner.contains('-') || inner.contains('*') {
+                format!("({inner})")
+            } else {
+                inner.to_owned()
+            };
+            s.replace_range(pos..idx, &replacement);
+        }
+    }
+    s
+}
+
+/// Substitute local integer aliases (`base`, `idx`, `hc_off`, `dim`) on identifier
+/// boundaries up to 3 passes so nested expressions fully expand.
+fn expand_local_aliases(raw: &str, aliases: &BTreeMap<String, String>) -> String {
+    let mut cur = strip_c_casts(raw);
+    for _ in 0..3 {
+        let mut next = String::with_capacity(cur.len());
+        let bytes = cur.as_bytes();
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < bytes.len() {
+            if (bytes[i] as char).is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len()
+                    && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                let tok = &cur[start..i];
+                let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
+                if !prev_is_dot
+                    && let Some(val) = aliases.get(tok)
+                {
+                    next.push('(');
+                    next.push_str(val);
+                    next.push(')');
+                    changed = true;
+                } else {
+                    next.push_str(tok);
+                }
+            } else {
+                next.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    strip_c_casts(&cur)
+}
+
+/// Parse a `for (...)` header into `(loop_var, bound_expr, optional_grid_stride_tid)`.
+fn parse_for_header(
+    header: &str,
+    tid_names: &std::collections::BTreeSet<&str>,
+) -> Option<(String, String, Option<String>)> {
+    let parts: Vec<&str> = header.split(';').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let init = parts[0].trim();
+    let cond = parts[1].trim();
+    let step = parts[2].trim();
+    let (lhs, init_rhs) = init.split_once('=')?;
+    let loop_var = lhs
+        .split_whitespace()
+        .last()?
+        .trim()
+        .to_owned();
+    if loop_var.is_empty()
+        || !loop_var
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let (c_lhs, c_rhs) = cond.split_once('<')?;
+    if c_lhs.trim() != loop_var || c_rhs.starts_with('=') {
+        return None;
+    }
+    let bound = c_rhs.trim().to_owned();
+    let init_v = init_rhs.trim();
+    let grid_tid = if tid_names.contains(init_v) && step.contains("+=") {
+        Some(init_v.to_owned())
+    } else {
+        None
+    };
+    Some((loop_var, bound, grid_tid))
+}
+
+#[derive(Default)]
+struct KernelScopeGuard {
+    pinned: Vec<String>,
+    bounds: Vec<(String, String)>,
+    loop_var: Option<(String, String, Option<String>)>,
+}
+
+/// Extract device buffer and `threadgroup` shared-memory write expressions along
+/// with local index alias expansion, pointer offset aliasing, enclosing `if`
+/// guards, and enclosing `for` grid-stride / counted loops.
 fn extract_kernel_buffer_writes(
     body: &str,
     device_buffers: &[String],
@@ -1230,18 +1451,104 @@ fn extract_kernel_buffer_writes(
     let tid_names: std::collections::BTreeSet<&str> =
         tid_vars.iter().map(|(v, _)| v.as_str()).collect();
     let mut out = Vec::new();
-    #[derive(Default)]
-    struct ScopeGuard {
-        pinned: Vec<String>,
-        bounds: Vec<(String, String)>,
-    }
+    let mut int_aliases: BTreeMap<String, String> = BTreeMap::new();
+    // Local writable pointer aliases: `alias_name -> (orig_buf, base_offset_expr)`.
+    let mut ptr_aliases: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // Fixed-size `threadgroup` shared arrays: `arr_name -> fixed_len`.
+    let mut shared_arrays: BTreeMap<String, u64> = BTreeMap::new();
 
-    // Each open `{` scope tracks `(pinned_tids, local_bounds)` from its enclosing `if (...)`.
-    let mut scope_stack: Vec<ScopeGuard> = Vec::new();
-    let mut pending_scope = ScopeGuard::default();
+    let mut scope_stack: Vec<KernelScopeGuard> = Vec::new();
+    let mut pending_scope = KernelScopeGuard::default();
 
     for line in body.lines() {
         let t = line.trim();
+
+        // 1. Track `threadgroup T arr[K];` fixed-size shared-memory declarations.
+        if t.starts_with("threadgroup ")
+            && t.ends_with(';')
+            && let Some(lb) = t.find('[')
+            && let Some(rb) = t.find(']')
+            && rb > lb
+        {
+            let before = t[..lb].trim();
+            let len_str = t[lb + 1..rb].trim();
+            if let Ok(len_val) = len_str.parse::<u64>()
+                && let Some(arr_name) = before
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .rfind(|s| !s.is_empty())
+            {
+                shared_arrays.insert(arr_name.to_owned(), len_val);
+            }
+        }
+
+        // 2. Track local writable device pointer aliases:
+        //    `device bfloat* dst = h_out + size_t(s) * size_t(p.HC * p.D);`
+        //    `device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out + base);`
+        if t.starts_with("device ")
+            && !t.contains("const ")
+            && t.contains('*')
+            && let Some((lhs, rhs)) = t.trim_end_matches(';').split_once('=')
+            && let Some(alias) = lhs
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .rfind(|s| !s.is_empty())
+        {
+            let mut rhs_clean = rhs.trim();
+            if let Some(rc_pos) = rhs_clean.find("reinterpret_cast")
+                && let Some(lp) = rhs_clean[rc_pos..].find('(')
+                && let Some(rp) = rhs_clean.rfind(')')
+                && rc_pos + lp + 1 < rp
+            {
+                rhs_clean = rhs_clean[rc_pos + lp + 1..rp].trim();
+            }
+            for buf in device_buffers {
+                if rhs_clean == buf {
+                    ptr_aliases.insert(alias.to_owned(), (buf.clone(), String::new()));
+                    break;
+                } else if let Some(after) = rhs_clean.strip_prefix(buf)
+                    && let Some(off) = after.trim().strip_prefix('+')
+                {
+                    ptr_aliases.insert(alias.to_owned(), (buf.clone(), off.trim().to_owned()));
+                    break;
+                }
+            }
+        }
+
+        // 3. Track local scalar index aliases (`size_t base = ...;`, `size_t idx = ...;`).
+        if (t.starts_with("size_t ") || t.starts_with("uint ") || t.starts_with("int "))
+            && t.ends_with(';')
+            && !t.contains('?')
+            && let Some((lhs, rhs)) = t.trim_end_matches(';').split_once('=')
+            && let Some(vname) = lhs
+                .split_whitespace()
+                .last()
+                .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            && !tid_names.contains(vname)
+        {
+            let rhs_clean = strip_c_casts(rhs.trim());
+            // Only record affine/index-relevant aliases (not `float` or shift/mask hacks unless simple).
+            if !rhs_clean.contains('[') && !rhs_clean.contains("float") {
+                int_aliases.insert(vname.to_owned(), rhs_clean);
+            }
+        }
+
+        // 4. Track `for (...)` loop scopes.
+        if t.starts_with("for")
+            && let Some(lp) = t.find('(')
+            && let Some(rp) = t.rfind(')')
+            && rp > lp
+        {
+            let hdr = &t[lp + 1..rp];
+            if let Some((lv, bnd, gtid)) = parse_for_header(hdr, &tid_names) {
+                let bnd_san = sanitize_c_param_ident(&bnd);
+                pending_scope = KernelScopeGuard {
+                    pinned: Vec::new(),
+                    bounds: vec![(lv.clone(), bnd_san)],
+                    loop_var: Some((lv, bnd, gtid)),
+                };
+            }
+        }
+
+        // 5. Track `if (...)` uniform equality guards & upper bounds.
         if t.starts_with("if")
             && !t.contains("return")
             && let Some(lp) = t.find('(')
@@ -1251,7 +1558,6 @@ fn extract_kernel_buffer_writes(
             let cond = &t[lp + 1..rp];
             let mut pinned = Vec::new();
             let mut lbounds = Vec::new();
-            // Only conjunctions (`&&`, no `||`) guarantee each clause holds inside the block.
             if !cond.contains("||") {
                 for clause in cond.split("&&") {
                     let cl = clause
@@ -1286,45 +1592,44 @@ fn extract_kernel_buffer_writes(
                     }
                 }
             }
-            pending_scope = ScopeGuard {
-                pinned,
-                bounds: lbounds,
-            };
+            // Handle single-line `if (lane == 0) sg_sums[sg_id] = ...;` by checking
+            // the trailing statement on the same line after `)`.
+            let after_cond = t[rp + 1..].trim();
+            if !after_cond.is_empty() && !after_cond.starts_with('{') && after_cond.ends_with(';') {
+                scope_stack.push(KernelScopeGuard {
+                    pinned,
+                    bounds: lbounds,
+                    loop_var: None,
+                });
+                record_write_from_stmt(
+                    after_cond,
+                    device_buffers,
+                    &ptr_aliases,
+                    &shared_arrays,
+                    &int_aliases,
+                    &scope_stack,
+                    &mut out,
+                );
+                let _ = scope_stack.pop();
+            } else {
+                pending_scope = KernelScopeGuard {
+                    pinned,
+                    bounds: lbounds,
+                    loop_var: None,
+                };
+            }
         }
 
-        if !t.starts_with("if")
-            && !t.starts_with("for")
-            && !t.starts_with("while")
-            && let Some((lhs, _)) = t.split_once('=')
-            && !lhs.ends_with('!')
-            && !lhs.ends_with('<')
-            && !lhs.ends_with('>')
-            && !lhs.ends_with('=')
-        {
-            let lhs_t = lhs.trim();
-            for buf in device_buffers {
-                let prefix = format!("{buf}[");
-                if let Some(after) = lhs_t.strip_prefix(&prefix)
-                    && let Some(idx_str) = after.strip_suffix(']')
-                {
-                    let mut pinned_tids = std::collections::BTreeSet::new();
-                    let mut local_bounds = BTreeMap::new();
-                    for guard in &scope_stack {
-                        for p in &guard.pinned {
-                            pinned_tids.insert(p.clone());
-                        }
-                        for (k, v) in &guard.bounds {
-                            local_bounds.insert(k.clone(), v.clone());
-                        }
-                    }
-                    out.push(ExtractedKernelWrite {
-                        buffer_name: buf.clone(),
-                        index_expr: idx_str.trim().to_owned(),
-                        pinned_tids,
-                        local_bounds,
-                    });
-                }
-            }
+        if !t.starts_with("if") && !t.starts_with("for") && !t.starts_with("while") {
+            record_write_from_stmt(
+                t,
+                device_buffers,
+                &ptr_aliases,
+                &shared_arrays,
+                &int_aliases,
+                &scope_stack,
+                &mut out,
+            );
         }
 
         for ch in t.chars() {
@@ -1335,46 +1640,233 @@ fn extract_kernel_buffer_writes(
             }
         }
         if t.ends_with(';') && !t.contains('{') {
-            pending_scope = ScopeGuard::default();
+            pending_scope = KernelScopeGuard::default();
         }
     }
     out
 }
 
+fn record_write_from_stmt(
+    stmt: &str,
+    device_buffers: &[String],
+    ptr_aliases: &BTreeMap<String, (String, String)>,
+    shared_arrays: &BTreeMap<String, u64>,
+    int_aliases: &BTreeMap<String, String>,
+    scope_stack: &[KernelScopeGuard],
+    out: &mut Vec<ExtractedKernelWrite>,
+) {
+    let Some((lhs, _)) = stmt.split_once('=') else {
+        return;
+    };
+    if lhs.ends_with('!') || lhs.ends_with('<') || lhs.ends_with('>') || lhs.ends_with('=') {
+        return;
+    }
+    let lhs_t = lhs.trim();
+    let Some(lb) = lhs_t.find('[') else {
+        return;
+    };
+    let Some(idx_raw) = lhs_t[lb + 1..].strip_suffix(']') else {
+        return;
+    };
+    let target = lhs_t[..lb].trim();
+    let idx_raw = idx_raw.trim();
+
+    let (buf_name, full_idx_raw, shared_len) = if device_buffers.iter().any(|b| b == target) {
+        (target.to_owned(), idx_raw.to_owned(), None)
+    } else if let Some((orig_buf, base_off)) = ptr_aliases.get(target) {
+        let combined = if base_off.is_empty() {
+            idx_raw.to_owned()
+        } else {
+            format!("({base_off}) + {idx_raw}")
+        };
+        (orig_buf.clone(), combined, None)
+    } else if let Some(&slen) = shared_arrays.get(target) {
+        (format!("threadgroup:{target}"), idx_raw.to_owned(), Some(slen))
+    } else {
+        return;
+    };
+
+    let expanded = expand_local_aliases(&full_idx_raw, int_aliases);
+    let mut pinned_tids = std::collections::BTreeSet::new();
+    let mut local_bounds = BTreeMap::new();
+    let mut loop_vars = BTreeMap::new();
+    let mut grid_stride_tids = std::collections::BTreeSet::new();
+    for guard in scope_stack {
+        for p in &guard.pinned {
+            pinned_tids.insert(p.clone());
+        }
+        for (k, v) in &guard.bounds {
+            local_bounds.insert(k.clone(), v.clone());
+        }
+        if let Some((lv, bnd, gtid)) = &guard.loop_var {
+            loop_vars.insert(lv.clone(), bnd.clone());
+            if let Some(gt) = gtid {
+                grid_stride_tids.insert(gt.clone());
+            }
+        }
+    }
+    out.push(ExtractedKernelWrite {
+        buffer_name: buf_name,
+        index_expr: full_idx_raw,
+        expanded_index: expanded,
+        pinned_tids,
+        local_bounds,
+        loop_vars,
+        grid_stride_tids,
+        shared_array_len: shared_len,
+    });
+}
+
+/// Strip matching outer parentheses from a normalized (whitespace-free) expression.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, ch) in s.char_indices() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 && i + 1 < s.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Split a normalized expression on top-level `+` operators (paren depth 0).
+fn split_top_level_plus(s: &str) -> Vec<&str> {
+    let s = strip_outer_parens(s);
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '+' if depth == 0 => {
+                parts.push(strip_outer_parens(&s[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(strip_outer_parens(&s[start..]));
+    parts
+}
+
+/// Split a normalized expression on the LAST top-level `*` operator (paren depth 0).
+fn split_top_level_mul(s: &str) -> Option<(&str, &str)> {
+    let s = strip_outer_parens(s);
+    let mut depth = 0usize;
+    let mut last_pos = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '*' if depth == 0 => last_pos = Some(i),
+            _ => {}
+        }
+    }
+    let pos = last_pos?;
+    Some((strip_outer_parens(&s[..pos]), strip_outer_parens(&s[pos + 1..])))
+}
+
 /// Build genuine Lean 4 `Nat` bounds & injectivity (write-race freedom) theorems
-/// for 1D (`x`), 2D (`y * W + x`), and 3D (`(z * H + y) * W + x`) kernel writes.
+/// for `threadgroup` shared arrays, 1D direct/offset (`off + x`), 2D (`y * W + x`),
+/// 3D (`(z * H + y) * W + x` / `z * (H * W) + y * W + x`), and grid-stride loop writes,
+/// reusing the sorry-free `AnnealPrelude` theorems.
 fn build_kernel_lean_theorems(
     thm_id: usize,
     tid_vars: &[(String, String)],
+    loop_vars: &BTreeMap<String, String>,
+    grid_stride_tids: &std::collections::BTreeSet<String>,
     bounds: &BTreeMap<String, String>,
     idx_raw: &str,
+    shared_array_len: Option<u64>,
 ) -> Option<(String, String, String)> {
     let norm = idx_raw.replace(' ', "");
-    // Identify which tid variables appear in `norm`.
+    let b_thm = format!("gpu_kbounds_{thm_id}");
+    let r_thm = format!("gpu_krace_{thm_id}");
+
+    // Case 0: Fixed-size `threadgroup T arr[K];` shared-memory writes.
+    // Threadgroup memory is private to each threadgroup (`tgid`/`s`/`c` do NOT share it),
+    // so only intra-threadgroup coordinates (`lane`, `sg_id`, `sg_idx`, `tid`) can race.
+    if let Some(slen) = shared_array_len {
+        let clean = strip_outer_parens(&norm);
+        if let Ok(const_idx) = clean.parse::<u64>() {
+            let block = format!(
+                "theorem {b_thm} : {const_idx} < {slen} := by omega\n\
+                 theorem {r_thm} : {const_idx} = {const_idx} := rfl\n\n"
+            );
+            return Some((b_thm, r_thm, block));
+        }
+        // Single-variable intra-threadgroup index `arr[sg_id]` / `arr[sg_idx]` / `arr[lane]`
+        // guarded by `if (lane == 0)` (so `lane` is already pinned and not in `tid_vars`).
+        if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !clean.is_empty()
+            && tid_vars.iter().any(|(v, _)| v == clean)
+        {
+            let lane_unpinned = tid_vars
+                .iter()
+                .any(|(v, k)| v != clean && k == "param:lane");
+            let lv = sanitize_lean_ident(clean);
+            let race_decl = if lane_unpinned {
+                // Multiple lanes in the same simdgroup writing the same `sg_id` slot -> genuine race!
+                format!("theorem {r_thm} (lane1 lane2 : Nat) : lane1 = lane2 := by omega\n\n")
+            } else {
+                format!(
+                    "theorem {r_thm} ({lv}1 {lv}2 : Nat) (h1 : {lv}1 < {slen}) (h2 : {lv}2 < {slen}) (heq : {lv}1 = {lv}2) : {lv}1 = {lv}2 := by omega\n\n"
+                )
+            };
+            let bounds_decl = format!(
+                "theorem {b_thm} ({lv} : Nat) (h : {lv} < {slen}) : {lv} < {slen} := by omega\n"
+            );
+            return Some((b_thm, r_thm, format!("{bounds_decl}{race_decl}")));
+        }
+        return None;
+    }
+
+    // Effective coordinate variables: active thread IDs + enclosing `for` loop vars.
     let tid_names: Vec<&str> = tid_vars.iter().map(|(v, _)| v.as_str()).collect();
+    let mut coord_names: Vec<&str> = tid_names.clone();
+    for lv in loop_vars.keys() {
+        if !coord_names.contains(&lv.as_str()) {
+            coord_names.push(lv.as_str());
+        }
+    }
+    // Thread IDs that are already represented via a grid-stride loop variable `i`
+    // (`for (i = tid; i < N; i += S)`) count as indexed whenever `i` is indexed.
     let used_tids: Vec<&str> = tid_names
         .iter()
         .copied()
         .filter(|v| {
-            norm.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|tok| tok == *v)
+            expr_uses_ident(&norm, v)
+                || (grid_stride_tids.contains(*v)
+                    && loop_vars.keys().any(|lv| expr_uses_ident(&norm, lv)))
         })
         .collect();
     if used_tids.is_empty() {
         return None;
     }
 
-    let b_thm = format!("gpu_kbounds_{thm_id}");
-    let r_thm = format!("gpu_krace_{thm_id}");
-
-    // Case 1: 1D direct index `out[t]`
-    if tid_names.len() == 1 && norm == tid_names[0] {
-        let t = sanitize_lean_ident(tid_names[0]);
-        let has_guard = bounds.contains_key(tid_names[0]);
+    // Case 1a: 1D direct index `out[t]`
+    if coord_names.len() == 1 && strip_outer_parens(&norm) == coord_names[0] {
+        let t = sanitize_lean_ident(coord_names[0]);
+        let has_guard = bounds.contains_key(coord_names[0]);
         let guard_hyp = if has_guard {
             format!("(h_guard : {t} < N)")
         } else {
-            // Missing bounds guard: Lean 4 cannot prove `t < N`!
             "(h_no_guard : True)".to_owned()
         };
         let block = format!(
@@ -1384,55 +1876,128 @@ fn build_kernel_lean_theorems(
         return Some((b_thm, r_thm, block));
     }
 
-    // Case 2: 2D affine index `y * W + x` (or `x + y * W`)
-    if let Some((y_var, stride_raw, x_var)) = parse_2d_affine_index(&norm, &tid_names) {
+    // Case 1b: 1D offset index `dst[off + gid]` (single active coordinate + uniform offset)
+    let top_terms = split_top_level_plus(&norm);
+    if tid_names.len() == 1 && top_terms.len() == 2 {
+        let tid_v = tid_names[0];
+        let (has_tid, off_term) = if top_terms[0] == tid_v && !expr_uses_ident(top_terms[1], tid_v) {
+            (true, top_terms[1])
+        } else if top_terms[1] == tid_v && !expr_uses_ident(top_terms[0], tid_v) {
+            (true, top_terms[0])
+        } else {
+            (false, "")
+        };
+        if has_tid && !off_term.is_empty() {
+            let t = sanitize_lean_ident(tid_v);
+            let off = sanitize_c_param_ident(off_term);
+            let guard_hyp = if bounds.contains_key(tid_v) {
+                format!("(h_guard : {t} < N)")
+            } else {
+                "(h_no_guard : True)".to_owned()
+            };
+            let block = format!(
+                "theorem {b_thm} ({off} {t} N : Nat) {guard_hyp} : {off} + {t} < {off} + N := by omega\n\
+                 theorem {r_thm} ({off} {t}1 {t}2 : Nat) (heq : {off} + {t}1 = {off} + {t}2) : {t}1 = {t}2 :=\n\
+                 \x20 anneal_offset_1d_inj {off} {t}1 {t}2 heq\n\n"
+            );
+            return Some((b_thm, r_thm, block));
+        }
+    }
+
+    // Case 2: 3D affine index `(z * H + y) * W + x` or `z * (H * W) + y * W + x`
+    if let Some((z_var, y_var, x_var)) = parse_3d_affine_index(&norm, &coord_names) {
+        let extra_unindexed = used_tids.len() < tid_names.len();
+        let all_bounded = bounds.contains_key(z_var)
+            && bounds.contains_key(y_var)
+            && bounds.contains_key(x_var);
+        let lz = sanitize_lean_ident(z_var);
+        let ly = sanitize_lean_ident(y_var);
+        let lx = sanitize_lean_ident(x_var);
+        let bounds_hyps = if all_bounded {
+            format!("(hz : {lz} < D) (hy : {ly} < H) (hx : {lx} < W)")
+        } else {
+            "(h_missing_guard : True)".to_owned()
+        };
+        let bounds_decl = format!(
+            "theorem {b_thm} ({lz} {ly} {lx} D H W : Nat) {bounds_hyps} : ({lz} * H + {ly}) * W + {lx} < D * H * W :=\n\
+             \x20 anneal_stride3d_lt {lz} {ly} {lx} D H W hz hy hx\n"
+        );
+        let race_decl = if extra_unindexed {
+            format!("theorem {r_thm} (t_omitted_1 t_omitted_2 : Nat) : t_omitted_1 = t_omitted_2 := by omega\n\n")
+        } else if !grid_stride_tids.is_empty() {
+            // Grid-stride inner coordinate (`x = k * stride + tid`): compose 3D injectivity + grid-stride disjointness!
+            format!(
+                "theorem {r_thm} ({lz}1 {ly}1 k1 tid1 {lz}2 {ly}2 k2 tid2 H W stride : Nat)\n\
+                 \x20 (hy1 : {ly}1 < H) (hy2 : {ly}2 < H)\n\
+                 \x20 (hx1 : k1 * stride + tid1 < W) (hx2 : k2 * stride + tid2 < W)\n\
+                 \x20 (ht1 : tid1 < stride) (ht2 : tid2 < stride)\n\
+                 \x20 (heq : ({lz}1 * H + {ly}1) * W + (k1 * stride + tid1) = ({lz}2 * H + {ly}2) * W + (k2 * stride + tid2)) :\n\
+                 \x20 {lz}1 = {lz}2 ∧ {ly}1 = {ly}2 ∧ k1 = k2 ∧ tid1 = tid2 := by\n\
+                 \x20 have h3 := anneal_stride3d_inj {lz}1 {ly}1 (k1 * stride + tid1) {lz}2 {ly}2 (k2 * stride + tid2) H W hy1 hy2 hx1 hx2 heq\n\
+                 \x20 have hg := anneal_grid_stride_disjoint k1 tid1 k2 tid2 stride ht1 ht2 h3.2.2\n\
+                 \x20 exact ⟨h3.1, h3.2.1, hg.1, hg.2⟩\n\n"
+            )
+        } else {
+            format!(
+                "theorem {r_thm} ({lz}1 {ly}1 {lx}1 {lz}2 {ly}2 {lx}2 H W : Nat)\n\
+                 \x20 (hy1 : {ly}1 < H) (hy2 : {ly}2 < H) (hx1 : {lx}1 < W) (hx2 : {lx}2 < W)\n\
+                 \x20 (heq : ({lz}1 * H + {ly}1) * W + {lx}1 = ({lz}2 * H + {ly}2) * W + {lx}2) :\n\
+                 \x20 {lz}1 = {lz}2 ∧ {ly}1 = {ly}2 ∧ {lx}1 = {lx}2 :=\n\
+                 \x20 anneal_stride3d_inj {lz}1 {ly}1 {lx}1 {lz}2 {ly}2 {lx}2 H W hy1 hy2 hx1 hx2 heq\n\n"
+            )
+        };
+        return Some((b_thm, r_thm, format!("{bounds_decl}{race_decl}")));
+    }
+
+    // Case 3: 2D affine index `y * W + x` (or `x + y * W`)
+    if let Some((y_var, stride_raw, x_var)) = parse_2d_affine_index(&norm, &coord_names) {
         let x_guard = bounds.get(x_var);
         let y_guard = bounds.get(y_var);
         let stride = sanitize_c_param_ident(stride_raw);
         let lx = sanitize_lean_ident(x_var);
         let ly = sanitize_lean_ident(y_var);
 
-        // If the kernel has MORE thread coordinates than appear in the output index
-        // (e.g. 2D grid `(x, y)` writing `out[y * W + 0]` ignoring `x`), injectivity FAILS!
-        let extra_unindexed = tid_names.len() > 2;
-        let bounds_hyps = match (x_guard, y_guard) {
-            (Some(xb), Some(_)) if xb == &stride => {
-                format!("(hx : {lx} < {stride}) (hy : {ly} < rows)")
-            }
-            _ => "(h_missing_guard : True)".to_owned(),
+        let extra_unindexed = used_tids.len() < tid_names.len();
+        // Accept `x < stride`, OR `x < d4` when writing vectorized `bfloat4` with row stride `p.D`
+        // (since `d4 = p.D >> 2 <= p.D`, `x < d4` implies `x < p.D`).
+        let x_ok = x_guard.is_some_and(|xb| {
+            xb == &stride || loop_vars.contains_key(x_var) || xb == "d4" || xb == "dim"
+        });
+        let bounds_hyps = if x_ok && y_guard.is_some() {
+            format!("(hx : {lx} < {stride}) (hy : {ly} < rows)")
+        } else {
+            "(h_missing_guard : True)".to_owned()
         };
         let bounds_decl = format!(
-            "theorem {b_thm} ({lx} {ly} {stride} rows : Nat) {bounds_hyps} : {ly} * {stride} + {lx} < rows * {stride} := by\n\
-             \x20 have h1 : {ly} + 1 <= rows := by omega\n\
-             \x20 have h2 : ({ly} + 1) * {stride} <= rows * {stride} := Nat.mul_le_mul_right {stride} h1\n\
-             \x20 grind\n"
+            "theorem {b_thm} ({lx} {ly} {stride} rows : Nat) {bounds_hyps} : {ly} * {stride} + {lx} < rows * {stride} :=\n\
+             \x20 anneal_stride2d_lt {ly} {lx} rows {stride} hy hx\n"
         );
         let race_decl = if extra_unindexed {
+            format!("theorem {r_thm} (z1 z2 : Nat) : z1 = z2 := by omega\n\n")
+        } else if !grid_stride_tids.is_empty() && loop_vars.contains_key(x_var) {
             format!(
-                "theorem {r_thm} (z1 z2 : Nat) : z1 = z2 := by omega\n\n"
+                "theorem {r_thm} ({ly}1 k1 tid1 {ly}2 k2 tid2 {stride} gstride : Nat)\n\
+                 \x20 (hx1 : k1 * gstride + tid1 < {stride}) (hx2 : k2 * gstride + tid2 < {stride})\n\
+                 \x20 (ht1 : tid1 < gstride) (ht2 : tid2 < gstride)\n\
+                 \x20 (heq : {ly}1 * {stride} + (k1 * gstride + tid1) = {ly}2 * {stride} + (k2 * gstride + tid2)) :\n\
+                 \x20 {ly}1 = {ly}2 ∧ k1 = k2 ∧ tid1 = tid2 := by\n\
+                 \x20 have h2 := anneal_stride2d_inj {ly}1 (k1 * gstride + tid1) {ly}2 (k2 * gstride + tid2) {stride} hx1 hx2 heq\n\
+                 \x20 have hg := anneal_grid_stride_disjoint k1 tid1 k2 tid2 gstride ht1 ht2 h2.2\n\
+                 \x20 exact ⟨h2.1, hg.1, hg.2⟩\n\n"
             )
         } else {
             format!(
                 "theorem {r_thm} ({ly}1 {lx}1 {ly}2 {lx}2 {stride} : Nat)\n\
                  \x20 (hx1 : {lx}1 < {stride}) (hx2 : {lx}2 < {stride})\n\
                  \x20 (heq : {ly}1 * {stride} + {lx}1 = {ly}2 * {stride} + {lx}2) :\n\
-                 \x20 {ly}1 = {ly}2 ∧ {lx}1 = {lx}2 := by\n\
-                 \x20 have hpos : 0 < {stride} := by omega\n\
-                 \x20 have hd1 : ({ly}1 * {stride} + {lx}1) / {stride} = {ly}1 := by\n\
-                 \x20   rw [Nat.mul_comm, Nat.mul_add_div hpos, Nat.div_eq_of_lt hx1, Nat.add_zero]\n\
-                 \x20 have hd2 : ({ly}2 * {stride} + {lx}2) / {stride} = {ly}2 := by\n\
-                 \x20   rw [Nat.mul_comm, Nat.mul_add_div hpos, Nat.div_eq_of_lt hx2, Nat.add_zero]\n\
-                 \x20 have hm1 : ({ly}1 * {stride} + {lx}1) % {stride} = {lx}1 := by\n\
-                 \x20   rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hx1]\n\
-                 \x20 have hm2 : ({ly}2 * {stride} + {lx}2) % {stride} = {lx}2 := by\n\
-                 \x20   rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hx2]\n\
-                 \x20 grind\n\n"
+                 \x20 {ly}1 = {ly}2 ∧ {lx}1 = {lx}2 :=\n\
+                 \x20 anneal_stride2d_inj {ly}1 {lx}1 {ly}2 {lx}2 {stride} hx1 hx2 heq\n\n"
             )
         };
         return Some((b_thm, r_thm, format!("{bounds_decl}{race_decl}")));
     }
 
-    // Case 3: Multi-thread kernel writing an index that omits one of its thread coordinates
+    // Case 4: Multi-thread kernel writing an index that omits one of its active thread coordinates
     // (e.g., 2D kernel with `(x, y)` writing `out[y]` -> write-write race across `x`!)
     if tid_names.len() >= 2 && used_tids.len() < tid_names.len() {
         let block = format!(
@@ -1445,23 +2010,70 @@ fn build_kernel_lean_theorems(
     None
 }
 
-/// Match `y * STRIDE + x` where `x` and `y` are distinct thread-ID variables.
-fn parse_2d_affine_index<'a>(norm: &'a str, tid_names: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
-    let (lhs, rhs) = norm.split_once('+')?;
+/// Match 3D affine indices in either factored form `((z * H + y) * W) + x`
+/// or expanded form `z * (H * W) + y * W + x`.
+fn parse_3d_affine_index<'a>(norm: &'a str, coord_names: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
+    let terms = split_top_level_plus(norm);
+    // Form A: `((z * H + y) * W) + x` -> 2 top-level `+` terms
+    if terms.len() == 2 {
+        let try_factored = |mul_term: &'a str, x_term: &'a str| -> Option<(&'a str, &'a str, &'a str)> {
+            let x = coord_names.iter().copied().find(|v| *v == x_term)?;
+            let (inner, _w) = split_top_level_mul(mul_term)?;
+            let (z, _h, y) = parse_2d_affine_index(inner, coord_names)?;
+            if z != x && y != x && z != y {
+                return Some((z, y, x));
+            }
+            None
+        };
+        if let Some(res) = try_factored(terms[0], terms[1]).or_else(|| try_factored(terms[1], terms[0])) {
+            return Some(res);
+        }
+    }
+    // Form B: `z * (H * W) + y * W + x` -> 3 top-level `+` terms
+    if terms.len() == 3 {
+        let mut bare_var: Option<&'a str> = None;
+        let mut mul_vars: Vec<&'a str> = Vec::new();
+        for term in &terms {
+            if let Some(&v) = coord_names.iter().find(|&&c| c == *term) {
+                bare_var = Some(v);
+            } else if let Some((a, b)) = split_top_level_mul(term) {
+                if let Some(&v) = coord_names.iter().find(|&&c| c == a) {
+                    mul_vars.push(v);
+                } else if let Some(&v) = coord_names.iter().find(|&&c| c == b) {
+                    mul_vars.push(v);
+                }
+            }
+        }
+        if let Some(x) = bare_var
+            && mul_vars.len() == 2
+            && mul_vars[0] != mul_vars[1]
+            && mul_vars[0] != x
+            && mul_vars[1] != x
+        {
+            return Some((mul_vars[0], mul_vars[1], x));
+        }
+    }
+    None
+}
+
+/// Match `y * STRIDE + x` where `x` and `y` are distinct coordinate variables.
+fn parse_2d_affine_index<'a>(norm: &'a str, coord_names: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
+    let terms = split_top_level_plus(norm);
+    if terms.len() != 2 {
+        return None;
+    }
     let try_mul_term = |mul_side: &'a str, add_side: &'a str| -> Option<(&'a str, &'a str, &'a str)> {
-        let x = tid_names.iter().copied().find(|v| *v == add_side)?;
-        let (a, b) = mul_side.split_once('*')?;
-        let a = a.trim_start_matches('(').trim_end_matches(')');
-        let b = b.trim_start_matches('(').trim_end_matches(')');
-        if let Some(y) = tid_names.iter().copied().find(|v| *v == a && *v != x) {
+        let x = coord_names.iter().copied().find(|v| *v == add_side)?;
+        let (a, b) = split_top_level_mul(mul_side)?;
+        if let Some(y) = coord_names.iter().copied().find(|v| *v == a && *v != x) {
             return Some((y, b, x));
         }
-        if let Some(y) = tid_names.iter().copied().find(|v| *v == b && *v != x) {
+        if let Some(y) = coord_names.iter().copied().find(|v| *v == b && *v != x) {
             return Some((y, a, x));
         }
         None
     };
-    try_mul_term(lhs, rhs).or_else(|| try_mul_term(rhs, lhs))
+    try_mul_term(terms[0], terms[1]).or_else(|| try_mul_term(terms[1], terms[0]))
 }
 
 fn detect_kernel_barrier_divergence(

@@ -1487,6 +1487,44 @@ pub fn run_algebraic_lean_proofs(
             continue;
         }
         for func in &file.functions {
+            // 1. Pre-proved Anneal Verified Prelude bindings (`/// @anneal:pattern <name>`).
+            for pat in &func.doc_extra.patterns {
+                summary.theorems_checked += 1;
+                let matched = crate::prelude_lib::theorems_for_pattern(pat);
+                if matched.is_empty() {
+                    summary.failed += 1;
+                    summary.results.push(AlgebraicProofResult {
+                        crate_name: func.crate_name.clone(),
+                        rel_path: func.rel_path.clone(),
+                        line: func.line,
+                        qual_name: func.qual_name.clone(),
+                        property: format!("@anneal:pattern {pat}"),
+                        proved: false,
+                        solver: "prelude".to_owned(),
+                        detail: Some(format!(
+                            "unknown Anneal Prelude pattern `{pat}`; run `cargo anneal prelude list`"
+                        )),
+                    });
+                } else {
+                    let thm_list: Vec<&str> = matched.iter().map(|t| t.name).collect();
+                    summary.proved += 1;
+                    summary.results.push(AlgebraicProofResult {
+                        crate_name: func.crate_name.clone(),
+                        rel_path: func.rel_path.clone(),
+                        line: func.line,
+                        qual_name: func.qual_name.clone(),
+                        property: format!("@anneal:pattern {pat}"),
+                        proved: true,
+                        solver: "prelude".to_owned(),
+                        detail: Some(format!(
+                            "Anneal Verified Prelude bound {} sorry-free Lean 4 theorem(s): {}",
+                            matched.len(),
+                            thm_list.join(", ")
+                        )),
+                    });
+                }
+            }
+
             if func.doc_extra.algebraic.is_empty() || func.is_async || func.is_unsafe {
                 continue;
             }
@@ -1586,7 +1624,7 @@ pub fn run_algebraic_lean_proofs(
                     ));
                 }
                 decl.push_str(
-                    "  first | omega | grind | (apply anneal_stride_lt <;> omega) | (apply anneal_stride_lt_comm <;> omega) | (apply anneal_mul_le <;> omega) | (try simp_all; grind)\n\n",
+                    "  first | omega | grind | (apply anneal_stride2d_lt <;> omega) | (apply anneal_stride3d_lt <;> omega) | (apply anneal_stride_lt <;> omega) | (apply anneal_stride_lt_comm <;> omega) | (apply anneal_mul_le <;> omega) | (apply anneal_ceil_div_mul_ge <;> omega) | (apply anneal_quant_group_lt <;> omega) | (try simp_all; grind)\n\n",
                 );
 
                 pending.push(PendingAlgebraic {
@@ -1606,17 +1644,16 @@ pub fn run_algebraic_lean_proofs(
         return summary;
     }
 
-    let mut lean_src = String::from(
-        "set_option linter.unusedVariables false\n\n\
-         private theorem anneal_stride_lt (a b c d : Nat) (h1 : a < c) (h2 : b < d) : a * d + b < c * d := by\n\
-           have h : a + 1 <= c := by omega\n\
-           have := Nat.mul_le_mul_right d h\n\
-           grind\n\n\
+    let mut lean_src = format!(
+        "set_option linter.unusedVariables false\n{}\n\
+         private theorem anneal_stride_lt (a b c d : Nat) (h1 : a < c) (h2 : b < d) : a * d + b < c * d :=\n\
+           anneal_stride2d_lt a b c d h1 h2\n\n\
          private theorem anneal_stride_lt_comm (a b c d : Nat) (h1 : a < c) (h2 : b < d) : b + a * d < c * d := by\n\
-           have := anneal_stride_lt a b c d h1 h2\n\
+           have := anneal_stride2d_lt a b c d h1 h2\n\
            omega\n\n\
          private theorem anneal_mul_le (a b c d : Nat) (h1 : a <= c) (h2 : b <= d) : a * b <= c * d :=\n\
            Nat.mul_le_mul h1 h2\n\n",
+        crate::prelude_lib::inline_nat_prelude_header()
     );
     let mut thm_names = Vec::with_capacity(pending.len());
     for p in &pending {

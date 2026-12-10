@@ -99,8 +99,17 @@ dependencies and zero runtime overhead:
 16. **`/// @anneal:abi_match <ForeignStruct>`**:
     Matches a Rust `#[repr(C)]` struct against a `.metal`/`.cu`/`.cuh`/`.h`
     struct to verify byte-for-byte ABI layout; Anneal also proves `.metal`/`.cu`
-    kernel write-index bounds, write-write data-race freedom (injectivity) in
-    Lean 4, and detects thread-divergent GPU barriers automatically.
+    kernel write-index bounds (1D offset, 2D, 3D, grid-stride/SIMD-lane loops,
+    pointer aliases, and `threadgroup` shared arrays), write-write data-race
+    freedom (injectivity) in Lean 4, and detects thread-divergent GPU barriers.
+17. **`/// @anneal:pattern <name>` & Anneal Verified Prelude (`cargo anneal prelude`)**:
+    Bind pre-proved, sorry-free Lean 4.35.0 theorems from the bundled
+    `AnnealPrelude.lean` library (`ceil_div_tile`, `align_up`, `align_down`,
+    `clamp_bounds`, `bps_fee`, `fixed_point`, `tensor_2d_stride`,
+    `tensor_3d_stride`, `tensor_4d_stride`, `ring_buffer`, `bsearch`,
+    `split_at`, `subslice`, `binary_heap`, `grid_stride`, `quant_pack`,
+    `vec4_load`, `ct_select`, `cursor_parser`). Use `cargo anneal prelude list`,
+    `cargo anneal prelude export <DIR>`, and `cargo anneal prelude verify`.
 
 For third-party or no-diff audits, place `struct_invariants` and
 `function_contracts` in `.anneal-scan.json` instead of editing source files.
