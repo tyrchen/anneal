@@ -190,7 +190,7 @@ pub fn run_state_machine_audit(
             continue;
         }
         for func in &file.functions {
-            if func.is_async || func.is_unsafe || func.has_generics || func.is_trait_impl {
+            if func.is_unsafe || func.has_generics || func.is_trait_impl {
                 continue;
             }
             let Some(owner) = &func.impl_type else {

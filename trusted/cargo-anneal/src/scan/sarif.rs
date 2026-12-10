@@ -17,9 +17,12 @@
 use serde_json::{Value, json};
 
 use super::{
+    caller_obligations::CallerObligationVerdict,
     float_audit::FloatFindingKind,
+    loop_invariants::LoopInvariantVerdict,
     report::RepoScanReport,
     state_machine::StateInvariantVerdict,
+    v2_prove::UnsafeMemoryVerdict,
 };
 
 const SARIF_SCHEMA: &str =
@@ -93,6 +96,42 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             "IEEE-754 Infinity produced from finite inputs",
             "warning",
             "Adversarial IEEE-754 probing produced +/-Infinity from strictly finite inputs.",
+        ),
+        sarif_rule(
+            "anneal/caller-precondition-violation",
+            "Caller violates callee @anneal:requires precondition",
+            "error",
+            "Lean 4 bv_decide found a concrete caller input where a function invokes a contracted callee without establishing its @anneal:requires precondition.",
+        ),
+        sarif_rule(
+            "anneal/refuted-loop-invariant",
+            "Refuted unbounded loop invariant or loop-body overflow",
+            "error",
+            "Lean 4 bv_decide refuted an @anneal:loop_invariant induction obligation (base case, inductive step, loop-body overflow, or exit postcondition).",
+        ),
+        sarif_rule(
+            "anneal/sync-lock-across-await",
+            "Synchronous lock guard held across .await",
+            "error",
+            "A synchronous Mutex/RwLock guard remains live across an .await point inside an async fn, risking executor thread starvation or deadlock.",
+        ),
+        sarif_rule(
+            "anneal/lock-order-deadlock",
+            "Static lock-order inversion cycle (potential deadlock)",
+            "error",
+            "The repository lock-acquisition graph contains a directed cycle where two or more locks are acquired in conflicting orders.",
+        ),
+        sarif_rule(
+            "anneal/illegal-state-transition",
+            "Illegal enum state-machine transition",
+            "error",
+            "A &mut self method can assign a target enum state from a source state disallowed by @anneal:transitions.",
+        ),
+        sarif_rule(
+            "anneal/unsafe-ub-risk",
+            "Refuted unsafe/FFI memory-safety obligation",
+            "error",
+            "Lean 4 bv_decide found a concrete counterexample violating an unsafe memory-safety precondition (null pointer, len * size_of::<T>() > isize::MAX, or get_unchecked out-of-bounds).",
         ),
     ];
 
@@ -205,6 +244,159 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
                 "crate": ff.crate_name,
                 "function": ff.qual_name,
                 "sampleArgs": ff.sample_args,
+            }),
+        ));
+    }
+
+    // 5. Caller-side `@anneal:requires` violations.
+    for co in &report.caller_obligations.results {
+        if co.verdict != CallerObligationVerdict::Violated {
+            continue;
+        }
+        let cex = co
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`.", c.args))
+            .unwrap_or_default();
+        let msg = format!(
+            "Caller `{}` can invoke `{}` without satisfying `@anneal:requires {}` (substituted: `{}`).{cex}",
+            co.caller_qual_name, co.callee_qual_name, co.callee_requires, co.substituted_expr
+        );
+        results.push(sarif_result(
+            "anneal/caller-precondition-violation",
+            "error",
+            &co.rel_path,
+            co.line,
+            &msg,
+            json!({
+                "crate": co.crate_name,
+                "caller": co.caller_qual_name,
+                "callee": co.callee_qual_name,
+                "requires": co.callee_requires,
+            }),
+        ));
+    }
+
+    // 6. Refuted unbounded loop invariants / loop-body overflows.
+    for li in &report.loop_invariants.results {
+        if li.verdict != LoopInvariantVerdict::Refuted {
+            continue;
+        }
+        let stage = li.failure_stage.as_deref().unwrap_or("induction");
+        let cex = li
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`. {}", c.args, c.panic_message))
+            .unwrap_or_default();
+        let msg = format!(
+            "Loop invariant `{}` in `{}` failed at `{stage}`.{cex}",
+            li.invariant, li.qual_name
+        );
+        results.push(sarif_result(
+            "anneal/refuted-loop-invariant",
+            "error",
+            &li.rel_path,
+            li.line,
+            &msg,
+            json!({
+                "crate": li.crate_name,
+                "function": li.qual_name,
+                "invariant": li.invariant,
+                "stage": stage,
+            }),
+        ));
+    }
+
+    // 7. Concurrency & state-transition protocol violations.
+    for sa in &report.concurrency_protocol.sync_locks_across_await {
+        let msg = format!(
+            "Async function `{}` holds synchronous lock `{}` (guard `{}`) across `.await` at line {}.",
+            sa.qual_name, sa.lock_name, sa.guard_var, sa.await_line
+        );
+        results.push(sarif_result(
+            "anneal/sync-lock-across-await",
+            "error",
+            &sa.rel_path,
+            sa.line,
+            &msg,
+            json!({
+                "crate": sa.crate_name,
+                "function": sa.qual_name,
+                "lock": sa.lock_name,
+                "awaitLine": sa.await_line,
+            }),
+        ));
+    }
+    for cyc in &report.concurrency_protocol.lock_order_cycles {
+        if let Some(first) = cyc.edges.first() {
+            let msg = format!(
+                "Potential deadlock cycle detected in lock acquisition order: {} -> {}.",
+                cyc.locks.join(" -> "),
+                cyc.locks.first().map(String::as_str).unwrap_or("")
+            );
+            results.push(sarif_result(
+                "anneal/lock-order-deadlock",
+                "error",
+                &first.rel_path,
+                first.line,
+                &msg,
+                json!({
+                    "locks": cyc.locks,
+                    "edges": cyc.edges,
+                }),
+            ));
+        }
+    }
+    for tr in &report.concurrency_protocol.illegal_transitions {
+        let msg = format!(
+            "Method `{}` assigns `self.{} = {}::{}` from disallowed source state(s) [{}].",
+            tr.method_qual_name,
+            tr.field_name,
+            tr.enum_name,
+            tr.to_state,
+            tr.illegal_from_states.join(", ")
+        );
+        results.push(sarif_result(
+            "anneal/illegal-state-transition",
+            "error",
+            &tr.rel_path,
+            tr.line,
+            &msg,
+            json!({
+                "crate": tr.crate_name,
+                "struct": tr.struct_name,
+                "enum": tr.enum_name,
+                "illegalFrom": tr.illegal_from_states,
+                "toState": tr.to_state,
+            }),
+        ));
+    }
+
+    // 8. Refuted unsafe/FFI memory-safety checks.
+    for u in &report.v2_auto_proofs.unsafe_checks {
+        if u.verdict != UnsafeMemoryVerdict::UbRiskRefuted {
+            continue;
+        }
+        let cex = u
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`.", c.args))
+            .unwrap_or_default();
+        let msg = format!(
+            "Unsafe/FFI memory-safety check in `{}` refuted: {}.{cex}",
+            u.qual_name, u.obligation
+        );
+        results.push(sarif_result(
+            "anneal/unsafe-ub-risk",
+            "error",
+            &u.rel_path,
+            u.line,
+            &msg,
+            json!({
+                "crate": u.crate_name,
+                "function": u.qual_name,
+                "opKind": u.op_kind,
+                "obligation": u.obligation,
             }),
         ));
     }

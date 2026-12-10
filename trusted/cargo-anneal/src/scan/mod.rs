@@ -11,12 +11,15 @@
 
 pub mod ai_prove;
 pub mod cache;
+pub mod caller_obligations;
 pub mod callgraph;
+pub mod concurrency;
 pub mod contracts;
 pub mod discovery;
 pub mod float_audit;
 pub mod isolate;
 pub mod kani_export;
+pub mod loop_invariants;
 pub mod probe;
 pub mod prove;
 pub mod report;
@@ -42,12 +45,15 @@ use clap::{Args, ValueEnum};
 use self::{
     ai_prove::{AiProveConfig, AiProveSummary, run_ai_prove},
     cache::{ScanCache, compute_git_diff_files, compute_tool_fingerprint},
+    caller_obligations::{CallerObligationSummary, run_caller_obligations_audit},
     callgraph::WorkspaceCallGraph,
+    concurrency::run_concurrency_and_protocol_audit,
     contracts::ContractBook,
     discovery::{RiskClass, discover_repo},
     float_audit::{FloatAuditSummary, run_float_audit},
     isolate::{IsolatedFunction, isolate_repo},
     kani_export::write_kani_harnesses,
+    loop_invariants::{LoopInvariantSummary, run_loop_invariant_audit},
     prove::{
         BatchRunOutput, FunctionVerdict, ScanToolchain, V2ScaffoldSummary,
         emit_profile_v2_scaffolds, run_batch,
@@ -419,7 +425,7 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
 
     if !quiet {
         eprintln!(
-            "[scan 4/4] Running state-machine invariants, Profile v2 proofs, float audit & report ..."
+            "[scan 4/4] Running caller obligations, loop induction, concurrency/state protocols, unsafe/v2 proofs & float audit ..."
         );
     }
 
@@ -429,8 +435,28 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         StateMachineSummary::default()
     };
 
+    let caller_obligations = if !args.no_smt {
+        run_caller_obligations_audit(&census.files, &census.type_index, &contract_book, &toolchain)
+    } else {
+        CallerObligationSummary::default()
+    };
+
+    let loop_invariants = if !args.no_smt {
+        run_loop_invariant_audit(
+            &census.files,
+            &census.type_index,
+            &contract_book,
+            &toolchain,
+            args.ai_prove,
+        )
+    } else {
+        LoopInvariantSummary::default()
+    };
+
+    let concurrency_protocol = run_concurrency_and_protocol_audit(&census.files, &census.type_index);
+
     let v2_auto_proofs = if !args.no_v2_auto {
-        run_v2_auto_proofs(&census.files, &toolchain)
+        run_v2_auto_proofs(&census.files, &census.type_index, &contract_book, &toolchain)
     } else {
         V2AutoSummary::default()
     };
@@ -543,6 +569,9 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         diff_affected_functions,
         float_audit,
         state_machine_invariants,
+        caller_obligations,
+        loop_invariants,
+        concurrency_protocol,
         v2_auto_proofs,
         critical_logic_functions,
         pure_glue_io_functions,
@@ -626,7 +655,15 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         }
     }
 
-    Ok(report.summary.refuted_bugs > 0 || report.summary.state_invariants_violated > 0)
+    let s = &report.summary;
+    Ok(s.refuted_bugs > 0
+        || s.state_invariants_violated > 0
+        || s.caller_obligations_violated > 0
+        || s.loop_invariants_refuted > 0
+        || s.sync_locks_across_await > 0
+        || s.lock_order_cycles > 0
+        || s.illegal_transitions > 0
+        || s.unsafe_ops_refuted > 0)
 }
 
 fn resolve_scan_toolchain(args: &ScanArgs) -> Result<ScanToolchain, String> {
@@ -1999,7 +2036,7 @@ pub fn slice_identity<'a>(s: &'a [u8]) -> &'a [u8] {
             timeout_secs: 60,
             receipts_dir: Some(receipts_dir.path().to_path_buf()),
         };
-        let v2 = run_v2_auto_proofs(&census.files, &tc);
+        let v2 = run_v2_auto_proofs(&census.files, &census.type_index, &ContractBook::default(), &tc);
         assert_eq!(v2.candidates_matched, 2);
         assert_eq!(
             v2.verified_count, 2,
@@ -2805,5 +2842,377 @@ pub fn slice_exp_overflow_inf(vals: &[f64]) -> Vec<f64> {
             "must catch exp(MAX) -> Infinity; got {:?}",
             fa.findings
         );
+    }
+
+    #[test]
+    fn v10_big_fish_1_cross_crate_newtypes_aliases_extractors_and_eco_types() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core_src = tmp.path().join("crates/core/src");
+        let api_src = tmp.path().join("apps/api/src");
+        fs::create_dir_all(&core_src).unwrap();
+        fs::create_dir_all(&api_src).unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core\", \"apps/api\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/core/Cargo.toml"),
+            "[package]\nname = \"demo_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("apps/api/Cargo.toml"),
+            "[package]\nname = \"demo_api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            core_src.join("lib.rs"),
+            r#"
+pub type TokenBudget = u64;
+pub struct UserId(pub u64);
+
+pub struct QuotaConfig {
+    pub max_tokens: TokenBudget,
+    pub owner: UserId,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            api_src.join("lib.rs"),
+            r#"
+pub fn handle_quota(State(cfg): State<QuotaConfig>, used: TokenBudget, uid: UserId) -> u64 {
+    let base = cfg.max_tokens - used;
+    base + uid.0
+}
+
+pub fn split_frame_unguarded(mut buf: Bytes, n: usize) -> usize {
+    let _head = buf.split_to(n);
+    n + 1
+}
+
+pub fn ts_delta(a: DateTime<Utc>, b: DateTime<Utc>) -> i64 {
+    a.timestamp() - b.timestamp()
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        assert_eq!(census.type_index.type_aliases.get("TokenBudget"), Some(&crate::scan::discovery::ScalarTy::U64));
+        assert_eq!(census.type_index.newtype_scalars.get("UserId"), Some(&crate::scan::discovery::ScalarTy::U64));
+
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        for fname in ["handle_quota", "split_frame_unguarded", "ts_delta"] {
+            assert!(
+                iso.isolated.iter().any(|f| f.orig_qual_name == fname),
+                "expected `{fname}` to isolate across crates/eco-types; excluded={:?}",
+                iso.excluded
+            );
+        }
+    }
+
+    #[test]
+    fn v10_big_fish_2_caller_obligations_proves_guarded_and_refutes_unguarded() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:requires d > 0 && d <= 100
+pub fn div_scaled(x: u64, d: u64) -> u64 {
+    x / d
+}
+
+pub fn good_caller(a: u64, b: u64) -> u64 {
+    if b == 0 || b > 100 {
+        return 0;
+    }
+    div_scaled(a, b)
+}
+
+pub fn bad_caller(a: u64, b: u64) -> u64 {
+    div_scaled(a, b)
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let co = run_caller_obligations_audit(&census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(co.callees_with_requires, 1, "got {:?}", co);
+        assert_eq!(co.proven, 1, "good_caller must be PROVEN; got {:?}", co);
+        assert_eq!(co.violated, 1, "bad_caller must be VIOLATED; got {:?}", co);
+        assert!(
+            co.results.iter().any(|r| r.caller_qual_name == "bad_caller"
+                && r.verdict == crate::scan::caller_obligations::CallerObligationVerdict::Violated),
+            "got {:?}",
+            co.results
+        );
+    }
+
+    #[test]
+    fn v10_big_fish_3_unbounded_loop_invariant_induction_and_synthesis() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:requires n <= 1_000_000
+/// @anneal:ensures result == n
+pub fn count_to_good(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    // @anneal:loop_invariant i <= n
+    while i < n {
+        i += 1;
+    }
+    i
+}
+
+/// @anneal:requires n <= 1_000_000
+pub fn count_to_bad_step(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    // @anneal:loop_invariant i <= n
+    while i < n {
+        i += 2;
+    }
+    i
+}
+
+/// @anneal:requires n <= 1_000_000
+pub fn count_to_auto_synth(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        i += 1;
+    }
+    i
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let li = run_loop_invariant_audit(&census.files, &census.type_index, &contracts, &tc, true);
+        assert!(
+            li.results.iter().any(|r| r.qual_name == "count_to_good"
+                && r.verdict == crate::scan::loop_invariants::LoopInvariantVerdict::ProvenInductive
+                && r.postcond_proved),
+            "count_to_good must be PROVEN INDUCTIVE + postcondition; got {:?}",
+            li
+        );
+        assert!(
+            li.results.iter().any(|r| r.qual_name == "count_to_bad_step"
+                && r.verdict == crate::scan::loop_invariants::LoopInvariantVerdict::Refuted
+                && r.failure_stage.as_deref() == Some("inductive_step")),
+            "count_to_bad_step must be REFUTED at inductive_step; got {:?}",
+            li
+        );
+        assert!(
+            li.results.iter().any(|r| r.qual_name == "count_to_auto_synth"
+                && r.verdict == crate::scan::loop_invariants::LoopInvariantVerdict::ProvenInductive
+                && r.synthesized),
+            "count_to_auto_synth must auto-synthesize and prove i <= n; got {:?}",
+            li
+        );
+    }
+
+    #[test]
+    fn v10_big_fish_4_concurrency_locks_and_enum_state_transitions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:transitions Pending -> Paid | Cancelled; Paid -> Shipped | Refunded; Shipped -> Delivered
+#[derive(PartialEq, Eq)]
+pub enum OrderState {
+    Pending,
+    Paid,
+    Shipped,
+    Delivered,
+    Cancelled,
+    Refunded,
+}
+
+pub struct OrderService {
+    pub state: OrderState,
+    pub lock_a: std::sync::Mutex<u64>,
+    pub lock_b: std::sync::Mutex<u64>,
+}
+
+impl OrderService {
+    pub async fn bad_hold_sync_lock(&self) {
+        let g = self.lock_a.lock().unwrap();
+        let _ = *g;
+        do_io().await;
+    }
+
+    pub async fn good_drop_sync_lock(&self) {
+        let g = self.lock_a.lock().unwrap();
+        let _ = *g;
+        drop(g);
+        do_io().await;
+    }
+
+    pub fn transfer_ab(&self) {
+        let _a = self.lock_a.lock().unwrap();
+        let _b = self.lock_b.lock().unwrap();
+    }
+
+    pub fn transfer_ba(&self) {
+        let _b = self.lock_b.lock().unwrap();
+        let _a = self.lock_a.lock().unwrap();
+    }
+
+    pub async fn ship_order_guarded(&mut self) {
+        if self.state != OrderState::Paid {
+            return;
+        }
+        do_io().await;
+        self.state = OrderState::Shipped;
+    }
+
+    pub fn refund_order_unguarded(&mut self) {
+        self.state = OrderState::Refunded;
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let cp = run_concurrency_and_protocol_audit(&census.files, &census.type_index);
+        assert_eq!(
+            cp.sync_locks_across_await.len(),
+            1,
+            "only bad_hold_sync_lock should trigger sync_locks_across_await; got {:?}",
+            cp
+        );
+        assert_eq!(cp.sync_locks_across_await[0].qual_name, "OrderService::bad_hold_sync_lock");
+        assert_eq!(
+            cp.lock_order_cycles.len(),
+            1,
+            "transfer_ab + transfer_ba must yield 1 lock-order deadlock cycle; got {:?}",
+            cp
+        );
+        assert_eq!(cp.transitions_proved, 1, "ship_order_guarded must be proved; got {:?}", cp);
+        assert_eq!(
+            cp.illegal_transitions.len(),
+            1,
+            "refund_order_unguarded must be flagged; got {:?}",
+            cp
+        );
+        assert_eq!(
+            cp.illegal_transitions[0].method_qual_name,
+            "OrderService::refund_order_unguarded"
+        );
+    }
+
+    #[test]
+    fn v10_big_fish_5_unsafe_ffi_memory_safety_bv_decide() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub unsafe fn bad_raw_parts<'a>(ptr: *const u64, len: usize) -> &'a [u64] {
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+pub unsafe fn good_raw_parts<'a>(ptr: *const u64, len: usize) -> &'a [u64] {
+    if ptr.is_null() || len > 1024 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+pub unsafe fn bad_unchecked(s: &[u32], idx: usize) -> u32 {
+    unsafe { *s.get_unchecked(idx) }
+}
+
+pub fn good_unchecked(s: &[u32], idx: usize) -> u32 {
+    if idx >= s.len() {
+        return 0;
+    }
+    unsafe { *s.get_unchecked(idx) }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let v2 = run_v2_auto_proofs(&census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(v2.unsafe_ops_checked, 6, "got {:?}", v2);
+        assert_eq!(v2.unsafe_ops_proved, 3, "good_raw_parts (2) + good_unchecked (1) must be proved; got {:?}", v2);
+        assert_eq!(v2.unsafe_ops_refuted, 3, "bad_raw_parts (2) + bad_unchecked (1) must be refuted; got {:?}", v2);
     }
 }

@@ -24,9 +24,7 @@ use crate::{
 #[doc(hidden)]
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[cfg(feature = "setup")]
-use std::path::PathBuf;
-use std::{env, ffi::OsString, process::ExitCode};
+use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 
@@ -93,17 +91,27 @@ enum Command {
     },
     /// Scaffold starter Spec.lean and Proof.lean proof files.
     Init(init::InitArgs),
-    /// Print the bundled agent skill or a named companion skill.
+    /// Print or install the bundled agent skills (`cargo anneal skill --install`).
     Skill {
-        /// Skill to print, or `list` to list the bundled skills.
+        /// Skill to print or install, or `list` to list the bundled skills.
         #[arg(value_enum)]
         topic: Option<SkillTopic>,
         /// Print a complete Rust, request, and Lean example.
-        #[arg(long, conflicts_with = "topic")]
+        #[arg(long, conflicts_with_all = ["topic", "install", "project", "install_dir"])]
         example: bool,
         /// MIR profile for `--example` (v2: references, raw pointers, slices).
         #[arg(long, value_enum, requires = "example", conflicts_with = "topic")]
         profile: Option<init::InitProfile>,
+        /// Install the selected skill (or all bundled skills if no topic is given)
+        /// into `~/.agents/skills` (or `./.agents/skills` with `--project`).
+        #[arg(long)]
+        install: bool,
+        /// With `--install`, install into `./.agents/skills` in the current project.
+        #[arg(long, requires = "install", conflicts_with = "install_dir")]
+        project: bool,
+        /// With `--install`, override the destination skills root directory.
+        #[arg(long, value_name = "DIR", requires = "install")]
+        install_dir: Option<PathBuf>,
     },
     /// Capture a configured compilation and check its authored source proof.
     #[command(after_help = "Run `cargo anneal skill` to print the bundled agent skill.")]
@@ -130,6 +138,8 @@ enum SkillTopic {
     ProofScaling,
     /// Audit the boundary between an Anneal proof and the shipped crate.
     BoundaryAudit,
+    /// Scan any Rust repository with `cargo anneal scan` and `@anneal:*` contracts.
+    RepoScan,
 }
 
 /// Lists each bundled skill topic with its contents.
@@ -153,6 +163,11 @@ const SKILLS: &[(SkillTopic, &str, &str)] = &[
         SkillTopic::BoundaryAudit,
         "boundary-audit",
         include_str!("../assets/skills/boundary-audit/SKILL.md"),
+    ),
+    (
+        SkillTopic::RepoScan,
+        "repo-scan",
+        include_str!("../assets/skills/repo-scan/SKILL.md"),
     ),
 ];
 
@@ -188,6 +203,54 @@ fn skill_output(
 /// Return the skill's title (its first `# ` heading), or an empty string.
 fn skill_summary(contents: &str) -> &str {
     contents.lines().find_map(|line| line.strip_prefix("# ")).unwrap_or("").trim()
+}
+
+fn install_skills(
+    topic: Option<SkillTopic>,
+    project: bool,
+    install_dir: Option<PathBuf>,
+) -> Result<String, String> {
+    let dest_root = if let Some(dir) = install_dir {
+        dir
+    } else if project {
+        env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?
+            .join(".agents")
+            .join("skills")
+    } else {
+        let home = env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set; pass --install-dir <DIR>".to_owned())?;
+        PathBuf::from(home).join(".agents").join("skills")
+    };
+
+    let targets: Vec<(&str, &str)> = match topic {
+        None | Some(SkillTopic::List) => SKILLS
+            .iter()
+            .map(|(_, name, body)| (*name, *body))
+            .collect(),
+        Some(t) => SKILLS
+            .iter()
+            .filter(|(st, _, _)| *st == t)
+            .map(|(_, name, body)| (*name, *body))
+            .collect(),
+    };
+
+    let mut out = String::new();
+    for (name, body) in targets {
+        let folder = if name == "cargo-anneal" {
+            "cargo-anneal".to_owned()
+        } else {
+            format!("anneal-{name}")
+        };
+        let skill_dir = dest_root.join(&folder);
+        std::fs::create_dir_all(&skill_dir)
+            .map_err(|e| format!("cannot create {}: {e}", skill_dir.display()))?;
+        let dst = skill_dir.join("SKILL.md");
+        std::fs::write(&dst, body)
+            .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+        out.push_str(&format!("Installed {name} -> {}\n", dst.display()));
+    }
+    Ok(out)
 }
 
 enum Action {
@@ -312,12 +375,27 @@ fn dispatch(
         Some(Command::Init(args)) => init::run(args)
             .map(|output| Action::Print { output, color, quiet, verbose })
             .map_err(|error| Failure::Operation { error, color }),
-        Some(Command::Skill { topic, example, profile }) => Ok(Action::Print {
-            output: skill_output(topic, example, profile),
-            color,
-            quiet,
-            verbose,
-        }),
+        Some(Command::Skill {
+            topic,
+            example,
+            profile,
+            install,
+            project,
+            install_dir,
+        }) => {
+            if install {
+                install_skills(topic, project, install_dir)
+                    .map(|output| Action::Print { output, color, quiet, verbose })
+                    .map_err(|error| Failure::Operation { error, color })
+            } else {
+                Ok(Action::Print {
+                    output: skill_output(topic, example, profile),
+                    color,
+                    quiet,
+                    verbose,
+                })
+            }
+        }
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
@@ -341,12 +419,27 @@ fn dispatch(cli: Cli) -> Result<Action, Failure> {
         Some(Command::Init(args)) => init::run(args)
             .map(|output| Action::Print { output, color, quiet, verbose })
             .map_err(|error| Failure::Operation { error, color }),
-        Some(Command::Skill { topic, example, profile }) => Ok(Action::Print {
-            output: skill_output(topic, example, profile),
-            color,
-            quiet,
-            verbose,
-        }),
+        Some(Command::Skill {
+            topic,
+            example,
+            profile,
+            install,
+            project,
+            install_dir,
+        }) => {
+            if install {
+                install_skills(topic, project, install_dir)
+                    .map(|output| Action::Print { output, color, quiet, verbose })
+                    .map_err(|error| Failure::Operation { error, color })
+            } else {
+                Ok(Action::Print {
+                    output: skill_output(topic, example, profile),
+                    color,
+                    quiet,
+                    verbose,
+                })
+            }
+        }
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
@@ -919,18 +1012,42 @@ mod tests {
             print(&["boundary-audit"]),
             include_str!("../assets/skills/boundary-audit/SKILL.md")
         );
+        assert_eq!(
+            print(&["repo-scan"]),
+            include_str!("../assets/skills/repo-scan/SKILL.md")
+        );
         assert!(cargo_anneal.contains("cargo anneal skill spec-authoring"));
         assert!(cargo_anneal.contains("cargo anneal skill proof-scaling"));
         assert!(cargo_anneal.contains("cargo anneal skill boundary-audit"));
 
         let list = print(&["list"]);
-        for name in ["cargo-anneal", "spec-authoring", "proof-scaling", "boundary-audit"] {
+        for name in [
+            "cargo-anneal",
+            "spec-authoring",
+            "proof-scaling",
+            "boundary-audit",
+            "repo-scan",
+        ] {
             assert!(list.lines().any(|l| l.trim_start().starts_with(name)), "{list}");
         }
         assert!(list.contains("Author and audit Anneal specifications"), "{list}");
         assert!(
             list.contains("Audit the boundary between an Anneal proof and the shipped crate"),
             "{list}"
+        );
+
+        // Verify `--install --install-dir <DIR>` writes all bundled SKILL.md files.
+        let tmp_install = tempfile::tempdir().unwrap();
+        let dest = tmp_install.path().to_string_lossy().into_owned();
+        let installed = print(&["--install", "--install-dir", &dest]);
+        assert!(installed.contains("anneal-repo-scan/SKILL.md"), "{installed}");
+        assert_eq!(
+            std::fs::read_to_string(tmp_install.path().join("anneal-repo-scan/SKILL.md")).unwrap(),
+            include_str!("../assets/skills/repo-scan/SKILL.md")
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp_install.path().join("cargo-anneal/SKILL.md")).unwrap(),
+            cargo_anneal
         );
 
         for bad in [

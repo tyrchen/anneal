@@ -15,11 +15,14 @@ use serde::Serialize;
 
 use super::{
     ai_prove::{AiProofOutcome, AiProveSummary},
+    caller_obligations::{CallerObligationSummary, CallerObligationVerdict},
+    concurrency::ConcurrencyProtocolSummary,
     float_audit::{FloatAuditSummary, FloatFindingKind},
     isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
+    loop_invariants::{LoopInvariantSummary, LoopInvariantVerdict},
     prove::{FunctionVerdict, VerifiedFunctionReport},
     state_machine::{StateInvariantVerdict, StateMachineSummary},
-    v2_prove::V2AutoSummary,
+    v2_prove::{UnsafeMemoryVerdict, V2AutoSummary},
 };
 
 /// Auxiliary scan metrics aggregated into [`ScanSummary`].
@@ -38,6 +41,9 @@ pub struct ScanExtraMetrics {
     pub diff_affected_functions: usize,
     pub float_audit: FloatAuditSummary,
     pub state_machine_invariants: StateMachineSummary,
+    pub caller_obligations: CallerObligationSummary,
+    pub loop_invariants: LoopInvariantSummary,
+    pub concurrency_protocol: ConcurrencyProtocolSummary,
     pub critical_logic_functions: usize,
     pub pure_glue_io_functions: usize,
     pub critical_isolated_functions: usize,
@@ -96,6 +102,16 @@ pub struct ScanSummary {
     pub assume_guarantee_summaries: usize,
     pub state_invariants_proven: usize,
     pub state_invariants_violated: usize,
+    pub caller_obligations_proven: usize,
+    pub caller_obligations_violated: usize,
+    pub loop_invariants_proven: usize,
+    pub loop_invariants_refuted: usize,
+    pub sync_locks_across_await: usize,
+    pub lock_order_cycles: usize,
+    pub transitions_proved: usize,
+    pub illegal_transitions: usize,
+    pub unsafe_ops_proved: usize,
+    pub unsafe_ops_refuted: usize,
     pub v2_scaffolds_emitted: usize,
     pub v2_capture_ready: usize,
     pub v2_verified_count: usize,
@@ -126,6 +142,9 @@ pub struct RepoScanReport {
     pub excluded_functions: Vec<ExcludedFunction>,
     pub float_audit: FloatAuditSummary,
     pub state_machine_invariants: StateMachineSummary,
+    pub caller_obligations: CallerObligationSummary,
+    pub loop_invariants: LoopInvariantSummary,
+    pub concurrency_protocol: ConcurrencyProtocolSummary,
     pub v2_auto_proofs: V2AutoSummary,
     pub ai_prove: AiProveSummary,
 }
@@ -309,6 +328,16 @@ pub fn build_report(
         assume_guarantee_summaries: extra.assume_guarantee_summaries,
         state_invariants_proven: extra.state_machine_invariants.proven_inductive,
         state_invariants_violated: extra.state_machine_invariants.violated,
+        caller_obligations_proven: extra.caller_obligations.proven,
+        caller_obligations_violated: extra.caller_obligations.violated,
+        loop_invariants_proven: extra.loop_invariants.proven_inductive,
+        loop_invariants_refuted: extra.loop_invariants.refuted,
+        sync_locks_across_await: extra.concurrency_protocol.sync_locks_across_await.len(),
+        lock_order_cycles: extra.concurrency_protocol.lock_order_cycles.len(),
+        transitions_proved: extra.concurrency_protocol.transitions_proved,
+        illegal_transitions: extra.concurrency_protocol.illegal_transitions.len(),
+        unsafe_ops_proved: extra.v2_auto_proofs.unsafe_ops_proved,
+        unsafe_ops_refuted: extra.v2_auto_proofs.unsafe_ops_refuted,
         v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
         v2_capture_ready: extra.v2_capture_ready,
         v2_verified_count: extra.v2_auto_proofs.verified_count,
@@ -325,7 +354,7 @@ pub fn build_report(
     };
 
     RepoScanReport {
-        schema_version: 4,
+        schema_version: 5,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -336,6 +365,9 @@ pub fn build_report(
         excluded_functions: excluded,
         float_audit: extra.float_audit,
         state_machine_invariants: extra.state_machine_invariants,
+        caller_obligations: extra.caller_obligations,
+        loop_invariants: extra.loop_invariants,
+        concurrency_protocol: extra.concurrency_protocol,
         v2_auto_proofs: extra.v2_auto_proofs,
         ai_prove: extra.ai_prove,
     }
@@ -345,9 +377,23 @@ pub fn build_report(
 pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
     let s = &report.summary;
     let mut out = String::new();
-    let badge = if s.refuted_bugs > 0 || s.state_invariants_violated > 0 {
+    let has_any_bug = s.refuted_bugs > 0
+        || s.state_invariants_violated > 0
+        || s.caller_obligations_violated > 0
+        || s.loop_invariants_refuted > 0
+        || s.sync_locks_across_await > 0
+        || s.lock_order_cycles > 0
+        || s.illegal_transitions > 0
+        || s.unsafe_ops_refuted > 0;
+    let has_any_proof = s.lean_verified_total > 0
+        || s.v2_verified_count > 0
+        || s.caller_obligations_proven > 0
+        || s.loop_invariants_proven > 0
+        || s.transitions_proved > 0
+        || s.unsafe_ops_proved > 0;
+    let badge = if has_any_bug {
         "[BUGS FOUND]"
-    } else if s.lean_verified_total > 0 || s.v2_verified_count > 0 {
+    } else if has_any_proof {
         "[VERIFIED]"
     } else {
         "[NO VERIFIED UNITS]"
@@ -619,11 +665,11 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         }
     }
 
-    if !report.v2_auto_proofs.verified.is_empty() {
+    if !report.v2_auto_proofs.verified.is_empty() || report.v2_auto_proofs.unsafe_ops_checked > 0 {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "PROFILE V2 AUTOMATED PROOFS (SpecsV2 + con-ron Receipt v3):"
+            "PROFILE V2 & UNSAFE/FFI MEMORY-SAFETY PROOFS (SpecsV2 + Lean 4 bv_decide):"
         );
         for v2 in &report.v2_auto_proofs.verified {
             let decls = v2
@@ -634,6 +680,197 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 out,
                 "  [V2-OK] {}:{} `{}` ({:?}, {decls})",
                 v2.rel_path, v2.line, v2.qual_name, v2.pattern
+            );
+        }
+        if report.v2_auto_proofs.unsafe_ops_checked > 0 {
+            let _ = writeln!(
+                out,
+                "  Checked {} unsafe/FFI op(s): {} PROVED SAFE, {} UB RISK REFUTED",
+                report.v2_auto_proofs.unsafe_ops_checked,
+                report.v2_auto_proofs.unsafe_ops_proved,
+                report.v2_auto_proofs.unsafe_ops_refuted
+            );
+            for u in &report.v2_auto_proofs.unsafe_checks {
+                match u.verdict {
+                    UnsafeMemoryVerdict::UbRiskRefuted => {
+                        let ce = u
+                            .counterexample
+                            .as_ref()
+                            .map(|c| format!(" [witness: ({})]", c.args))
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            out,
+                            "  [UNSAFE-UB] {}:{} `{}` — {}{ce}",
+                            u.rel_path, u.line, u.qual_name, u.obligation
+                        );
+                    }
+                    UnsafeMemoryVerdict::ProvedSafe if verbose => {
+                        let _ = writeln!(
+                            out,
+                            "  [UNSAFE-OK] {}:{} `{}` — {}",
+                            u.rel_path, u.line, u.qual_name, u.obligation
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if report.caller_obligations.call_sites_checked > 0 {
+        let co = &report.caller_obligations;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "CALLER-SIDE @anneal:requires OBLIGATION PROOFS (Lean 4 bv_decide):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} call site(s) across {} contracted callee(s): {} PROVED, {} VIOLATED, {} inconclusive",
+            co.call_sites_checked,
+            co.callees_with_requires,
+            co.proven,
+            co.violated,
+            co.inconclusive
+        );
+        for r in &co.results {
+            match r.verdict {
+                CallerObligationVerdict::Violated => {
+                    let ce = r
+                        .counterexample
+                        .as_ref()
+                        .map(|c| format!(" [witness: ({})]", c.args))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  [CALLER-VIOLATION] {}:{} `{}` -> `{}` requires `{}` (arg-subst: `{}`){ce}",
+                        r.rel_path,
+                        r.line,
+                        r.caller_qual_name,
+                        r.callee_qual_name,
+                        r.callee_requires,
+                        r.substituted_expr
+                    );
+                }
+                CallerObligationVerdict::Proven if verbose => {
+                    let _ = writeln!(
+                        out,
+                        "  [CALLER-OK] {}:{} `{}` -> `{}` satisfies `{}`",
+                        r.rel_path,
+                        r.line,
+                        r.caller_qual_name,
+                        r.callee_qual_name,
+                        r.callee_requires
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if report.loop_invariants.loops_checked > 0 {
+        let li = &report.loop_invariants;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "UNBOUNDED LOOP-INVARIANT INDUCTION PROOFS (Lean 4 bv_decide Base+Step+Exit):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} loop(s): {} PROVED INDUCTIVE ({} auto-synthesized), {} REFUTED, {} inconclusive",
+            li.loops_checked,
+            li.proven_inductive,
+            li.synthesized_proven,
+            li.refuted,
+            li.inconclusive
+        );
+        for r in &li.results {
+            match r.verdict {
+                LoopInvariantVerdict::Refuted => {
+                    let stage = r.failure_stage.as_deref().unwrap_or("induction");
+                    let ce = r
+                        .counterexample
+                        .as_ref()
+                        .map(|c| format!(" [witness: ({})]", c.args))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  [LOOP-REFUTED] {}:{} `{}` ({stage}) inv `{}`{ce}",
+                        r.rel_path, r.line, r.qual_name, r.invariant
+                    );
+                }
+                LoopInvariantVerdict::ProvenInductive => {
+                    let synth = if r.synthesized { " [auto-synthesized]" } else { "" };
+                    let post = if r.postcond_proved { " + @anneal:ensures" } else { "" };
+                    let _ = writeln!(
+                        out,
+                        "  [LOOP-PROVED] {}:{} `{}` inv `{}` (arbitrary N, overflow-free{post}){synth}",
+                        r.rel_path, r.line, r.qual_name, r.invariant
+                    );
+                }
+                LoopInvariantVerdict::Inconclusive if verbose => {
+                    let _ = writeln!(
+                        out,
+                        "  [LOOP-INCONCLUSIVE] {}:{} `{}` inv `{}`",
+                        r.rel_path, r.line, r.qual_name, r.invariant
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cp = &report.concurrency_protocol;
+    if cp.total_violations() > 0 || cp.transitions_checked > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "CONCURRENCY & STATE-TRANSITION PROTOCOL AUDIT:"
+        );
+        let _ = writeln!(
+            out,
+            "  Async fns scanned: {} | Lock edges: {} | Sync-locks-across-await: {} | Lock-order cycles: {} | Transitions: {}/{} proved ({} illegal)",
+            cp.async_fns_scanned,
+            cp.lock_edges_observed,
+            cp.sync_locks_across_await.len(),
+            cp.lock_order_cycles.len(),
+            cp.transitions_proved,
+            cp.transitions_checked,
+            cp.illegal_transitions.len()
+        );
+        for sa in &cp.sync_locks_across_await {
+            let _ = writeln!(
+                out,
+                "  [SYNC-LOCK-AWAIT] {}:{} `{}` holds sync lock `{}` (guard `{}`) across `.await` at line {}",
+                sa.rel_path, sa.line, sa.qual_name, sa.lock_name, sa.guard_var, sa.await_line
+            );
+        }
+        for cyc in &cp.lock_order_cycles {
+            let chain = cyc.locks.join(" -> ");
+            let locs: Vec<String> = cyc
+                .edges
+                .iter()
+                .map(|e| format!("{}:{} `{}`", e.rel_path, e.line, e.qual_name))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  [LOCK-DEADLOCK-CYCLE] {} -> {} (via {})",
+                chain,
+                cyc.locks.first().map(String::as_str).unwrap_or(""),
+                locs.join(" ; ")
+            );
+        }
+        for tr in &cp.illegal_transitions {
+            let _ = writeln!(
+                out,
+                "  [ILLEGAL-TRANSITION] {}:{} `{}` sets `self.{} = {}::{}` from disallowed state(s): [{}]",
+                tr.rel_path,
+                tr.line,
+                tr.method_qual_name,
+                tr.field_name,
+                tr.enum_name,
+                tr.to_state,
+                tr.illegal_from_states.join(", ")
             );
         }
     }

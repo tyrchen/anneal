@@ -31,8 +31,8 @@ use super::{
     contracts::{ContractBook, ResolvedFunctionContracts},
     discovery::{
         AdtEnumInfo, DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum,
-        RepoTypeIndex, ScalarTy, StructFieldMap, parse_nonzero_scalar_type, parse_scalar_type,
-        parse_slice_elem_scalar_type,
+        RepoTypeIndex, ScalarTy, StructFieldMap, parse_eco_scalar_type, parse_nonzero_scalar_type,
+        parse_scalar_type, parse_slice_elem_scalar_type, unwrap_transparent_wrapper,
     },
     summaries::FunctionSummaryBook,
 };
@@ -351,24 +351,54 @@ impl<'a> ResolvedContext<'a> {
     }
 
     pub(super) fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
-        parse_scalar_type(ty, &self.file_ctx.unit_enums)
-            .or_else(|| parse_scalar_type(ty, &self.repo_idx.unit_enums))
+        let base = unwrap_transparent_wrapper(ty);
+        if let Some(s) = parse_scalar_type(base, &self.file_ctx.unit_enums)
+            .or_else(|| parse_scalar_type(base, &self.repo_idx.unit_enums))
+        {
+            return Some(s);
+        }
+        if let syn::Type::Path(tp) = base
+            && tp.qself.is_none()
+            && let Some(seg) = tp.path.segments.last()
+            && matches!(seg.arguments, syn::PathArguments::None)
+        {
+            let ident = seg.ident.to_string();
+            if let Some(&s) = self
+                .file_ctx
+                .type_aliases
+                .get(&ident)
+                .or_else(|| self.repo_idx.type_aliases.get(&ident))
+                .or_else(|| self.file_ctx.newtype_scalars.get(&ident))
+                .or_else(|| self.repo_idx.newtype_scalars.get(&ident))
+            {
+                return Some(s);
+            }
+        }
+        parse_eco_scalar_type(base)
+    }
+
+    pub(super) fn is_nonzero_newtype(&self, ty: &syn::Type) -> bool {
+        let base = unwrap_transparent_wrapper(ty);
+        if let syn::Type::Path(tp) = base
+            && tp.qself.is_none()
+            && let Some(seg) = tp.path.segments.last()
+            && matches!(seg.arguments, syn::PathArguments::None)
+        {
+            let ident = seg.ident.to_string();
+            return self.file_ctx.newtype_nonzeros.contains(&ident)
+                || self.repo_idx.newtype_nonzeros.contains(&ident);
+        }
+        false
     }
 
     pub(super) fn parse_scalar_or_ref(&self, ty: &syn::Type) -> Option<(ScalarTy, bool, bool)> {
-        if let Some(s) = self.parse_scalar(ty) {
-            return Some((s, false, false));
+        let ref_mut = matches!(ty, syn::Type::Reference(r) if r.mutability.is_some());
+        let base = unwrap_transparent_wrapper(ty);
+        if let Some(nz) = parse_nonzero_scalar_type(base) {
+            return Some((nz, ref_mut, true));
         }
-        if let Some(nz) = parse_nonzero_scalar_type(ty) {
-            return Some((nz, false, true));
-        }
-        if let syn::Type::Reference(r) = ty {
-            if let Some(s) = self.parse_scalar(&r.elem) {
-                return Some((s, r.mutability.is_some(), false));
-            }
-            if let Some(nz) = parse_nonzero_scalar_type(&r.elem) {
-                return Some((nz, r.mutability.is_some(), true));
-            }
+        if let Some(s) = self.parse_scalar(base) {
+            return Some((s, ref_mut, self.is_nonzero_newtype(base)));
         }
         None
     }
@@ -520,9 +550,11 @@ pub(super) fn extract_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> 
     }
 }
 
-/// Extract base type ident from a parameter type (`&TextConfig` -> `Some("TextConfig")`).
+/// Extract base type ident from a parameter type (`&TextConfig`, `Arc<AppState>`,
+/// `State<AppConfig>`, `Json<CreateReq>` -> `Some("TextConfig")` / `Some("AppState")`).
 pub(super) fn param_struct_ident(ty: &syn::Type) -> Option<String> {
-    match ty {
+    let base = unwrap_transparent_wrapper(ty);
+    match base {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             let seg = tp.path.segments.last()?;
             Some(seg.ident.to_string())

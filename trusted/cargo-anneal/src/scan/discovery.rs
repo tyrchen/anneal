@@ -220,11 +220,20 @@ pub struct FileContext {
     pub structs: BTreeMap<String, StructFieldMap>,
     /// Inherent scalar-returning methods `(TypeName, method_name) -> ScalarTy`.
     pub method_returns: BTreeMap<(String, String), ScalarTy>,
+    /// File-local scalar type aliases (`type Timestamp = i64;`).
+    pub type_aliases: BTreeMap<String, ScalarTy>,
+    /// Single-field scalar tuple newtypes (`struct UserId(u64);`).
+    pub newtype_scalars: BTreeMap<String, ScalarTy>,
+    /// Newtypes wrapping `NonZero*` types (automatically `!= 0`).
+    pub newtype_nonzeros: BTreeSet<String>,
+    /// Enum state-machine transition specs (`/// @anneal:transitions A -> B | C`).
+    pub enum_transitions: BTreeMap<String, Vec<String>>,
 }
 
 /// Workspace-wide resolved type & constant index across all user crates so
-/// cross-file unit enums, data-carrying enum ADTs, struct scalar fields, and
-/// inherent scalar methods resolve seamlessly during dependency isolation.
+/// cross-file/cross-crate unit enums, data-carrying enum ADTs, struct scalar
+/// fields, type aliases, scalar newtypes, and inherent scalar methods resolve
+/// seamlessly during dependency isolation.
 #[derive(Clone, Debug, Default)]
 pub struct RepoTypeIndex {
     pub unit_enums: BTreeMap<String, PureUnitEnum>,
@@ -235,6 +244,14 @@ pub struct RepoTypeIndex {
     /// for projecting `.await` / `.await?` bindings cleanly.
     pub unwrapped_returns: BTreeMap<(Option<String>, String), UnwrappedRetTy>,
     pub crate_consts: BTreeMap<String, Vec<PureConst>>,
+    /// Workspace-wide scalar type aliases across all crates.
+    pub type_aliases: BTreeMap<String, ScalarTy>,
+    /// Workspace-wide single-field scalar newtypes across all crates.
+    pub newtype_scalars: BTreeMap<String, ScalarTy>,
+    /// Workspace-wide `NonZero*` newtypes (automatically `!= 0`).
+    pub newtype_nonzeros: BTreeSet<String>,
+    /// Workspace-wide enum transition specs (`/// @anneal:transitions ...`).
+    pub enum_transitions: BTreeMap<String, Vec<String>>,
 }
 
 /// A single production function or inherent method discovered in a user crate.
@@ -261,6 +278,9 @@ pub struct DiscoveredFunction {
     pub doc_requires: Vec<String>,
     /// Explicit `/// @anneal:ensures <expr>` doc-comment postconditions.
     pub doc_ensures: Vec<String>,
+    /// Explicit `/// @anneal:loop_invariant <expr>` or inline `// @anneal:loop_invariant <expr>`
+    /// loop invariants attached to this function.
+    pub doc_loop_invariants: Vec<String>,
     pub sig: syn::Signature,
     pub block: syn::Block,
 }
@@ -350,8 +370,8 @@ pub fn discover_repo(
 fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
     let mut index = RepoTypeIndex::default();
 
-    // Pass 1: collect all unit enums and data-carrying enum ADTs across all
-    // files so cross-file enum fields and match arms resolve cleanly.
+    // Pass 1: collect all unit enums, data-carrying enum ADTs, scalar type
+    // aliases, scalar newtypes, and enum transition specs across ALL crates.
     for f in files.iter() {
         for (k, v) in &f.context.unit_enums {
             index.unit_enums.entry(k.clone()).or_insert_with(|| v.clone());
@@ -359,17 +379,47 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
         for (k, v) in &f.context.adt_enums {
             index.adt_enums.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        for (k, v) in &f.context.type_aliases {
+            index.type_aliases.entry(k.clone()).or_insert(*v);
+        }
+        for (k, v) in &f.context.newtype_scalars {
+            index.newtype_scalars.entry(k.clone()).or_insert(*v);
+        }
+        index
+            .newtype_nonzeros
+            .extend(f.context.newtype_nonzeros.iter().cloned());
+        for (k, specs) in &f.context.enum_transitions {
+            let entry = index.enum_transitions.entry(k.clone()).or_default();
+            for sp in specs {
+                if !entry.contains(sp) {
+                    entry.push(sp.clone());
+                }
+            }
+        }
         let crate_c = index.crate_consts.entry(f.crate_name.clone()).or_default();
         crate_c.extend(f.context.consts.iter().cloned());
     }
 
-    // Pass 2: upgrade struct scalar fields referencing cross-file unit enums,
-    // collect all structs, and record inherent scalar-returning methods.
+    // Pass 2: upgrade struct scalar fields referencing cross-file/cross-crate
+    // unit enums, type aliases, scalar newtypes, and eco scalar types; collect
+    // all structs; and record inherent scalar-returning methods.
     for f in files.iter_mut() {
         for s in f.context.structs.values_mut() {
             for (fname, raw_ty) in &s.field_type_names {
-                if !s.scalar_fields.contains_key(fname) && index.unit_enums.contains_key(raw_ty) {
+                if s.scalar_fields.contains_key(fname) {
+                    continue;
+                }
+                if index.unit_enums.contains_key(raw_ty) {
                     s.scalar_fields.insert(fname.clone(), ScalarTy::U32);
+                } else if let Some(&st) = index.type_aliases.get(raw_ty) {
+                    s.scalar_fields.insert(fname.clone(), st);
+                } else if let Some(&st) = index.newtype_scalars.get(raw_ty) {
+                    s.scalar_fields.insert(fname.clone(), st);
+                    if index.newtype_nonzeros.contains(raw_ty) {
+                        s.nonzero_fields.insert(fname.clone(), st);
+                    }
+                } else if let Some(st) = eco_scalar_ident(raw_ty) {
+                    s.scalar_fields.insert(fname.clone(), st);
                 }
             }
         }
@@ -794,22 +844,107 @@ pub fn parse_nonzero_scalar_type(ty: &syn::Type) -> Option<ScalarTy> {
     }
 }
 
-/// Extract the scalar element type of `&[T]`, `&mut [T]`, `Vec<T>`, or `[T; N]`.
+/// Unwrap transparent smart-pointer, guard, reference, and web-extractor
+/// wrappers (`&T`, `&mut T`, `Arc<T>`, `Box<T>`, `Rc<T>`, `Cow<'_, T>`,
+/// `State<T>`, `Json<T>`, `Path<T>`, `Query<T>`, `Extension<T>`, `Form<T>`,
+/// `MutexGuard<'_, T>`, `RwLockReadGuard<'_, T>`, `RwLockWriteGuard<'_, T>`,
+/// `Cell<T>`, `RefCell<T>`, `Pin<T>`, `ManuallyDrop<T>`).
+pub fn unwrap_transparent_wrapper(ty: &syn::Type) -> &syn::Type {
+    match ty {
+        syn::Type::Reference(r) => unwrap_transparent_wrapper(&r.elem),
+        syn::Type::Group(g) => unwrap_transparent_wrapper(&g.elem),
+        syn::Type::Paren(p) => unwrap_transparent_wrapper(&p.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            if let Some(seg) = tp.path.segments.last()
+                && matches!(
+                    seg.ident.to_string().as_str(),
+                    "Arc"
+                        | "Rc"
+                        | "Box"
+                        | "Cow"
+                        | "Pin"
+                        | "ManuallyDrop"
+                        | "Cell"
+                        | "RefCell"
+                        | "MutexGuard"
+                        | "RwLockReadGuard"
+                        | "RwLockWriteGuard"
+                        | "OwnedMutexGuard"
+                        | "State"
+                        | "Json"
+                        | "Path"
+                        | "Query"
+                        | "Extension"
+                        | "Form"
+                )
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(inner) = ab.args.iter().find_map(|arg| match arg {
+                    syn::GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                })
+            {
+                return unwrap_transparent_wrapper(inner);
+            }
+            ty
+        }
+        _ => ty,
+    }
+}
+
+/// Map well-known ecosystem value types to their underlying scalar domain.
+pub fn eco_scalar_ident(ident: &str) -> Option<ScalarTy> {
+    match ident {
+        "DateTime" | "NaiveDateTime" | "NaiveDate" => Some(ScalarTy::I64),
+        "SystemTime" | "Instant" => Some(ScalarTy::U64),
+        "Decimal" => Some(ScalarTy::I128),
+        "Uuid" => Some(ScalarTy::U128),
+        _ => None,
+    }
+}
+
+/// Parse well-known ecosystem value types (`chrono::DateTime<...>`,
+/// `std::time::SystemTime`, `Instant`, `rust_decimal::Decimal`, `uuid::Uuid`)
+/// into their scalar projection.
+pub fn parse_eco_scalar_type(ty: &syn::Type) -> Option<ScalarTy> {
+    let base = unwrap_transparent_wrapper(ty);
+    let syn::Type::Path(tp) = base else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let ident = tp.path.segments.last()?.ident.to_string();
+    eco_scalar_ident(&ident)
+}
+
+/// Extract the scalar element type of `&[T]`, `&mut [T]`, `Vec<T>`, `VecDeque<T>`,
+/// `SmallVec<[T; N]>`, `Arc<[T]>`, `Box<[T]>`, `[T; N]`, or `bytes::Bytes`/`BytesMut` (`u8`).
 pub fn parse_slice_elem_scalar_type(
     ty: &syn::Type,
     unit_enums: &BTreeMap<String, PureUnitEnum>,
 ) -> Option<ScalarTy> {
-    match ty {
+    let base = unwrap_transparent_wrapper(ty);
+    match base {
         syn::Type::Reference(r) => parse_slice_elem_scalar_type(&r.elem, unit_enums),
         syn::Type::Slice(s) => parse_scalar_type(&s.elem, unit_enums),
         syn::Type::Array(a) => parse_scalar_type(&a.elem, unit_enums),
         syn::Type::Path(tp) if tp.qself.is_none() => {
             let seg = tp.path.segments.last()?;
-            if seg.ident == "Vec"
+            let ident = seg.ident.to_string();
+            if matches!(ident.as_str(), "Bytes" | "BytesMut") {
+                return Some(ScalarTy::U8);
+            }
+            if matches!(ident.as_str(), "Vec" | "VecDeque")
                 && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
                 && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
             {
                 return parse_scalar_type(inner, unit_enums);
+            }
+            if ident == "SmallVec"
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(syn::Type::Array(arr))) = ab.args.first()
+            {
+                return parse_scalar_type(&arr.elem, unit_enums);
             }
             None
         }
@@ -838,11 +973,19 @@ pub fn parse_slice_struct_type(ty: &syn::Type) -> Option<String> {
     }
 }
 
-/// Extract `(requires, ensures, invariants)` directives from `/// @anneal:...` doc comments.
-pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut requires = Vec::new();
-    let mut ensures = Vec::new();
-    let mut invariants = Vec::new();
+/// Parsed `@anneal:*` doc-comment directives from a Rust item.
+#[derive(Clone, Debug, Default)]
+pub struct DocContracts {
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub invariants: Vec<String>,
+    pub loop_invariants: Vec<String>,
+    pub transitions: Vec<String>,
+}
+
+/// Extract `@anneal:*` directives from `/// @anneal:...` doc comments.
+pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> DocContracts {
+    let mut out = DocContracts::default();
     for attr in attrs {
         if !attr.path().is_ident("doc") {
             continue;
@@ -862,22 +1005,55 @@ pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> (Vec<String>, Vec<Stri
             if let Some(rest) = t.strip_prefix("@anneal:requires") {
                 let expr = rest.trim().trim_start_matches(':').trim();
                 if !expr.is_empty() {
-                    requires.push(expr.to_owned());
+                    out.requires.push(expr.to_owned());
                 }
             } else if let Some(rest) = t.strip_prefix("@anneal:ensures") {
                 let expr = rest.trim().trim_start_matches(':').trim();
                 if !expr.is_empty() {
-                    ensures.push(expr.to_owned());
+                    out.ensures.push(expr.to_owned());
                 }
             } else if let Some(rest) = t.strip_prefix("@anneal:invariant") {
                 let expr = rest.trim().trim_start_matches(':').trim();
                 if !expr.is_empty() {
-                    invariants.push(expr.to_owned());
+                    out.invariants.push(expr.to_owned());
+                }
+            } else if let Some(rest) = t.strip_prefix("@anneal:loop_invariant") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    out.loop_invariants.push(expr.to_owned());
+                }
+            } else if let Some(rest) = t.strip_prefix("@anneal:transitions") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    out.transitions.push(expr.to_owned());
                 }
             }
         }
     }
-    (requires, ensures, invariants)
+    out
+}
+
+/// Scan raw source lines for inline `// @anneal:loop_invariant <expr>` comments
+/// (Rust does not allow `///` doc comments directly on `while`/`for` statements).
+fn collect_inline_loop_invariants(source: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(comment) = trimmed.strip_prefix("//") {
+            // Skip `///` doc comments (already collected by `extract_doc_contracts`).
+            if comment.starts_with('/') {
+                continue;
+            }
+            let body = comment.trim();
+            if let Some(rest) = body.strip_prefix("@anneal:loop_invariant") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    out.push((idx + 1, expr.to_owned()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extract a simple scalar type from a `syn::Type`, resolving unit enums to `u32`.
@@ -933,9 +1109,10 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
         }
     };
 
+    let inline_loop_invs = collect_inline_loop_invariants(&source);
     let mut context = FileContext::default();
     let mut functions = Vec::new();
-    // Pass 1: collect enums, structs, and constants so Pass 2 knows all pure types.
+    // Pass 1: collect enums, structs, type aliases, and constants so Pass 2 knows all pure types.
     collect_context_items(&file.items, &mut context);
     // Pass 2: collect all production functions and inherent methods.
     collect_functions(
@@ -944,6 +1121,7 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
         rel_path,
         &file.items,
         "",
+        &inline_loop_invs,
         &mut functions,
     );
 
@@ -962,15 +1140,30 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
     for item in items {
         match item {
             syn::Item::Enum(e) if !has_cfg_test_attr(&e.attrs) && e.generics.params.is_empty() => {
+                let dc = extract_doc_contracts(&e.attrs);
+                let name = e.ident.to_string();
+                if !dc.transitions.is_empty() {
+                    ctx.enum_transitions
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(dc.transitions);
+                }
                 if !e.variants.is_empty()
                     && e.variants
                         .iter()
                         .all(|v| matches!(v.fields, syn::Fields::Unit))
                 {
-                    let name = e.ident.to_string();
                     let variants = e.variants.iter().map(|v| v.ident.to_string()).collect();
                     ctx.unit_enums
                         .insert(name.clone(), PureUnitEnum { name, variants });
+                }
+            }
+            syn::Item::Type(t) if !has_cfg_test_attr(&t.attrs) && t.generics.params.is_empty() => {
+                if let Some(st) = parse_scalar_type(&t.ty, &ctx.unit_enums)
+                    .or_else(|| parse_nonzero_scalar_type(&t.ty))
+                    .or_else(|| parse_eco_scalar_type(&t.ty))
+                {
+                    ctx.type_aliases.insert(t.ident.to_string(), st);
                 }
             }
             syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
@@ -1051,8 +1244,23 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
             }
             syn::Item::Struct(s) if !has_cfg_test_attr(&s.attrs) => {
                 let mut fields = StructFieldMap::default();
-                let (_, _, invs) = extract_doc_contracts(&s.attrs);
-                fields.doc_invariants = invs;
+                let dc = extract_doc_contracts(&s.attrs);
+                fields.doc_invariants = dc.invariants;
+                // Recognize single-field scalar tuple newtypes (`pub struct UserId(pub u64);`).
+                if s.generics.params.is_empty()
+                    && let syn::Fields::Unnamed(un) = &s.fields
+                    && un.unnamed.len() == 1
+                {
+                    let fty = &un.unnamed[0].ty;
+                    if let Some(nz_ty) = parse_nonzero_scalar_type(fty) {
+                        ctx.newtype_scalars.insert(s.ident.to_string(), nz_ty);
+                        ctx.newtype_nonzeros.insert(s.ident.to_string());
+                    } else if let Some(st) = parse_scalar_type(fty, &ctx.unit_enums)
+                        .or_else(|| parse_eco_scalar_type(fty))
+                    {
+                        ctx.newtype_scalars.insert(s.ident.to_string(), st);
+                    }
+                }
                 if let syn::Fields::Named(named) = &s.fields {
                     for f in &named.named {
                         if let Some(ident) = &f.ident {
@@ -1066,6 +1274,8 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                             } else if let Some(nz_ty) = parse_nonzero_scalar_type(&f.ty) {
                                 fields.scalar_fields.insert(fname.clone(), nz_ty);
                                 fields.nonzero_fields.insert(fname, nz_ty);
+                            } else if let Some(eco_ty) = parse_eco_scalar_type(&f.ty) {
+                                fields.scalar_fields.insert(fname, eco_ty);
                             } else if let Some(inner_ty) = parse_option_scalar_type(&f.ty, &ctx.unit_enums) {
                                 fields.option_scalar_fields.insert(fname, inner_ty);
                             } else if let Some(atomic_ty) = parse_atomic_scalar_type(&f.ty) {
@@ -1186,7 +1396,8 @@ fn parse_atomic_scalar_type(ty: &syn::Type) -> Option<ScalarTy> {
 }
 
 fn extract_base_type_ident(ty: &syn::Type) -> Option<String> {
-    match ty {
+    let base = unwrap_transparent_wrapper(ty);
+    match base {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             tp.path.segments.last().map(|s| s.ident.to_string())
         }
@@ -1218,8 +1429,18 @@ fn collect_functions(
     rel_path: &str,
     items: &[syn::Item],
     mod_prefix: &str,
+    inline_loop_invs: &[(usize, String)],
     out: &mut Vec<DiscoveredFunction>,
 ) {
+    let gather_inline_invs = |block: &syn::Block, start_line: usize| -> Vec<String> {
+        let end_line = block.brace_token.span.close().end().line;
+        inline_loop_invs
+            .iter()
+            .filter(|(ln, _)| *ln >= start_line && *ln <= end_line)
+            .map(|(_, expr)| expr.clone())
+            .collect()
+    };
+
     for item in items {
         match item {
             syn::Item::Fn(f) if !has_cfg_test_attr(&f.attrs) => {
@@ -1229,13 +1450,16 @@ fn collect_functions(
                 } else {
                     format!("{mod_prefix}::{bare}")
                 };
-                let (doc_requires, doc_ensures, _) = extract_doc_contracts(&f.attrs);
+                let start_line = f.sig.ident.span().start().line;
+                let mut dc = extract_doc_contracts(&f.attrs);
+                dc.loop_invariants
+                    .extend(gather_inline_invs(&f.block, start_line));
                 let risk_class = classify_function_risk(&f.sig, &f.block, f.sig.unsafety.is_some());
                 out.push(DiscoveredFunction {
                     crate_name: crate_name.to_owned(),
                     file_path: path.to_path_buf(),
                     rel_path: rel_path.to_owned(),
-                    line: f.sig.ident.span().start().line,
+                    line: start_line,
                     qual_name: qual,
                     bare_name: bare,
                     impl_type: None,
@@ -1245,8 +1469,9 @@ fn collect_functions(
                     is_unsafe: f.sig.unsafety.is_some(),
                     has_generics: has_non_lifetime_generics(&f.sig.generics),
                     risk_class,
-                    doc_requires,
-                    doc_ensures,
+                    doc_requires: dc.requires,
+                    doc_ensures: dc.ensures,
+                    doc_loop_invariants: dc.loop_invariants,
                     sig: f.sig.clone(),
                     block: (*f.block).clone(),
                 });
@@ -1273,13 +1498,16 @@ fn collect_functions(
                         } else {
                             format!("{mod_prefix}::{owner}::{bare}")
                         };
-                        let (doc_requires, doc_ensures, _) = extract_doc_contracts(&m.attrs);
+                        let start_line = m.sig.ident.span().start().line;
+                        let mut dc = extract_doc_contracts(&m.attrs);
+                        dc.loop_invariants
+                            .extend(gather_inline_invs(&m.block, start_line));
                         let risk_class = classify_function_risk(&m.sig, &m.block, m.sig.unsafety.is_some());
                         out.push(DiscoveredFunction {
                             crate_name: crate_name.to_owned(),
                             file_path: path.to_path_buf(),
                             rel_path: rel_path.to_owned(),
-                            line: m.sig.ident.span().start().line,
+                            line: start_line,
                             qual_name: qual,
                             bare_name: bare,
                             impl_type: type_name.clone(),
@@ -1290,8 +1518,9 @@ fn collect_functions(
                             has_generics: impl_has_generics
                                 || has_non_lifetime_generics(&m.sig.generics),
                             risk_class,
-                            doc_requires,
-                            doc_ensures,
+                            doc_requires: dc.requires,
+                            doc_ensures: dc.ensures,
+                            doc_loop_invariants: dc.loop_invariants,
                             sig: m.sig.clone(),
                             block: m.block.clone(),
                         });
@@ -1311,6 +1540,7 @@ fn collect_functions(
                         rel_path,
                         sub_items,
                         &next_prefix,
+                        inline_loop_invs,
                         out,
                     );
                 }

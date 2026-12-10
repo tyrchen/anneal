@@ -911,6 +911,20 @@ impl<'a> L4State<'a> {
                 None
             }
             Expr::Field(ef) => {
+                // Single-field scalar newtype `.0` projection (`user_id.0` -> `user_id`).
+                if let syn::Member::Unnamed(idx) = &ef.member
+                    && idx.index == 0
+                    && let Expr::Path(ep) = ef.base.as_ref()
+                    && ep.qself.is_none()
+                    && ep.path.segments.len() == 1
+                {
+                    let name = ep.path.segments[0].ident.to_string();
+                    if self.scalar_locals.contains_key(&name) {
+                        let id = safe_syn_ident(&name);
+                        let e: Expr = syn::parse_quote!(#id);
+                        return Some((e.clone(), e));
+                    }
+                }
                 // `Range<Scalar>` `.start` / `.end` field access!
                 if let syn::Member::Named(m_ident) = &ef.member
                     && matches!(m_ident.to_string().as_str(), "start" | "end")
@@ -1581,11 +1595,11 @@ impl<'a> L4State<'a> {
                     }
                 }
 
-                // 3b8. `Vec` bounds-sensitive mutation APIs: `remove(i)`, `swap_remove(i)`,
-                // `insert(i, _)`, `split_off(at)`, `drain(a..b)`.
+                // 3b8. `Vec` / `Bytes` bounds-sensitive mutation APIs: `remove(i)`, `swap_remove(i)`,
+                // `insert(i, _)`, `split_off(at)`, `split_to(at)`, `drain(a..b)`, `slice(a..b)`.
                 if matches!(
                     mname.as_str(),
-                    "remove" | "swap_remove" | "insert" | "split_off" | "drain"
+                    "remove" | "swap_remove" | "insert" | "split_off" | "split_to" | "drain" | "slice"
                 ) && let Some((skey, sdisp, elem_opt)) =
                     self.resolve_slice_receiver(&mc.receiver)
                 {
@@ -1620,7 +1634,7 @@ impl<'a> L4State<'a> {
                         ));
                     }
                     if ((mname == "insert" && mc.args.len() == 2)
-                        || (mname == "split_off" && mc.args.len() == 1))
+                        || (matches!(mname.as_str(), "split_off" | "split_to") && mc.args.len() == 1))
                         && let Some((lidx, pidx)) = self.slice_expr(&mc.args[0])
                     {
                         self.has_vec_mut_checks = true;
@@ -1635,7 +1649,7 @@ impl<'a> L4State<'a> {
                             }),
                         ));
                     }
-                    if mname == "drain"
+                    if matches!(mname.as_str(), "drain" | "slice")
                         && mc.args.len() == 1
                         && let Expr::Range(er) = &mc.args[0]
                     {
@@ -1660,6 +1674,29 @@ impl<'a> L4State<'a> {
                             }),
                         ));
                     }
+                }
+
+                // 3b8b. Eco-scalar methods (`DateTime::timestamp*`, `Uuid::as_u128`/`is_nil`, `Decimal::mantissa`).
+                if mc.args.is_empty()
+                    && matches!(
+                        mname.as_str(),
+                        "timestamp"
+                            | "timestamp_millis"
+                            | "timestamp_micros"
+                            | "as_u128"
+                            | "is_nil"
+                            | "mantissa"
+                    )
+                    && let Some((lr, pr)) = self.slice_expr(&mc.receiver)
+                {
+                    self.meaningful_ops += 1;
+                    if mname == "is_nil" {
+                        return Some((
+                            syn::parse_quote!(((#lr) == 0u128)),
+                            syn::parse_quote!(((#pr) == 0u128)),
+                        ));
+                    }
+                    return Some((lr, pr));
                 }
 
                 // 3b9. `slice.iter().filter(|x| cond).count()` 2-element symbolic expansion.
@@ -3848,8 +3885,17 @@ pub(super) fn try_isolate_l4(
                     }
                     continue;
                 }
+                // Support single-element tuple-struct extractor patterns such as
+                // `State(cfg): State<AppConfig>`, `Json(req): Json<OrderReq>`,
+                // `Path(id): Path<u64>`, `Query(q): Query<PageQuery>`, `UserId(raw): UserId`.
                 let (pname, is_mut) = match pt.pat.as_ref() {
                     Pat::Ident(pi) => (pi.ident.to_string(), pi.mutability.is_some()),
+                    Pat::TupleStruct(pts) if pts.elems.len() == 1 => {
+                        let Pat::Ident(pi) = &pts.elems[0] else {
+                            continue;
+                        };
+                        (pi.ident.to_string(), pi.mutability.is_some())
+                    }
                     _ => continue,
                 };
                 if let Some((ty, ref_mut, is_nonzero)) = rctx.parse_scalar_or_ref(&pt.ty) {
