@@ -16,13 +16,13 @@ use std::{
     process::Command,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::isolate::IsolatedFunction;
 
 /// Concrete overflow / division-by-zero / bounds counterexample discovered by
 /// running an isolated `-C overflow-checks=yes` boundary probe.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Counterexample {
     pub args: String,
     pub panic_message: String,

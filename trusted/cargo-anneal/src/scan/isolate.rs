@@ -19,7 +19,7 @@ use std::{
 };
 
 use quote::quote;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use syn::{
     Expr, Pat, ReturnType, Stmt,
     visit::{self, Visit},
@@ -27,16 +27,17 @@ use syn::{
 };
 
 use super::{
+    callgraph::{WorkspaceCallGraph, inline_pure_method_calls},
     contracts::{ContractBook, ResolvedFunctionContracts},
     discovery::{
-        DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum, RepoTypeIndex,
-        ScalarTy, StructFieldMap, parse_nonzero_scalar_type, parse_scalar_type,
+        AdtEnumInfo, DiscoveredFunction, FileContext, ParsedSourceFile, PureConst, PureUnitEnum,
+        RepoTypeIndex, ScalarTy, StructFieldMap, parse_nonzero_scalar_type, parse_scalar_type,
         parse_slice_elem_scalar_type,
     },
 };
 
 /// Degree of AST dependency isolation applied to produce a standalone slice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationTier {
     /// Exact pure scalar function copied verbatim (zero structural rewrites).
@@ -339,6 +340,13 @@ impl<'a> ResolvedContext<'a> {
             .structs
             .get(name)
             .or_else(|| self.repo_idx.structs.get(name))
+    }
+
+    pub(super) fn adt_enum(&self, name: &str) -> Option<&'a AdtEnumInfo> {
+        self.file_ctx
+            .adt_enums
+            .get(name)
+            .or_else(|| self.repo_idx.adt_enums.get(name))
     }
 
     pub(super) fn parse_scalar(&self, ty: &syn::Type) -> Option<ScalarTy> {
@@ -1123,19 +1131,9 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
                         }
                         return;
                     }
-                    // Same-file pure helper inlining (`align_up(...)` or `Self::foo(...)`).
-                    let helper_key = if segs.len() == 1 {
-                        Some(last.to_owned())
-                    } else if segs.len() == 2 && segs[0] == "Self" {
-                        self.impl_type.map(|t| format!("{t}::{last}"))
-                    } else if segs.len() == 2 {
-                        Some(format!("{}::{last}", segs[0]))
-                    } else {
-                        None
-                    };
-                    if let Some(hk) = helper_key
-                        && self.inlinable_helpers.contains_key(&hk)
-                    {
+                    // Same-file or cross-file pure helper inlining (`align_up(...)`, `Self::foo(...)`, `mod::helper(...)`).
+                    let helper_key = resolve_helper_key(&segs, self.impl_type, self.inlinable_helpers);
+                    if let Some(hk) = helper_key {
                         self.used_helpers.insert(hk);
                         self.saw_meaningful_scalar_work = true;
                         for arg in &call.args {
@@ -1711,7 +1709,7 @@ impl VisitMut for SliceRewriter<'_> {
             }
         }
 
-        // 5. Same-file pure helper AST inlining (`align_up(a, b)` -> `{ let val = a; let align = b; ... }`)
+        // 5. Same-file & cross-file pure helper AST inlining (`align_up(a, b)`, `mod::helper(a, b)`)
         if let Expr::Call(call) = expr
             && let Expr::Path(ep) = call.func.as_ref()
             && ep.qself.is_none()
@@ -1722,15 +1720,7 @@ impl VisitMut for SliceRewriter<'_> {
                 .iter()
                 .map(|s| s.ident.to_string())
                 .collect();
-            let helper_key = if segs.len() == 1 {
-                Some(segs[0].clone())
-            } else if segs.len() == 2 && segs[0] == "Self" {
-                self.impl_type.map(|t| format!("{t}::{}", segs[1]))
-            } else if segs.len() == 2 {
-                Some(format!("{}::{}", segs[0], segs[1]))
-            } else {
-                None
-            };
+            let helper_key = resolve_helper_key(&segs, self.impl_type, self.inlinable_helpers);
             if let Some(hk) = helper_key
                 && let Some(helper) = self.inlinable_helpers.get(&hk)
                 && helper.params.len() == call.args.len()
@@ -1835,7 +1825,9 @@ impl VisitMut for SliceRewriter<'_> {
 pub fn isolate_repo(
     files: &[ParsedSourceFile],
     repo_idx: &RepoTypeIndex,
+    call_graph: &WorkspaceCallGraph,
     contracts: &ContractBook,
+    diff_filter: Option<&BTreeSet<(String, String)>>,
     rustc_bin: &Path,
     target_triple: &str,
 ) -> IsolationOutcome {
@@ -1845,14 +1837,16 @@ pub fn isolate_repo(
 
     for file in files {
         if let Some(err) = &file.parse_error {
-            excluded.push(ExcludedFunction {
-                crate_name: file.crate_name.clone(),
-                rel_path: file.rel_path.clone(),
-                line: 1,
-                qual_name: "<file>".to_owned(),
-                reason: ExclusionReason::IsolationCompileFailed,
-                detail: err.clone(),
-            });
+            if diff_filter.is_none() {
+                excluded.push(ExcludedFunction {
+                    crate_name: file.crate_name.clone(),
+                    rel_path: file.rel_path.clone(),
+                    line: 1,
+                    qual_name: "<file>".to_owned(),
+                    reason: ExclusionReason::IsolationCompileFailed,
+                    detail: err.clone(),
+                });
+            }
             continue;
         }
 
@@ -1862,34 +1856,111 @@ pub fn isolate_repo(
             crate_name: &file.crate_name,
         };
 
-        // Pass 1: gather same-file pure scalar free functions & assoc fns eligible for AST inlining.
-        let inlinable_helpers = collect_inlinable_helpers(file, &rctx);
+        // Pass 1: merge workspace-wide cross-file pure helpers with same-file
+        // helpers (same-file definitions take precedence on name collisions).
+        let mut inlinable_helpers = call_graph.helpers.clone();
+        inlinable_helpers.extend(collect_inlinable_helpers(file, &rctx));
 
         // Pass 2: isolate every production function in this file (L0–L3, falling
         // back to L4 statement-level scalar slicing for side-effecting functions).
         let mut file_candidates: Vec<IsolatedFunction> = Vec::new();
-        for func in &file.functions {
-            match try_isolate_function(func, &rctx, &inlinable_helpers, contracts, next_id) {
-                Ok(iso) => {
+        for orig_func in &file.functions {
+            if let Some(filter) = diff_filter
+                && !filter.contains(&(orig_func.rel_path.clone(), orig_func.qual_name.clone()))
+            {
+                continue;
+            }
+
+            // Pillar #6: try call-site / default scalar generic monomorphization
+            // (e.g., `MetalBuffer::from_slice<T>` with `T = u32`, `size_of::<T>() -> 4usize`).
+            let mut extra_notes: Vec<String> = Vec::new();
+            let mut extra_decls: Vec<String> = Vec::new();
+            let mut working_func = orig_func.clone();
+            if working_func.has_generics
+                && let Some((mono_fn, mono_note)) =
+                    monomorphize_generic_function(&working_func, call_graph)
+            {
+                working_func = mono_fn;
+                extra_notes.push(mono_note);
+            }
+
+            // Pillar #1: cross-file depth-2 pure `&self` method inlining
+            // (`self.head_dim()`, `cfg.rotary_dim()`, etc.) BEFORE field projection!
+            if !working_func.is_unsafe && !working_func.has_generics {
+                let mut sp_map = BTreeMap::new();
+                for arg in &working_func.sig.inputs {
+                    if let syn::FnArg::Typed(pt) = arg
+                        && let Pat::Ident(pi) = pt.pat.as_ref()
+                        && let Some(sname) = param_struct_ident(&pt.ty)
+                        && repo_idx.structs.contains_key(&sname)
+                    {
+                        sp_map.insert(pi.ident.to_string(), sname);
+                    }
+                }
+                let (inlined_block, inlined_methods, inlined_consts) = inline_pure_method_calls(
+                    &working_func.block,
+                    working_func.impl_type.as_deref(),
+                    &sp_map,
+                    repo_idx,
+                    call_graph,
+                );
+                if !inlined_methods.is_empty() {
+                    working_func.block = inlined_block;
+                    for m in inlined_methods {
+                        let note = format!("inlined:{m}");
+                        if !extra_notes.contains(&note) {
+                            extra_notes.push(note);
+                        }
+                    }
+                    for c in inlined_consts {
+                        if !extra_decls.contains(&c) {
+                            extra_decls.push(c);
+                        }
+                    }
+                }
+            }
+
+            match try_isolate_function(&working_func, &rctx, &inlinable_helpers, contracts, next_id) {
+                Ok(mut iso) => {
+                    for n in extra_notes {
+                        if !iso.notes.contains(&n) {
+                            iso.notes.push(n);
+                        }
+                    }
+                    for d in extra_decls {
+                        if !iso.support_decls.contains(&d) {
+                            iso.support_decls.push(d);
+                        }
+                    }
                     next_id += 1;
                     file_candidates.push(iso);
                 }
                 Err((reason, detail)) => {
-                    if let Some(l4) = super::slice_l4::try_isolate_l4(
-                        func,
+                    if let Some(mut l4) = super::slice_l4::try_isolate_l4(
+                        &working_func,
                         &rctx,
                         &inlinable_helpers,
                         contracts,
                         next_id,
                     ) {
+                        for n in extra_notes {
+                            if !l4.notes.contains(&n) {
+                                l4.notes.push(n);
+                            }
+                        }
+                        for d in extra_decls {
+                            if !l4.support_decls.contains(&d) {
+                                l4.support_decls.push(d);
+                            }
+                        }
                         next_id += 1;
                         file_candidates.push(l4);
                     } else {
                         excluded.push(ExcludedFunction {
-                            crate_name: func.crate_name.clone(),
-                            rel_path: func.rel_path.clone(),
-                            line: func.line,
-                            qual_name: func.qual_name.clone(),
+                            crate_name: orig_func.crate_name.clone(),
+                            rel_path: orig_func.rel_path.clone(),
+                            line: orig_func.line,
+                            qual_name: orig_func.qual_name.clone(),
                             reason,
                             detail,
                         });
@@ -2545,4 +2616,229 @@ fn eliminate_early_returns_value_stmts(stmts: &[Stmt]) -> Vec<Stmt> {
         }
     }
     out
+}
+
+/// Resolve a call path (`helper`, `Self::helper`, `Type::helper`, or
+/// `crate::mod::helper`) against `inlinable_helpers` (same-file + workspace).
+pub(super) fn resolve_helper_key(
+    segs: &[String],
+    impl_type: Option<&str>,
+    helpers: &BTreeMap<String, InlinableHelper>,
+) -> Option<String> {
+    if segs.is_empty() {
+        return None;
+    }
+    let last = segs.last()?.as_str();
+    if segs.len() == 1 {
+        if helpers.contains_key(last) {
+            return Some(last.to_owned());
+        }
+        return None;
+    }
+    if segs.len() == 2 {
+        let key = if segs[0] == "Self" {
+            format!("{}::{last}", impl_type?)
+        } else {
+            format!("{}::{last}", segs[0])
+        };
+        if helpers.contains_key(&key) {
+            return Some(key);
+        }
+    }
+    // Multi-segment cross-file path (e.g. `crate::math::align_up` or `super::align_up`):
+    // check `<prev>::<last>` then unambiguous bare `<last>`.
+    if segs.len() >= 2 {
+        let pair = format!("{}::{last}", segs[segs.len() - 2]);
+        if helpers.contains_key(&pair) {
+            return Some(pair);
+        }
+    }
+    if helpers.contains_key(last) {
+        return Some(last.to_owned());
+    }
+    None
+}
+
+/// Pillar #6: Monomorphize a generic function (`fn foo<T: Copy>(...)` or
+/// `impl Buffer { fn from_slice<T: Copy>(data: &[T]) }`) into a concrete
+/// scalar specialization using observed workspace call-site turbofish types
+/// (falling back to `u32` for unconstrained / `Copy` / `Pod` element types),
+/// and evaluate `size_of::<T>()` / `align_of::<T>()` to exact byte constants.
+fn monomorphize_generic_function(
+    func: &DiscoveredFunction,
+    call_graph: &WorkspaceCallGraph,
+) -> Option<(DiscoveredFunction, String)> {
+    if func.is_unsafe {
+        return None;
+    }
+    let mut type_params: Vec<String> = Vec::new();
+    for gp in &func.sig.generics.params {
+        match gp {
+            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Type(tp) => {
+                // Allow only standard scalar-compatible trait bounds.
+                for bound in &tp.bounds {
+                    if let syn::TypeParamBound::Trait(tb) = bound {
+                        let tname = tb
+                            .path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_default();
+                        let allowed = matches!(
+                            tname.as_str(),
+                            "Copy"
+                                | "Clone"
+                                | "Sized"
+                                | "Default"
+                                | "Send"
+                                | "Sync"
+                                | "PartialEq"
+                                | "Eq"
+                                | "PartialOrd"
+                                | "Ord"
+                                | "Debug"
+                                | "Pod"
+                                | "Zeroable"
+                                | "FromBytes"
+                                | "IntoBytes"
+                                | "Immutable"
+                        );
+                        if !allowed {
+                            return None;
+                        }
+                    }
+                }
+                type_params.push(tp.ident.to_string());
+            }
+            syn::GenericParam::Const(_) => return None,
+        }
+    }
+    // Only monomorphize function-level generic type params (1..=2 type params).
+    if type_params.is_empty() || type_params.len() > 2 {
+        return None;
+    }
+    // Check optional `where` clause for complex non-scalar bounds.
+    if let Some(wc) = &func.sig.generics.where_clause {
+        for pred in &wc.predicates {
+            if let syn::WherePredicate::Type(pt) = pred {
+                for bound in &pt.bounds {
+                    if let syn::TypeParamBound::Trait(tb) = bound {
+                        let tname = tb
+                            .path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_default();
+                        let allowed = matches!(
+                            tname.as_str(),
+                            "Copy"
+                                | "Clone"
+                                | "Sized"
+                                | "Default"
+                                | "Send"
+                                | "Sync"
+                                | "PartialEq"
+                                | "Eq"
+                                | "PartialOrd"
+                                | "Ord"
+                                | "Debug"
+                                | "Pod"
+                                | "Zeroable"
+                        );
+                        if !allowed {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let observed = call_graph
+        .generic_call_sites
+        .get(&func.qual_name)
+        .or_else(|| call_graph.generic_call_sites.get(&func.bare_name));
+
+    let mut subst: BTreeMap<String, ScalarTy> = BTreeMap::new();
+    let mut note_parts = Vec::new();
+    for (idx, tp) in type_params.iter().enumerate() {
+        let concrete = observed
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(ScalarTy::U32);
+        subst.insert(tp.clone(), concrete);
+        note_parts.push(format!("{tp}={}", concrete.rust_str()));
+    }
+
+    let mut mono = func.clone();
+    mono.has_generics = false;
+    mono.sig.generics.params = mono
+        .sig
+        .generics
+        .params
+        .into_iter()
+        .filter(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+        .collect();
+    mono.sig.generics.where_clause = None;
+
+    let mut rewriter = GenericSubstitutor { subst: &subst };
+    rewriter.visit_signature_mut(&mut mono.sig);
+    rewriter.visit_block_mut(&mut mono.block);
+
+    Some((mono, format!("monomorphized<{}>", note_parts.join(","))))
+}
+
+struct GenericSubstitutor<'a> {
+    subst: &'a BTreeMap<String, ScalarTy>,
+}
+
+impl VisitMut for GenericSubstitutor<'_> {
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        if let syn::Type::Path(tp) = ty
+            && tp.qself.is_none()
+            && tp.path.segments.len() == 1
+            && tp.path.segments[0].arguments.is_empty()
+        {
+            let name = tp.path.segments[0].ident.to_string();
+            if let Some(&concrete) = self.subst.get(&name) {
+                let ident = syn::Ident::new(concrete.rust_str(), proc_macro2::Span::call_site());
+                *ty = syn::parse_quote!(#ident);
+                return;
+            }
+        }
+        visit_mut::visit_type_mut(self, ty);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        // Rewrite `size_of::<T>()` / `core::mem::size_of::<T>()` / `std::mem::size_of::<T>()`
+        // and `align_of::<T>()` into exact `usize` byte constants!
+        if let Expr::Call(call) = expr
+            && call.args.is_empty()
+            && let Expr::Path(ep) = call.func.as_ref()
+            && ep.qself.is_none()
+            && let Some(last) = ep.path.segments.last()
+        {
+            let fname = last.ident.to_string();
+            if matches!(fname.as_str(), "size_of" | "align_of")
+                && let syn::PathArguments::AngleBracketed(ab) = &last.arguments
+                && let Some(syn::GenericArgument::Type(syn::Type::Path(tp))) = ab.args.first()
+                && tp.qself.is_none()
+                && tp.path.segments.len() == 1
+            {
+                let tname = tp.path.segments[0].ident.to_string();
+                let resolved = self
+                    .subst
+                    .get(&tname)
+                    .copied()
+                    .or_else(|| ScalarTy::from_ident(&tname));
+                if let Some(st) = resolved {
+                    let bytes = st.byte_size();
+                    let lit = syn::LitInt::new(&format!("{bytes}usize"), proc_macro2::Span::call_site());
+                    *expr = syn::parse_quote!(#lit);
+                    return;
+                }
+            }
+        }
+        visit_mut::visit_expr_mut(self, expr);
+    }
 }

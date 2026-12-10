@@ -17,29 +17,32 @@ use std::{
     process::Command,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
+    discovery::ParsedSourceFile,
     isolate::{
         IsolatedFunction, IsolationTier, assemble_isolated_crate, assemble_probe_crate,
     },
     probe::{Counterexample, extract_mir_asserts_from_capture_json, probe_counterexamples},
+    smt_bv::{SmtFunctionOutcome, run_smt_batch},
 };
 
 /// Final verification verdict for a single isolated user function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FunctionVerdict {
     /// Proven UB-free by Lean 4 (`AutoProve` + `con-ron` kernel replay) AND
-    /// zero MIR overflow/div-by-zero/bounds assertions under
-    /// `-C overflow-checks=yes`.
+    /// either zero MIR overflow/div-by-zero/bounds assertions under
+    /// `-C overflow-checks=yes` OR formally proven overflow-free across all
+    /// inputs by Lean 4 `bv_decide`.
     VerifiedStrict,
     /// Proven UB-free under wrapping semantics by Lean 4 (`con-ron` replay),
-    /// has MIR overflow/div-by-zero assertions, and boundary probing did not
-    /// trigger a panic (recommend checking caller preconditions).
+    /// has MIR overflow/div-by-zero assertions, and neither `bv_decide` nor
+    /// boundary probing triggered a panic (recommend checking caller preconditions).
     VerifiedUbFreeOverflowRisk,
-    /// Confirmed bug: isolated `-C overflow-checks=yes` boundary probing
-    /// triggered a concrete panic with a reproducible counterexample.
+    /// Confirmed bug: either `-C overflow-checks=yes` boundary probing OR
+    /// Lean 4 `bv_decide` SAT solving produced a concrete counterexample.
     RefutedBug,
     /// Successfully isolated & compiled into Anneal's scalar slice, but
     /// exceeded current automatic `AutoProve` coverage (e.g., unproven
@@ -48,7 +51,7 @@ pub enum FunctionVerdict {
 }
 
 /// Complete verification outcome for one isolated function.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedFunctionReport {
     pub crate_name: String,
     pub rel_path: String,
@@ -64,11 +67,17 @@ pub struct VerifiedFunctionReport {
     pub sandbox: Option<String>,
     pub receipt_path: Option<String>,
     pub mir_overflow_asserts: Vec<String>,
+    #[serde(default)]
+    pub smt_overflow_proven: bool,
+    #[serde(default)]
+    pub smt_postcond_proven: bool,
+    #[serde(default)]
+    pub from_cache: bool,
     pub counterexample: Option<Counterexample>,
     pub diagnostic: Option<String>,
 }
 
-/// Toolchain paths used by the batch verifier and prober.
+/// Toolchain paths used by the batch verifier, SMT prover, and prober.
 #[derive(Clone, Debug)]
 pub struct ScanToolchain {
     pub cargo_anneal_bin: PathBuf,
@@ -78,6 +87,7 @@ pub struct ScanToolchain {
     pub sysroot: PathBuf,
     pub target_triple: String,
     pub enable_prober: bool,
+    pub enable_smt: bool,
     pub timeout_secs: u64,
     pub receipts_dir: Option<PathBuf>,
 }
@@ -116,14 +126,22 @@ pub fn run_batch(
     }
 
     // Step 1: Run overflow-checks MIR assertion audit + concrete counterexample
-    // probing once for all functions in this batch (fast, ~0.5-1.5s total).
+    // probing + Lean 4 `bv_decide` BitVec SMT pass once for all functions in this batch.
     let refs: Vec<&IsolatedFunction> = funcs.iter().collect();
     let mir_asserts = audit_overflow_asserts(&refs, tc);
-    let counterexamples = if tc.enable_prober {
+    let mut counterexamples = if tc.enable_prober {
         probe_counterexamples(&refs, &mir_asserts, &tc.rustc_bin)
     } else {
         BTreeMap::new()
     };
+    let smt_outcomes = run_smt_batch(&refs, &mir_asserts, tc);
+    for (iso_name, smt) in &smt_outcomes {
+        if let Some(cex) = &smt.counterexample {
+            counterexamples
+                .entry(iso_name.clone())
+                .or_insert_with(|| cex.clone());
+        }
+    }
 
     // Step 2 (Phase A): Fast-check screen to separate provable vs unproven
     // functions without ever paying the ~20s `con-ron` replay cost on bisects.
@@ -138,6 +156,7 @@ pub fn run_batch(
             &f,
             &mir_asserts,
             &counterexamples,
+            &smt_outcomes,
             diag,
         ));
     }
@@ -152,6 +171,7 @@ pub fn run_batch(
             tc,
             &mir_asserts,
             &counterexamples,
+            &smt_outcomes,
             &mut out,
         );
     }
@@ -252,6 +272,7 @@ fn screen_provable_subset(
 
 /// Run full untainted `cargo-anneal verify` (ExecSeal + `con-ron` kernel replay)
 /// on a batch of already-screened provable functions and emit Receipt Schema v3.
+#[allow(clippy::too_many_arguments)]
 fn verify_provable_batch(
     tag: &str,
     crate_name: &str,
@@ -259,6 +280,7 @@ fn verify_provable_batch(
     tc: &ScanToolchain,
     mir_asserts: &BTreeMap<String, Vec<String>>,
     counterexamples: &BTreeMap<String, Counterexample>,
+    smt_outcomes: &BTreeMap<String, SmtFunctionOutcome>,
     out: &mut BatchRunOutput,
 ) {
     if funcs.is_empty() {
@@ -271,6 +293,7 @@ fn verify_provable_batch(
                 f,
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 "failed to create staging tempdir".to_owned(),
             ));
         }
@@ -284,6 +307,7 @@ fn verify_provable_batch(
                 f,
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 err.clone(),
             ));
         }
@@ -313,6 +337,7 @@ fn verify_provable_batch(
                 f,
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 "failed to execute full cargo-anneal verify".to_owned(),
             ));
         }
@@ -334,6 +359,7 @@ fn verify_provable_batch(
                 tc,
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 out,
             );
             verify_provable_batch(
@@ -343,6 +369,7 @@ fn verify_provable_batch(
                 tc,
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 out,
             );
         } else {
@@ -350,6 +377,7 @@ fn verify_provable_batch(
                 &funcs[0],
                 mir_asserts,
                 counterexamples,
+                smt_outcomes,
                 diag,
             ));
         }
@@ -389,13 +417,16 @@ fn verify_provable_batch(
             .get(&f.isolated_name)
             .cloned()
             .unwrap_or_default();
+        let smt = smt_outcomes.get(&f.isolated_name);
+        let smt_overflow_proven = smt.is_some_and(|s| s.overflow_proven);
+        let smt_postcond_proven = smt.is_some_and(|s| s.postcond_proven);
         let cex = counterexamples.get(&f.isolated_name).cloned();
         let verdict = if cex.is_some() {
             FunctionVerdict::RefutedBug
-        } else if !asserts.is_empty() {
-            FunctionVerdict::VerifiedUbFreeOverflowRisk
-        } else {
+        } else if asserts.is_empty() || smt_overflow_proven {
             FunctionVerdict::VerifiedStrict
+        } else {
+            FunctionVerdict::VerifiedUbFreeOverflowRisk
         };
         out.reports.push(VerifiedFunctionReport {
             crate_name: f.crate_name.clone(),
@@ -412,6 +443,9 @@ fn verify_provable_batch(
             sandbox: sandbox.clone(),
             receipt_path: saved_receipt_path.clone(),
             mir_overflow_asserts: asserts,
+            smt_overflow_proven,
+            smt_postcond_proven,
+            from_cache: false,
             counterexample: cex,
             diagnostic: None,
         });
@@ -422,12 +456,16 @@ fn build_unproven_report(
     f: &IsolatedFunction,
     mir_asserts: &BTreeMap<String, Vec<String>>,
     counterexamples: &BTreeMap<String, Counterexample>,
+    smt_outcomes: &BTreeMap<String, SmtFunctionOutcome>,
     diag: String,
 ) -> VerifiedFunctionReport {
     let asserts = mir_asserts
         .get(&f.isolated_name)
         .cloned()
         .unwrap_or_default();
+    let smt = smt_outcomes.get(&f.isolated_name);
+    let smt_overflow_proven = smt.is_some_and(|s| s.overflow_proven);
+    let smt_postcond_proven = smt.is_some_and(|s| s.postcond_proven);
     let cex = counterexamples.get(&f.isolated_name).cloned();
     let verdict = if cex.is_some() {
         FunctionVerdict::RefutedBug
@@ -449,6 +487,9 @@ fn build_unproven_report(
         sandbox: None,
         receipt_path: None,
         mir_overflow_asserts: asserts,
+        smt_overflow_proven,
+        smt_postcond_proven,
+        from_cache: false,
         counterexample: cex,
         diagnostic: Some(diag),
     }
@@ -535,7 +576,16 @@ namespace Spec\n\
 \n\
 open Trusted.MirAst Trusted.MirSemantics\n\
 \n\
-noncomputable def specs : Specs := ⟨fun _ _ => True, fun _ => True⟩\n\
+noncomputable def batchAllWellFormed (p : Program) : Prop :=\n\
+  p.bodies.isEmpty = false ∧\n\
+  ∀ (defId : DefId) (body : Body),\n\
+    Trusted.MirSemantics.getElem? p.bodies defId = some body →\n\
+    BodyStaticAdmitted p body = true ∧\n\
+    ∀ (args : List Val),\n\
+      ValidEntryArgs body args →\n\
+      WellFormed (entryProgForBody p defId) { args := args }\n\
+\n\
+noncomputable def specs : Specs := ⟨fun _ _ => True, batchAllWellFormed⟩\n\
 \n\
 end Spec\n\
 \n\
@@ -570,13 +620,20 @@ end\n";
         .collect();
     proof.push_str(&format!(
         "public theorem verify : Expected.claim := by\n\
-         \x20 refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, True.intro⟩\n\
          \x20 have hAll : BodiesVerified Captured.program Spec.specs 0 Captured.program.bodies :=\n\
          \x20   ⟨{}⟩\n\
+         \x20 have hBodies : ∀ defId body,\n\
+         \x20     Trusted.MirSemantics.getElem? Captured.program.bodies defId = some body →\n\
+         \x20     BodyVerified Captured.program defId body (Spec.specs.safety body.identity) := by\n\
+         \x20   intro defId body found\n\
+         \x20   have hSub := bodiesVerified_getElem hAll defId body found\n\
+         \x20   rw [Nat.zero_add] at hSub\n\
+         \x20   exact hSub\n\
+         \x20 refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, hBodies, ?_⟩\n\
+         \x20 refine ⟨rfl, ?_⟩\n\
          \x20 intro defId body found\n\
-         \x20 have hSub := bodiesVerified_getElem hAll defId body found\n\
-         \x20 rw [Nat.zero_add] at hSub\n\
-         \x20 exact hSub\n\n\
+         \x20 have hV := hBodies defId body found\n\
+         \x20 exact ⟨hV.2.1, fun args hValid => hV.2.2 args hValid (fun _ => True.intro)⟩\n\n\
          end Proof\n",
         tuple_elems.join(", ")
     ));
@@ -687,31 +744,119 @@ fn summarize_diagnostic(raw: &str) -> String {
     "AutoProve did not discharge body automatically".to_owned()
 }
 
+/// Summary of Profile v2 (`SpecsV2`) starter scaffold generation & capture
+/// readiness probing for `unsafe` / pointer / slice functions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V2ScaffoldSummary {
+    pub emitted: usize,
+    pub capture_ready: usize,
+}
+
 /// Emit Profile v2 (`SpecsV2` + `Anneal.MirSymExec.V2`) starter verification
-/// scaffolds for excluded `unsafe` functions into `<base_dir>/v2_scaffolds/`.
-/// Returns the number of starter bundles emitted.
+/// bundles for excluded `unsafe` functions into `<base_dir>/v2_scaffolds/`,
+/// and certify `mir_profile_version == 2` capture readiness via
+/// `anneal-rustc-capture` whenever a pure pointer/slice `lib.rs` can be staged.
 pub fn emit_profile_v2_scaffolds(
     excluded: &[super::isolate::ExcludedFunction],
+    files: &[ParsedSourceFile],
+    tc: &ScanToolchain,
     base_dir: &Path,
-) -> usize {
+) -> V2ScaffoldSummary {
     let v2_root = base_dir.join("v2_scaffolds");
-    let mut emitted = 0usize;
+    let mut summary = V2ScaffoldSummary::default();
+
+    // Index discovered `unsafe` AST items by `(rel_path, qual_name)` for standalone staging.
+    let mut fn_lookup: BTreeMap<(&str, &str), &super::discovery::DiscoveredFunction> =
+        BTreeMap::new();
+    for file in files {
+        for f in &file.functions {
+            fn_lookup.insert((file.rel_path.as_str(), f.qual_name.as_str()), f);
+        }
+    }
+
     for ex in excluded {
         if ex.reason != super::isolate::ExclusionReason::UnsafeCode {
             continue;
         }
         let safe_name: String = format!("{}_{}_{}", ex.crate_name, ex.line, ex.qual_name)
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let dir = v2_root.join(&safe_name);
         let proof_dir = dir.join("proof");
         if fs::create_dir_all(&proof_dir).is_err() {
             continue;
         }
+
+        // Attempt to stage a standalone `#![no_std]` `lib.rs` if the function is
+        // a pure pointer/slice/scalar `unsafe fn`, then test `anneal-rustc-capture`
+        // for `mir_profile_version == 2`.
+        let mut capture_ready = false;
+        let mut identity_name = ex.qual_name.clone();
+        if let Some(df) = fn_lookup.get(&(ex.rel_path.as_str(), ex.qual_name.as_str()))
+            && df.impl_type.is_none()
+            && !df.has_generics
+            && !df.is_async
+        {
+            let sig = &df.sig;
+            let block = &df.block;
+            let lib_src = format!(
+                "#![no_std]\n#![allow(dead_code, unused_variables, clippy::all)]\n\n\
+                 pub {} {}\n",
+                quote::quote!(#sig),
+                quote::quote!(#block)
+            );
+            let lib_path = dir.join("lib.rs");
+            if fs::write(&lib_path, &lib_src).is_ok() {
+                identity_name = df.bare_name.clone();
+                if check_profile_v2_capture_ready(&lib_path, &safe_name, tc) {
+                    capture_ready = true;
+                    summary.capture_ready += 1;
+                }
+            }
+        }
+
+        let crate_ident: String = format!("v2_{safe_name}")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let request = serde_json::json!({
+            "schema_version": 1,
+            "compilation": {
+                "source_root": ".",
+                "crate_root": "lib.rs",
+                "crate_name": crate_ident,
+                "edition": "2024",
+                "source_files": ["lib.rs"]
+            },
+            "scope": { "kind": "crate" },
+            "proof": {
+                "source_root": "proof",
+                "sources": [
+                    { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+                    { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+                ]
+            }
+        });
+        if let Ok(req_json) = serde_json::to_string_pretty(&request) {
+            let _ = fs::write(dir.join("request.json"), req_json);
+        }
+
+        let capture_note = if capture_ready {
+            "-- CERTIFIED: `anneal-rustc-capture` emitted `mir_profile_version = 2` for `lib.rs`.\n"
+        } else {
+            "-- NOTE: `lib.rs` requires manual isolation of external types before Profile v2 capture.\n"
+        };
         let spec_v2 = format!(
             "-- Profile v2 starter specification for {}:{} `{}`\n\
-             -- Fill in `targetSafety` and `targetPost` using `Trusted.MirSemantics.SpecsV2`.\n\
+             {capture_note}\
+             -- Fill in pointer/slice allocation bounds in `safetyPre` and postconditions in `targetPost`.\n\
              module\n\
              prelude\n\
              public import Trusted.MirSemantics\n\
@@ -727,19 +872,25 @@ pub fn emit_profile_v2_scaffolds(
              def safetyPre (identity : String) (_q : Query) : Prop :=\n\
              \x20 identity = targetIdentity\n\
              \n\
-             def targetPost (_p : Program) : Prop := True\n\
+             def targetPost (p : Program) : Prop :=\n\
+             \x20 p.bodies.isEmpty = false ∧\n\
+             \x20 ∀ (defId : DefId) (body : Body),\n\
+             \x20   Trusted.MirSemantics.getElem? p.bodies defId = some body →\n\
+             \x20   ∀ (q : Query), ValidEntryArgsV2 body q →\n\
+             \x20     safetyPre body.identity q →\n\
+             \x20     WellFormedV2 (entryProgForBody p defId) q\n\
              \n\
              def specs : SpecsV2 := ⟨safetyPre, targetPost⟩\n\
              \n\
              end Spec\n\
              \n\
              end\n",
-            ex.rel_path, ex.line, ex.qual_name, ex.qual_name
+            ex.rel_path, ex.line, ex.qual_name, identity_name
         );
         let proof_v2 = format!(
             "-- Profile v2 starter proof for {}:{} `{}`\n\
-             -- Use `Anneal.MirSymExec.V2.symExecV2_entry_wpUntilOkV2_forArgs` to discharge\n\
-             -- pointer/slice memory safety obligations against `Spec.specs`.\n\
+             {capture_note}\
+             -- Discharge pointer/slice memory safety obligations using `Anneal.MirSymExec.V2`.\n\
              module\n\
              prelude\n\
              import Spec\n\
@@ -752,8 +903,7 @@ pub fn emit_profile_v2_scaffolds(
              \n\
              open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.MirSymExec.V2\n\
              \n\
-             -- Run `cargo anneal init --profile v2` or adapt `assets/profile_v2/Proof.lean`\n\
-             -- to prove `public theorem verify : Expected.claim`.\n\
+             -- Run `cargo anneal verify --request request.json` after completing `verify`.\n\
              \n\
              end Proof\n",
             ex.rel_path, ex.line, ex.qual_name
@@ -761,8 +911,68 @@ pub fn emit_profile_v2_scaffolds(
         if fs::write(proof_dir.join("Spec.lean"), spec_v2).is_ok()
             && fs::write(proof_dir.join("Proof.lean"), proof_v2).is_ok()
         {
-            emitted += 1;
+            summary.emitted += 1;
         }
     }
-    emitted
+    summary
+}
+
+fn check_profile_v2_capture_ready(lib_path: &Path, safe_name: &str, tc: &ScanToolchain) -> bool {
+    let Some(capture_bin) = &tc.capture_bin else {
+        return false;
+    };
+    let Ok(tmp) = tempfile::tempdir() else {
+        return false;
+    };
+    let Some(src_dir) = lib_path.parent() else {
+        return false;
+    };
+    let out_dir = tmp.path().join("out");
+    let crate_ident: String = format!("v2_chk_{safe_name}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let mut cmd = Command::new(capture_bin);
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(src_dir)
+        .arg("capture")
+        .arg("--source-root")
+        .arg(src_dir)
+        .arg("--sysroot")
+        .arg(&tc.sysroot)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .arg("--crate-root")
+        .arg(lib_path)
+        .arg("--source-file")
+        .arg(lib_path)
+        .arg("--crate-name")
+        .arg(&crate_ident)
+        .arg("--edition")
+        .arg("2024")
+        .arg("--target")
+        .arg(&tc.target_triple)
+        .arg("--scope")
+        .arg("crate");
+    #[cfg(not(target_os = "macos"))]
+    {
+        cmd.env("LD_LIBRARY_PATH", tc.sysroot.join("lib"));
+    }
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(out_dir.join("capture.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    val.get("program")
+        .and_then(|p| p.get("mir_profile_version"))
+        .and_then(|v| v.as_u64())
+        == Some(2)
 }

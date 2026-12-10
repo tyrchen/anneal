@@ -106,6 +106,19 @@ impl ScalarTy {
             Self::Unit => "()",
         }
     }
+
+    /// Return the 64-bit target byte size of this scalar type (used for
+    /// `size_of::<T>()` / `align_of::<T>()` generic monomorphization).
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::Unit => 0,
+            Self::U8 | Self::I8 | Self::Bool => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 => 4,
+            Self::U64 | Self::I64 | Self::Usize | Self::Isize => 8,
+            Self::U128 | Self::I128 => 16,
+        }
+    }
 }
 
 /// Pure file-local constant definition (`const NAME: ScalarTy = expr;`).
@@ -122,6 +135,24 @@ pub struct PureConst {
 pub struct PureUnitEnum {
     pub name: String,
     pub variants: Vec<String>,
+}
+
+/// One variant of a data-carrying enum ADT with optional scalar payload fields.
+#[derive(Clone, Debug)]
+pub struct AdtVariantInfo {
+    pub name: String,
+    /// Positional scalar payload fields (e.g. `Single(u32)` -> `[(0, U32)]`).
+    pub tuple_fields: Vec<(usize, ScalarTy)>,
+    /// Named scalar payload fields (e.g. `Range { start: usize, end: usize }`).
+    pub named_fields: BTreeMap<String, ScalarTy>,
+}
+
+/// Data-carrying enum ADT (`enum E { Empty, Single(u32), Range { start: usize, end: usize } }`)
+/// projected to a discriminant `u32` tag (`0..variants.len()`) plus scalar payload parameters.
+#[derive(Clone, Debug)]
+pub struct AdtEnumInfo {
+    pub name: String,
+    pub variants: Vec<AdtVariantInfo>,
 }
 
 /// Pure scalar fields collected from a local `struct` definition.
@@ -153,17 +184,19 @@ pub struct StructFieldMap {
 pub struct FileContext {
     pub consts: Vec<PureConst>,
     pub unit_enums: BTreeMap<String, PureUnitEnum>,
+    pub adt_enums: BTreeMap<String, AdtEnumInfo>,
     pub structs: BTreeMap<String, StructFieldMap>,
     /// Inherent scalar-returning methods `(TypeName, method_name) -> ScalarTy`.
     pub method_returns: BTreeMap<(String, String), ScalarTy>,
 }
 
 /// Workspace-wide resolved type & constant index across all user crates so
-/// cross-file unit enums, struct scalar fields, and inherent scalar methods
-/// resolve seamlessly during dependency isolation.
+/// cross-file unit enums, data-carrying enum ADTs, struct scalar fields, and
+/// inherent scalar methods resolve seamlessly during dependency isolation.
 #[derive(Clone, Debug, Default)]
 pub struct RepoTypeIndex {
     pub unit_enums: BTreeMap<String, PureUnitEnum>,
+    pub adt_enums: BTreeMap<String, AdtEnumInfo>,
     pub structs: BTreeMap<String, StructFieldMap>,
     pub method_returns: BTreeMap<(String, String), ScalarTy>,
     pub crate_consts: BTreeMap<String, Vec<PureConst>>,
@@ -280,11 +313,14 @@ pub fn discover_repo(
 fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
     let mut index = RepoTypeIndex::default();
 
-    // Pass 1: collect all unit enums across all files so cross-file enum fields
-    // and return types resolve to `u32`.
+    // Pass 1: collect all unit enums and data-carrying enum ADTs across all
+    // files so cross-file enum fields and match arms resolve cleanly.
     for f in files.iter() {
         for (k, v) in &f.context.unit_enums {
             index.unit_enums.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &f.context.adt_enums {
+            index.adt_enums.entry(k.clone()).or_insert_with(|| v.clone());
         }
         let crate_c = index.crate_consts.entry(f.crate_name.clone()).or_default();
         crate_c.extend(f.context.consts.iter().cloned());
@@ -684,6 +720,57 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Second pass over enums: collect data-carrying ADTs with scalar payloads.
+    for item in items {
+        if let syn::Item::Enum(e) = item
+            && !has_cfg_test_attr(&e.attrs)
+            && e.generics.params.is_empty()
+            && !e.variants.is_empty()
+            && !ctx.unit_enums.contains_key(&e.ident.to_string())
+        {
+            let mut variants = Vec::new();
+            let mut has_any_scalar_payload = false;
+            for v in &e.variants {
+                let mut tuple_fields = Vec::new();
+                let mut named_fields = BTreeMap::new();
+                match &v.fields {
+                    syn::Fields::Unit => {}
+                    syn::Fields::Unnamed(un) => {
+                        for (idx, field) in un.unnamed.iter().enumerate() {
+                            if let Some(st) = parse_scalar_type(&field.ty, &ctx.unit_enums)
+                                .or_else(|| parse_nonzero_scalar_type(&field.ty))
+                            {
+                                tuple_fields.push((idx, st));
+                                has_any_scalar_payload = true;
+                            }
+                        }
+                    }
+                    syn::Fields::Named(nm) => {
+                        for field in &nm.named {
+                            if let Some(ident) = &field.ident
+                                && let Some(st) = parse_scalar_type(&field.ty, &ctx.unit_enums)
+                                    .or_else(|| parse_nonzero_scalar_type(&field.ty))
+                            {
+                                named_fields.insert(ident.to_string(), st);
+                                has_any_scalar_payload = true;
+                            }
+                        }
+                    }
+                }
+                variants.push(AdtVariantInfo {
+                    name: v.ident.to_string(),
+                    tuple_fields,
+                    named_fields,
+                });
+            }
+            if has_any_scalar_payload {
+                let name = e.ident.to_string();
+                ctx.adt_enums
+                    .insert(name.clone(), AdtEnumInfo { name, variants });
+            }
         }
     }
 

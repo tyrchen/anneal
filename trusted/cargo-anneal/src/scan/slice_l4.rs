@@ -38,7 +38,7 @@ use super::{
         ExternalQueryProjection, InlinableHelper, IsolatedFunction, IsolatedParam, IsolationTier,
         ResolvedContext, canonical_expr_key, extract_field_chain, humanize_expr_key,
         match_checked_pred, match_checked_try, param_struct_ident, parse_matches_macro,
-        projected_field_ident, standard_external_query_return,
+        projected_field_ident, resolve_helper_key, standard_external_query_return,
     },
 };
 
@@ -147,6 +147,17 @@ fn parse_option_scalar_param(ty: &syn::Type, rctx: &ResolvedContext<'_>) -> Opti
     None
 }
 
+/// Projected representation of one data-carrying enum ADT parameter:
+/// a `u32` tag constrained to `0..variant_count` plus lazily allocated scalar
+/// payload parameters for any accessed variant fields.
+struct AdtProjection {
+    tag_param: String,
+    display_name: String,
+    variant_count: usize,
+    /// `(variant_idx, field_key) -> (param_ident, display_name, ScalarTy)`.
+    payloads: BTreeMap<(usize, String), (String, String, ScalarTy)>,
+}
+
 /// Shared state collected during L4 slicing so Lean-mode and Probe-mode
 /// rewrites emit identical parameter lists and support declarations.
 struct L4State<'a> {
@@ -154,6 +165,10 @@ struct L4State<'a> {
     impl_type: Option<&'a str>,
     inlinable_helpers: &'a BTreeMap<String, InlinableHelper>,
     struct_params: BTreeMap<String, String>,
+    /// Data-carrying enum ADT parameters (`param_name -> AdtEnumInfo.name`).
+    adt_enum_params: BTreeMap<String, String>,
+    /// Projected data-carrying enum ADTs (`param_name -> AdtProjection`).
+    adt_proj: BTreeMap<String, AdtProjection>,
     opaque_params: BTreeSet<String>,
     /// `Option<Scalar>` parameters (`param_name -> inner ScalarTy`).
     opt_scalar_params: BTreeMap<String, ScalarTy>,
@@ -174,6 +189,9 @@ struct L4State<'a> {
     used_inlined_helpers: BTreeSet<String>,
     used_self_enum: bool,
     has_slice_bounds_checks: bool,
+    has_unrolled_loops: bool,
+    has_iter_combinators: bool,
+    has_adt_match: bool,
     meaningful_ops: usize,
     kept_stmt_count: usize,
     is_async: bool,
@@ -537,16 +555,8 @@ impl<'a> L4State<'a> {
                         syn::parse_quote!(((#pa) as #ty_id)),
                     ));
                 }
-                // 2. Same-file pure helper AST inlining (`align_up(a, b)`, `Self::foo(...)`).
-                let helper_key = if segs.len() == 1 {
-                    Some(segs[0].clone())
-                } else if segs.len() == 2 && segs[0] == "Self" {
-                    self.impl_type.map(|t| format!("{t}::{}", segs[1]))
-                } else if segs.len() == 2 {
-                    Some(format!("{}::{}", segs[0], segs[1]))
-                } else {
-                    None
-                };
+                // 2. Same-file & cross-file pure helper AST inlining (`align_up(a, b)`, `mod::foo(...)`).
+                let helper_key = resolve_helper_key(&segs, self.impl_type, self.inlinable_helpers);
                 if let Some(hk) = helper_key
                     && let Some(helper) = self.inlinable_helpers.get(&hk).cloned()
                     && helper.params.len() == call.args.len()
@@ -727,7 +737,8 @@ impl<'a> L4State<'a> {
                     }
                 }
 
-                // 3. `T::try_from(e).unwrap_or(d)`
+                // 3. `T::try_from(e).unwrap_or(d)` — preserve exact range check + default `d`
+                // so out-of-range inputs return `d` rather than silently truncating to `T::MIN`.
                 if mname == "unwrap_or"
                     && mc.args.len() == 1
                     && let Expr::Call(call) = mc.receiver.as_ref()
@@ -738,13 +749,33 @@ impl<'a> L4State<'a> {
                     && call.args.len() == 1
                     && let Some(target_ty) =
                         ScalarTy::from_ident(&ep.path.segments[0].ident.to_string())
+                    && !matches!(target_ty, ScalarTy::Bool | ScalarTy::Unit | ScalarTy::U128 | ScalarTy::I128)
                 {
                     let (la, pa) = self.slice_expr(&call.args[0])?;
+                    let (ld, pd) = self.slice_expr(&mc.args[0])?;
                     let ty_id =
                         syn::Ident::new(target_ty.rust_str(), proc_macro2::Span::call_site());
                     return Some((
-                        syn::parse_quote!(((#la) as #ty_id)),
-                        syn::parse_quote!(((#pa) as #ty_id)),
+                        syn::parse_quote!({
+                            let __tf = (#la);
+                            if (__tf as i128) >= (#ty_id::MIN as i128)
+                                && (__tf as i128) <= (#ty_id::MAX as i128)
+                            {
+                                __tf as #ty_id
+                            } else {
+                                #ld
+                            }
+                        }),
+                        syn::parse_quote!({
+                            let __tf = (#pa);
+                            if (__tf as i128) >= (#ty_id::MIN as i128)
+                                && (__tf as i128) <= (#ty_id::MAX as i128)
+                            {
+                                __tf as #ty_id
+                            } else {
+                                #pd
+                            }
+                        }),
                     ));
                 }
 
@@ -1295,7 +1326,14 @@ impl<'a> L4State<'a> {
                             .push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#ident) as u64);));
                         return;
                     }
-                    // Not directly sliceable: harvest any pure scalar args first!
+                    // Not directly sliceable: check ADT match, iterator combinator
+                    // reductions (`let s = data.iter().map(|x| ...).sum();` / `.fold(...)`),
+                    // and zero-size `chunks(k)` / `windows(k)` / `step_by(k)` panics!
+                    if let Expr::Match(em) = init.expr.as_ref() {
+                        let _ = self.try_slice_adt_match(em, lean_out, probe_out);
+                    }
+                    self.check_iter_combinator_chain(&init.expr, lean_out, probe_out);
+                    let _ = self.try_slice_iter_reduction(&init.expr, lean_out, probe_out);
                     self.has_stripped_effects = true;
                     self.harvest_scalar_args(&init.expr, lean_out, probe_out);
                     // If the binding had an explicit scalar type annotation (`let n: usize = ext()?;`),
@@ -1470,7 +1508,56 @@ impl<'a> L4State<'a> {
             }
             Expr::ForLoop(fl) => {
                 self.has_stripped_effects = true;
+                // Pillar #5b: Check iterator combinators in `for ... in x.chunks(k) / windows(k) / step_by(k)`.
+                self.check_iter_combinator_chain(&fl.expr, lean_out, probe_out);
+
                 if let Expr::Range(r) = fl.expr.as_ref() {
+                    // Pillar #5a: Constant-bound loop unrolling (trip count 1..=16),
+                    // supporting BOTH stateless AND stateful accumulator loops!
+                    if let Pat::Ident(pi) = fl.pat.as_ref()
+                        && let (Some(start), Some(end)) = (&r.start, &r.end)
+                        && let (Some(lo), Some(hi_raw)) =
+                            (self.eval_const_usize(start), self.eval_const_usize(end))
+                    {
+                        let hi_excl = match r.limits {
+                            syn::RangeLimits::HalfOpen(_) => Some(hi_raw),
+                            syn::RangeLimits::Closed(_) => hi_raw.checked_add(1),
+                        };
+                        if let Some(hi) = hi_excl
+                            && hi > lo
+                            && (hi - lo) <= 16
+                        {
+                            let loop_var = &pi.ident;
+                            let saved_locals = self.scalar_locals.clone();
+                            self.scalar_locals
+                                .insert(loop_var.to_string(), Some(ScalarTy::Usize));
+                            let mut lb = Vec::new();
+                            let mut pb = Vec::new();
+                            self.slice_block(&fl.body, &mut lb, &mut pb);
+                            self.scalar_locals = saved_locals;
+                            if !lb.is_empty() {
+                                self.has_unrolled_loops = true;
+                                self.meaningful_ops += 1;
+                                self.kept_stmt_count += 1;
+                                for k in lo..hi {
+                                    let k_lit = syn::LitInt::new(
+                                        &format!("{k}usize"),
+                                        proc_macro2::Span::call_site(),
+                                    );
+                                    lean_out.push(syn::parse_quote!({
+                                        let #loop_var: usize = #k_lit;
+                                        #(#lb)*
+                                    }));
+                                    probe_out.push(syn::parse_quote!({
+                                        let #loop_var: usize = #k_lit;
+                                        #(#pb)*
+                                    }));
+                                }
+                                return;
+                            }
+                        }
+                    }
+
                     // For stateless `for i in lo..hi { body }`, slice the body at the
                     // worst-case maximum index `i = hi - 1` (guarded by `lo < hi`) so
                     // per-iteration arithmetic (`i * stride + offset`, etc.) is verified
@@ -1513,7 +1600,17 @@ impl<'a> L4State<'a> {
                     if let Some(end) = &r.end {
                         self.harvest_one_arg(end, lean_out, probe_out);
                     }
+                } else {
+                    self.harvest_scalar_args(&fl.expr, lean_out, probe_out);
                 }
+            }
+            Expr::Match(em) => {
+                // Pillar #6a: Data-carrying enum ADT `match` projection!
+                if self.try_slice_adt_match(em, lean_out, probe_out) {
+                    return;
+                }
+                self.has_stripped_effects = true;
+                self.harvest_scalar_args(&em.expr, lean_out, probe_out);
             }
             Expr::While(w) => {
                 self.has_stripped_effects = true;
@@ -1522,11 +1619,446 @@ impl<'a> L4State<'a> {
             Expr::Block(eb) => {
                 self.slice_block(&eb.block, lean_out, probe_out);
             }
-            _ => {
+            other => {
+                // Pillar #5b: Check standalone iterator combinators (`x.chunks(k)`,
+                // `x.iter().map(|v| ...).sum()`, `x.iter().fold(init, |acc, v| ...)`).
+                if self.try_slice_iter_reduction(other, lean_out, probe_out) {
+                    return;
+                }
+                self.check_iter_combinator_chain(other, lean_out, probe_out);
                 self.has_stripped_effects = true;
-                self.harvest_scalar_args(expr, lean_out, probe_out);
+                self.harvest_scalar_args(other, lean_out, probe_out);
             }
         }
+    }
+
+    /// Evaluate a simple constant `usize` expression (integer literal or known
+    /// file/crate/assoc constant) for Pillar #5a bounded loop unrolling.
+    fn eval_const_usize(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Paren(p) => self.eval_const_usize(&p.expr),
+            Expr::Group(g) => self.eval_const_usize(&g.expr),
+            Expr::Lit(el) => {
+                if let syn::Lit::Int(li) = &el.lit {
+                    li.base10_parse::<usize>().ok()
+                } else {
+                    None
+                }
+            }
+            Expr::Path(ep) if ep.qself.is_none() => {
+                if ep.path.segments.len() == 1 {
+                    let name = ep.path.segments[0].ident.to_string();
+                    for c in self.rctx.all_consts() {
+                        if c.name == name
+                            && let Ok(parsed) = syn::parse_str::<Expr>(&c.expr_src)
+                        {
+                            return self.eval_const_usize(&parsed);
+                        }
+                    }
+                } else if ep.path.segments.len() == 2 {
+                    let first = ep.path.segments[0].ident.to_string();
+                    let second = ep.path.segments[1].ident.to_string();
+                    let owner = if first == "Self" {
+                        self.impl_type?
+                    } else {
+                        first.as_str()
+                    };
+                    if let Some(smap) = self.rctx.struct_map(owner)
+                        && let Some(c) = smap.assoc_consts.iter().find(|x| x.name == second)
+                        && let Ok(parsed) = syn::parse_str::<Expr>(&c.expr_src)
+                    {
+                        return self.eval_const_usize(&parsed);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Pillar #5b: Walk method chains looking for panic-prone iterator
+    /// combinators `.chunks(k)`, `.chunks_exact(k)`, `.rchunks(k)`,
+    /// `.rchunks_exact(k)`, `.windows(k)`, `.step_by(k)`. Rust panics at
+    /// runtime when `k == 0`; emit an explicit `assert!((k) != 0usize)` in
+    /// probe mode and guard/preserve `k` in Lean mode.
+    fn check_iter_combinator_chain(
+        &mut self,
+        expr: &Expr,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) {
+        if let Expr::MethodCall(mc) = expr {
+            self.check_iter_combinator_chain(&mc.receiver, lean_out, probe_out);
+            let mname = mc.method.to_string();
+            if matches!(
+                mname.as_str(),
+                "chunks"
+                    | "chunks_exact"
+                    | "chunks_mut"
+                    | "chunks_exact_mut"
+                    | "rchunks"
+                    | "rchunks_exact"
+                    | "windows"
+                    | "step_by"
+            ) && mc.args.len() == 1
+                && let Some((lk, pk)) = self.slice_expr(&mc.args[0])
+            {
+                self.has_iter_combinators = true;
+                self.meaningful_ops += 1;
+                self.kept_stmt_count += 1;
+                lean_out.push(syn::parse_quote!({
+                    let __anneal_iter_k: usize = (#lk) as usize;
+                    if __anneal_iter_k == 0usize {
+                        return __slice_acc;
+                    }
+                    __slice_acc = __slice_acc ^ (__anneal_iter_k as u64);
+                }));
+                probe_out.push(syn::parse_quote!({
+                    let __anneal_iter_k: usize = (#pk) as usize;
+                    assert!(__anneal_iter_k != 0usize, "zero chunk/window/step_by size");
+                    __slice_acc = __slice_acc ^ (__anneal_iter_k as u64);
+                }));
+            }
+        }
+    }
+
+    /// Pillar #5b: Recognize `.iter().map(|x| scalar_body).sum()` and
+    /// `.iter().fold(init, |acc, x| scalar_body)` over known scalar slices and
+    /// unroll 2 symbolic elements through the closure body to verify arithmetic
+    /// and overflow safety!
+    fn try_slice_iter_reduction(
+        &mut self,
+        expr: &Expr,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) -> bool {
+        let Expr::MethodCall(outer) = expr else {
+            return false;
+        };
+        let outer_name = outer.method.to_string();
+
+        // Pattern A: `slice.iter().fold(init, |acc, x| body)`
+        if outer_name == "fold"
+            && outer.args.len() == 2
+            && let Expr::Closure(clos) = &outer.args[1]
+            && clos.inputs.len() == 2
+            && let Some(elem_ty) = self.resolve_iter_elem_ty(&outer.receiver)
+            && let (Some(acc_name), Some(elem_name)) = (
+                closure_param_ident(&clos.inputs[0]),
+                closure_param_ident(&clos.inputs[1]),
+            )
+            && let Some((li, pi)) = self.slice_expr(&outer.args[0])
+        {
+            let e0_name = self.record_ext_query(
+                format!("iter_fold_elem0_{}", self.ext_queries.len()),
+                "iter_elem[0]".to_owned(),
+                elem_ty,
+            );
+            let e1_name = self.record_ext_query(
+                format!("iter_fold_elem1_{}", self.ext_queries.len()),
+                "iter_elem[1]".to_owned(),
+                elem_ty,
+            );
+            let saved_locals = self.scalar_locals.clone();
+            self.scalar_locals.insert(acc_name.clone(), None);
+            self.scalar_locals.insert(elem_name.clone(), Some(elem_ty));
+            let body_res = self.slice_expr(&clos.body);
+            self.scalar_locals = saved_locals;
+
+            if let Some((lb, pb)) = body_res {
+                let acc_id = syn::Ident::new(&acc_name, proc_macro2::Span::call_site());
+                let elem_id = syn::Ident::new(&elem_name, proc_macro2::Span::call_site());
+                let e0_id = syn::Ident::new(&e0_name, proc_macro2::Span::call_site());
+                let e1_id = syn::Ident::new(&e1_name, proc_macro2::Span::call_site());
+                self.has_iter_combinators = true;
+                self.meaningful_ops += 1;
+                self.kept_stmt_count += 1;
+                lean_out.push(syn::parse_quote!({
+                    let mut #acc_id = #li;
+                    let #elem_id = #e0_id;
+                    #acc_id = #lb;
+                    let #elem_id = #e1_id;
+                    #acc_id = #lb;
+                    __slice_acc = __slice_acc ^ ((#acc_id) as u64);
+                }));
+                probe_out.push(syn::parse_quote!({
+                    let mut #acc_id = #pi;
+                    let #elem_id = #e0_id;
+                    #acc_id = #pb;
+                    let #elem_id = #e1_id;
+                    #acc_id = #pb;
+                    __slice_acc = __slice_acc ^ ((#acc_id) as u64);
+                }));
+                return true;
+            }
+        }
+
+        // Pattern B: `slice.iter().map(|x| body).sum()`
+        if outer_name == "sum"
+            && outer.args.is_empty()
+            && let Expr::MethodCall(map_mc) = outer.receiver.as_ref()
+            && map_mc.method == "map"
+            && map_mc.args.len() == 1
+            && let Expr::Closure(clos) = &map_mc.args[0]
+            && clos.inputs.len() == 1
+            && let Some(elem_ty) = self.resolve_iter_elem_ty(&map_mc.receiver)
+            && let Some(elem_name) = closure_param_ident(&clos.inputs[0])
+        {
+            let e0_name = self.record_ext_query(
+                format!("iter_map_elem0_{}", self.ext_queries.len()),
+                "iter_elem[0]".to_owned(),
+                elem_ty,
+            );
+            let e1_name = self.record_ext_query(
+                format!("iter_map_elem1_{}", self.ext_queries.len()),
+                "iter_elem[1]".to_owned(),
+                elem_ty,
+            );
+            let saved_locals = self.scalar_locals.clone();
+            self.scalar_locals.insert(elem_name.clone(), Some(elem_ty));
+            let body_res = self.slice_expr(&clos.body);
+            self.scalar_locals = saved_locals;
+
+            if let Some((lb, pb)) = body_res {
+                let elem_id = syn::Ident::new(&elem_name, proc_macro2::Span::call_site());
+                let e0_id = syn::Ident::new(&e0_name, proc_macro2::Span::call_site());
+                let e1_id = syn::Ident::new(&e1_name, proc_macro2::Span::call_site());
+                self.has_iter_combinators = true;
+                self.meaningful_ops += 1;
+                self.kept_stmt_count += 1;
+                lean_out.push(syn::parse_quote!({
+                    let __m0 = { let #elem_id = #e0_id; #lb };
+                    let __m1 = { let #elem_id = #e1_id; #lb };
+                    let __sum = __m0.wrapping_add(__m1);
+                    __slice_acc = __slice_acc ^ ((__sum) as u64);
+                }));
+                probe_out.push(syn::parse_quote!({
+                    let __m0 = { let #elem_id = #e0_id; #pb };
+                    let __m1 = { let #elem_id = #e1_id; #pb };
+                    let __sum = __m0 + __m1;
+                    __slice_acc = __slice_acc ^ ((__sum) as u64);
+                }));
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn resolve_iter_elem_ty(&self, expr: &Expr) -> Option<ScalarTy> {
+        if let Expr::MethodCall(mc) = expr {
+            let m = mc.method.to_string();
+            if matches!(m.as_str(), "iter" | "into_iter" | "copied" | "cloned") {
+                return self.resolve_iter_elem_ty(&mc.receiver);
+            }
+            if matches!(m.as_str(), "take" | "skip" | "rev" | "step_by") {
+                return self.resolve_iter_elem_ty(&mc.receiver);
+            }
+        }
+        if let Expr::Path(ep) = expr
+            && ep.qself.is_none()
+            && ep.path.segments.len() == 1
+        {
+            let name = ep.path.segments[0].ident.to_string();
+            if let Some(&ty) = self.slice_elem_params.get(&name) {
+                return Some(ty);
+            }
+        }
+        if let Some((root, chain)) = extract_field_chain(expr)
+            && chain.len() == 1
+            && let Some(rty) = self.root_type_name(&root)
+            && let Some(smap) = self.rctx.struct_map(rty)
+            && let Some(&ty) = smap.slice_elem_fields.get(&chain[0])
+        {
+            return Some(ty);
+        }
+        None
+    }
+
+    /// Pillar #6a: Project a `match` over a data-carrying enum ADT parameter
+    /// into a discriminant `u32` tag (`0..NUM_VARIANTS`) plus scalar payload
+    /// parameters and slice each variant arm cleanly.
+    fn try_slice_adt_match(
+        &mut self,
+        em: &syn::ExprMatch,
+        lean_out: &mut Vec<Stmt>,
+        probe_out: &mut Vec<Stmt>,
+    ) -> bool {
+        let scrutinee_inner = match em.expr.as_ref() {
+            Expr::Reference(r) => r.expr.as_ref(),
+            other => other,
+        };
+        let Expr::Path(ep) = scrutinee_inner else {
+            return false;
+        };
+        if ep.qself.is_none() && ep.path.segments.len() == 1 {
+            let pname = ep.path.segments[0].ident.to_string();
+            let Some(ename) = self.adt_enum_params.get(&pname).cloned() else {
+                return false;
+            };
+            let Some(adt_info) = self.rctx.adt_enum(&ename) else {
+                return false;
+            };
+            let variant_count = adt_info.variants.len();
+            let tag_param = format!("__adt_{pname}_tag");
+            self.adt_proj.entry(pname.clone()).or_insert_with(|| AdtProjection {
+                tag_param: tag_param.clone(),
+                display_name: pname.clone(),
+                variant_count,
+                payloads: BTreeMap::new(),
+            });
+
+            let mut lean_arms: Vec<syn::Arm> = Vec::new();
+            let mut probe_arms: Vec<syn::Arm> = Vec::new();
+            let mut sliced_any_arm = false;
+
+            for arm in &em.arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let saved_locals = self.scalar_locals.clone();
+                let mut bind_stmts: Vec<Stmt> = Vec::new();
+                let mut matched_tag: Option<u32> = None;
+                let mut is_wild = false;
+
+                match &arm.pat {
+                    Pat::Wild(_) => {
+                        is_wild = true;
+                    }
+                    Pat::Path(pp) => {
+                        if let Some(vname) = pp.path.segments.last().map(|s| s.ident.to_string())
+                            && let Some(vidx) =
+                                adt_info.variants.iter().position(|v| v.name == vname)
+                        {
+                            matched_tag = Some(vidx as u32);
+                        }
+                    }
+                    Pat::Ident(pi) if pi.subpat.is_none() => {
+                        let vname = pi.ident.to_string();
+                        if let Some(vidx) = adt_info.variants.iter().position(|v| v.name == vname) {
+                            matched_tag = Some(vidx as u32);
+                        }
+                    }
+                    Pat::TupleStruct(pts) => {
+                        if let Some(vname) = pts.path.segments.last().map(|s| s.ident.to_string())
+                            && let Some(vidx) =
+                                adt_info.variants.iter().position(|v| v.name == vname)
+                        {
+                            matched_tag = Some(vidx as u32);
+                            let vinfo = &adt_info.variants[vidx];
+                            for (fidx, elem_pat) in pts.elems.iter().enumerate() {
+                                if let Pat::Ident(pi) = elem_pat
+                                    && let Some((_, fty)) =
+                                        vinfo.tuple_fields.iter().find(|(i, _)| *i == fidx)
+                                {
+                                    let pid = format!("__adt_{pname}_v{vidx}_{fidx}");
+                                    let disp = format!("{pname}::{}({fidx})", vinfo.name);
+                                    if let Some(proj) = self.adt_proj.get_mut(&pname) {
+                                        proj.payloads.insert(
+                                            (vidx, fidx.to_string()),
+                                            (pid.clone(), disp, *fty),
+                                        );
+                                    }
+                                    let bind_id = &pi.ident;
+                                    let pid_id =
+                                        syn::Ident::new(&pid, proc_macro2::Span::call_site());
+                                    bind_stmts.push(syn::parse_quote!(let #bind_id = #pid_id;));
+                                    self.scalar_locals.insert(bind_id.to_string(), Some(*fty));
+                                }
+                            }
+                        }
+                    }
+                    Pat::Struct(ps) => {
+                        if let Some(vname) = ps.path.segments.last().map(|s| s.ident.to_string())
+                            && let Some(vidx) =
+                                adt_info.variants.iter().position(|v| v.name == vname)
+                        {
+                            matched_tag = Some(vidx as u32);
+                            let vinfo = &adt_info.variants[vidx];
+                            for fp in &ps.fields {
+                                let syn::Member::Named(fname_id) = &fp.member else {
+                                    continue;
+                                };
+                                let fname = fname_id.to_string();
+                                if let Some(&fty) = vinfo.named_fields.get(&fname)
+                                    && let Pat::Ident(pi) = fp.pat.as_ref()
+                                {
+                                    let pid = format!("__adt_{pname}_v{vidx}_{fname}");
+                                    let disp = format!("{pname}::{}.{fname}", vinfo.name);
+                                    if let Some(proj) = self.adt_proj.get_mut(&pname) {
+                                        proj.payloads.insert(
+                                            (vidx, fname.clone()),
+                                            (pid.clone(), disp, fty),
+                                        );
+                                    }
+                                    let bind_id = &pi.ident;
+                                    let pid_id =
+                                        syn::Ident::new(&pid, proc_macro2::Span::call_site());
+                                    bind_stmts.push(syn::parse_quote!(let #bind_id = #pid_id;));
+                                    self.scalar_locals.insert(bind_id.to_string(), Some(fty));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                if matched_tag.is_none() && !is_wild {
+                    self.scalar_locals = saved_locals;
+                    continue;
+                }
+
+                let mut lb = bind_stmts.clone();
+                let mut pb = bind_stmts;
+                if let Some((le, pe)) = self.slice_expr(&arm.body) {
+                    lb.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#le) as u64);));
+                    pb.push(syn::parse_quote!(__slice_acc = __slice_acc ^ ((#pe) as u64);));
+                    sliced_any_arm = true;
+                } else {
+                    let before = lb.len();
+                    self.slice_stmt_expr(&arm.body, &mut lb, &mut pb);
+                    if lb.len() > before {
+                        sliced_any_arm = true;
+                    }
+                }
+                self.scalar_locals = saved_locals;
+
+                if let Some(tag) = matched_tag {
+                    let tag_lit =
+                        syn::LitInt::new(&format!("{tag}u32"), proc_macro2::Span::call_site());
+                    lean_arms.push(syn::parse_quote!(#tag_lit => { #(#lb)* }));
+                    probe_arms.push(syn::parse_quote!(#tag_lit => { #(#pb)* }));
+                } else if is_wild {
+                    lean_arms.push(syn::parse_quote!(_ => { #(#lb)* }));
+                    probe_arms.push(syn::parse_quote!(_ => { #(#pb)* }));
+                }
+            }
+
+            if sliced_any_arm {
+                let has_wild = lean_arms.iter().any(|a| matches!(a.pat, Pat::Wild(_)));
+                if !has_wild {
+                    lean_arms.push(syn::parse_quote!(_ => {}));
+                    probe_arms.push(syn::parse_quote!(_ => {}));
+                }
+                let tag_id = syn::Ident::new(&tag_param, proc_macro2::Span::call_site());
+                self.has_adt_match = true;
+                self.meaningful_ops += 1;
+                self.kept_stmt_count += 1;
+                lean_out.push(syn::parse_quote!(match #tag_id { #(#lean_arms)* }));
+                probe_out.push(syn::parse_quote!(match #tag_id { #(#probe_arms)* }));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn closure_param_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(pi) => Some(pi.ident.to_string()),
+        Pat::Reference(pr) => closure_param_ident(&pr.pat),
+        Pat::Type(pt) => closure_param_ident(&pt.pat),
+        _ => None,
     }
 }
 
@@ -1579,6 +2111,7 @@ pub(super) fn try_isolate_l4(
     let mut receiver_mut = false;
     let mut scalar_params: Vec<(String, ScalarTy, bool, bool, Option<usize>)> = Vec::new();
     let mut struct_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut adt_enum_params: BTreeMap<String, String> = BTreeMap::new();
     let mut opaque_params: BTreeSet<String> = BTreeSet::new();
     let mut opt_scalar_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
     let mut slice_elem_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
@@ -1609,6 +2142,10 @@ pub(super) fn try_isolate_l4(
                 } else if let Some(elem_ty) = rctx.parse_slice_elem(&pt.ty) {
                     slice_elem_params.insert(pname.clone(), elem_ty);
                     opaque_params.insert(pname);
+                } else if let Some(ename) = param_struct_ident(&pt.ty)
+                    && rctx.adt_enum(&ename).is_some()
+                {
+                    adt_enum_params.insert(pname, ename);
                 } else if let Some(sname) = param_struct_ident(&pt.ty)
                     && rctx
                         .struct_map(&sname)
@@ -1627,6 +2164,8 @@ pub(super) fn try_isolate_l4(
         impl_type: func.impl_type.as_deref(),
         inlinable_helpers,
         struct_params,
+        adt_enum_params,
+        adt_proj: BTreeMap::new(),
         opaque_params,
         opt_scalar_params,
         slice_elem_params,
@@ -1640,6 +2179,9 @@ pub(super) fn try_isolate_l4(
         used_inlined_helpers: BTreeSet::new(),
         used_self_enum: false,
         has_slice_bounds_checks: false,
+        has_unrolled_loops: false,
+        has_iter_combinators: false,
+        has_adt_match: false,
         meaningful_ops: 0,
         kept_stmt_count: 0,
         is_async: func.is_async,
@@ -1757,6 +2299,26 @@ pub(super) fn try_isolate_l4(
         });
     }
 
+    for adt in state.adt_proj.values() {
+        enum_param_bounds.insert(adt.tag_param.clone(), adt.variant_count);
+        param_tokens.push(format!("{}: u32", adt.tag_param));
+        params.push(IsolatedParam {
+            name: adt.tag_param.clone(),
+            display_name: format!("{}.tag", adt.display_name),
+            ty: "u32".to_owned(),
+            enum_variant_count: Some(adt.variant_count),
+        });
+        for (pid, disp, ty) in adt.payloads.values() {
+            param_tokens.push(format!("{pid}: {}", ty.rust_str()));
+            params.push(IsolatedParam {
+                name: pid.clone(),
+                display_name: disp.clone(),
+                ty: ty.rust_str().to_owned(),
+                enum_variant_count: None,
+            });
+        }
+    }
+
     // Require at least one input parameter so the slice is parameterized, not constant.
     if params.is_empty() {
         return None;
@@ -1853,6 +2415,15 @@ pub(super) fn try_isolate_l4(
     let mut notes = Vec::new();
     if state.has_slice_bounds_checks {
         notes.push("slice/array indexing bounds-checked against projected length".to_owned());
+    }
+    if state.has_unrolled_loops {
+        notes.push("constant-bound loop fully unrolled into acyclic DAG".to_owned());
+    }
+    if state.has_iter_combinators {
+        notes.push("iterator combinator size/reduction checked".to_owned());
+    }
+    if state.has_adt_match {
+        notes.push("data-carrying enum ADT projected to tag + scalar payloads".to_owned());
     }
     if state.is_async {
         notes.push("async fn synchronous scalar logic sliced (await side effects stripped)".to_owned());

@@ -9,16 +9,20 @@
 //! Whole-repository dependency-isolated Lean 4 formal verification and
 //! coverage scanner (`cargo anneal scan`).
 
+pub mod cache;
+pub mod callgraph;
 pub mod contracts;
 pub mod discovery;
+pub mod float_audit;
 pub mod isolate;
 pub mod probe;
 pub mod prove;
 pub mod report;
 mod slice_l4;
+pub mod smt_bv;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -29,11 +33,16 @@ use std::{
 use clap::{Args, ValueEnum};
 
 use self::{
+    cache::{ScanCache, compute_git_diff_files, compute_tool_fingerprint},
+    callgraph::WorkspaceCallGraph,
     contracts::ContractBook,
     discovery::discover_repo,
+    float_audit::{FloatAuditSummary, run_float_audit},
     isolate::{IsolatedFunction, isolate_repo},
-    prove::{BatchRunOutput, ScanToolchain, emit_profile_v2_scaffolds, run_batch},
-    report::{build_report, render_human_report},
+    prove::{
+        BatchRunOutput, ScanToolchain, V2ScaffoldSummary, emit_profile_v2_scaffolds, run_batch,
+    },
+    report::{ScanExtraMetrics, build_report, render_human_report},
 };
 
 /// Output format for `cargo anneal scan`.
@@ -100,6 +109,27 @@ pub struct ScanArgs {
     /// Emit Profile v2 (`SpecsV2` + `MirSymExec.V2`) starter scaffolds for `unsafe` functions under `--receipts-dir`.
     #[arg(long)]
     pub emit_v2_scaffolds: bool,
+
+    /// PR / incremental mode: scan only `.rs` files changed relative to `BASE_REF`
+    /// (plus their 1-hop direct callers via the workspace call graph).
+    #[arg(long, value_name = "BASE_REF")]
+    pub diff: Option<String>,
+
+    /// Disable the SHA-256 content-addressed incremental verification cache.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Override the content-addressed scan cache directory.
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable the standalone Lean 4 `bv_decide` BitVec SMT overflow/postcondition prover.
+    #[arg(long)]
+    pub no_smt: bool,
+
+    /// Disable the dynamic IEEE-754 floating-point adversarial safety auditor.
+    #[arg(long)]
+    pub no_float_audit: bool,
 }
 
 fn default_scan_jobs() -> usize {
@@ -156,28 +186,77 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         args.contracts.as_deref(),
         !args.no_infer_invariants,
     )?;
+    let call_graph = WorkspaceCallGraph::build(&census.files, &census.type_index);
+
+    // Optional `--diff <BASE_REF>` PR-mode filtering with 1-hop reverse-caller closure.
+    let mut diff_changed_files = 0usize;
+    let mut diff_affected_functions = 0usize;
+    let diff_filter: Option<BTreeSet<(String, String)>> = match &args.diff {
+        Some(base_ref) => {
+            let changed = compute_git_diff_files(&census.repo_root, base_ref)?;
+            diff_changed_files = changed.len();
+            let expanded = call_graph.expand_diff_targets(&census.files, &changed);
+            diff_affected_functions = expanded.len();
+            Some(expanded)
+        }
+        None => None,
+    };
 
     if !quiet {
         eprintln!(
-            "[scan 2/4] Isolating dependencies across {} crate(s), {} file(s), {} function(s) (contracts={}, inferred_invariants={}) ...",
+            "[scan 2/4] Isolating dependencies across {} crate(s), {} file(s), {} function(s) (contracts={}, inferred_invariants={}, ws_helpers={}, ws_methods={}) ...",
             census.crates.len(),
             census.files.len(),
             raw_fn_count,
             contract_book.explicit_contract_count,
-            contract_book.inferred_invariant_count()
+            contract_book.inferred_invariant_count(),
+            call_graph.helpers.len(),
+            call_graph.pure_methods.len()
         );
     }
     let isolation = isolate_repo(
         &census.files,
         &census.type_index,
+        &call_graph,
         &contract_book,
+        diff_filter.as_ref(),
         &toolchain.rustc_bin,
         &toolchain.target_triple,
     );
 
-    // Group isolated functions by crate and slice into verification batches.
-    let mut by_crate: BTreeMap<String, Vec<IsolatedFunction>> = BTreeMap::new();
+    // Pillar #4: Content-addressed SHA-256 incremental cache lookup.
+    // Note: when `--receipts-dir` is requested, always execute Lean batches so
+    // fresh Receipt v3 bundles are written to disk, while still updating cache.
+    let cache = ScanCache::open(args.cache_dir.as_deref(), !args.no_cache);
+    let allow_cache_read = cache.is_enabled() && toolchain.receipts_dir.is_none();
+    let tool_fp = if cache.is_enabled() {
+        compute_tool_fingerprint(&toolchain)
+    } else {
+        String::new()
+    };
+
+    let mut cached_reports = Vec::new();
+    let mut uncached_funcs = Vec::new();
+    let mut func_cache_keys: BTreeMap<String, String> = BTreeMap::new();
     for f in isolation.isolated {
+        if cache.is_enabled() {
+            let key = cache.compute_key(&f, &tool_fp);
+            if allow_cache_read
+                && let Some(hit) = cache.get(&key, &f)
+            {
+                cached_reports.push(hit);
+                continue;
+            }
+            func_cache_keys.insert(f.isolated_name.clone(), key);
+        }
+        uncached_funcs.push(f);
+    }
+    let cache_hits = cached_reports.len();
+    let cache_misses = uncached_funcs.len();
+
+    // Group uncached isolated functions by crate and slice into verification batches.
+    let mut by_crate: BTreeMap<String, Vec<IsolatedFunction>> = BTreeMap::new();
+    for f in uncached_funcs {
         by_crate.entry(f.crate_name.clone()).or_default().push(f);
     }
 
@@ -197,8 +276,8 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
     let total_isolated_queued: usize = work_batches.iter().map(|(_, _, fs)| fs.len()).sum();
     if !quiet {
         eprintln!(
-            "[scan 3/4] Running Lean 4 AutoProve + con-ron replay & overflow prober ({} function(s) in {} batch(es), jobs={}) ...",
-            total_isolated_queued, total_batches, args.jobs
+            "[scan 3/4] Running Lean 4 AutoProve + bv_decide SMT + con-ron replay ({} fresh fn(s) in {} batch(es), {} cache hit(s), jobs={}) ...",
+            total_isolated_queued, total_batches, cache_hits, args.jobs
         );
     }
 
@@ -207,51 +286,60 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
     let completed = Mutex::new(0usize);
     let worker_count = args.jobs.min(total_batches.max(1));
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let next = {
-                    let mut guard = match queue.lock() {
+    if total_batches > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let next = {
+                        let mut guard = match queue.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        guard.next()
+                    };
+                    let Some((bid, cname, chunk)) = next else {
+                        break;
+                    };
+                    let batch_out = run_batch(bid, &cname, &chunk, &toolchain);
+                    let done_now = {
+                        let mut c = match completed.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        *c += 1;
+                        *c
+                    };
+                    if !quiet {
+                        eprintln!(
+                            "  [{done_now}/{total_batches}] batch `{cname}#b{bid}` ({} fn(s)) -> {} receipt(s)",
+                            chunk.len(),
+                            batch_out.receipt_count
+                        );
+                    }
+                    let mut acc = match results_acc.lock() {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
-                    guard.next()
-                };
-                let Some((bid, cname, chunk)) = next else {
-                    break;
-                };
-                let batch_out = run_batch(bid, &cname, &chunk, &toolchain);
-                let done_now = {
-                    let mut c = match completed.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    *c += 1;
-                    *c
-                };
-                if !quiet {
-                    eprintln!(
-                        "  [{done_now}/{total_batches}] batch `{cname}#b{bid}` ({} fn(s)) -> {} receipt(s)",
-                        chunk.len(),
-                        batch_out.receipt_count
-                    );
-                }
-                let mut acc = match results_acc.lock() {
-                    Ok(g) => g,
-                    Err(e) => e.into_inner(),
-                };
-                acc.push(batch_out);
-            });
-        }
-    });
+                    acc.push(batch_out);
+                });
+            }
+        });
+    }
 
     let batch_outputs = results_acc.into_inner().unwrap_or_else(|e| e.into_inner());
-    let mut all_verified = Vec::new();
+    let mut all_verified = cached_reports;
     let mut total_receipts = 0usize;
     let mut total_decls = 0u64;
-    let mut sandbox_used = None;
+    let mut sandbox_used = all_verified.iter().find_map(|r| r.sandbox.clone());
     for bo in batch_outputs {
-        all_verified.extend(bo.reports);
+        for r in bo.reports {
+            if cache.is_enabled()
+                && let Some(key) = func_cache_keys.get(&r.isolated_name)
+            {
+                cache.put(key, &r);
+            }
+            all_verified.push(r);
+        }
         total_receipts += bo.receipt_count;
         total_decls += bo.total_replayed_decls;
         if sandbox_used.is_none() && bo.sandbox_used.is_some() {
@@ -260,15 +348,39 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
     }
 
     if !quiet {
-        eprintln!("[scan 4/4] Aggregating coverage and diagnostic report ...");
+        eprintln!("[scan 4/4] Running IEEE-754 float audit & aggregating coverage report ...");
     }
 
-    let v2_scaffolds_emitted = if args.emit_v2_scaffolds
+    let float_audit = if !args.no_float_audit && !args.no_prober {
+        run_float_audit(
+            &census.files,
+            &isolation.excluded,
+            &census.type_index,
+            &toolchain.rustc_bin,
+        )
+    } else {
+        FloatAuditSummary::default()
+    };
+
+    let v2_summary = if args.emit_v2_scaffolds
         && let Some(rdir) = &toolchain.receipts_dir
     {
-        emit_profile_v2_scaffolds(&isolation.excluded, rdir)
+        emit_profile_v2_scaffolds(&isolation.excluded, &census.files, &toolchain, rdir)
     } else {
-        0
+        V2ScaffoldSummary::default()
+    };
+
+    let extra = ScanExtraMetrics {
+        explicit_contracts: contract_book.explicit_contract_count,
+        inferred_invariants: contract_book.inferred_invariant_count(),
+        v2_scaffolds_emitted: v2_summary.emitted,
+        v2_capture_ready: v2_summary.capture_ready,
+        cache_hits,
+        cache_misses,
+        diff_base: args.diff.clone(),
+        diff_changed_files,
+        diff_affected_functions,
+        float_audit,
     };
 
     let report = build_report(
@@ -279,9 +391,7 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         isolation.excluded,
         total_receipts,
         total_decls,
-        contract_book.explicit_contract_count,
-        contract_book.inferred_invariant_count(),
-        v2_scaffolds_emitted,
+        extra,
         sandbox_used,
         started.elapsed().as_millis(),
     );
@@ -381,6 +491,7 @@ fn resolve_scan_toolchain(args: &ScanArgs) -> Result<ScanToolchain, String> {
         sysroot,
         target_triple: "x86_64-unknown-linux-gnu".to_owned(),
         enable_prober: !args.no_prober,
+        enable_smt: !args.no_smt,
         timeout_secs: args.timeout_secs,
         receipts_dir,
     })
@@ -564,7 +675,7 @@ pub async fn io_call() -> usize { 0 }
             "x86_64-unknown-linux-gnu"
         };
         let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
-        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
+        let iso = isolate_repo(&census.files, &census.type_index, &WorkspaceCallGraph::build(&census.files, &census.type_index), &contracts, None, &rustc, host_triple);
         assert_eq!(
             iso.isolated.len(),
             8,
@@ -677,7 +788,7 @@ pub unsafe fn raw_ptr_op(x: usize) -> usize {
             "x86_64-unknown-linux-gnu"
         };
         let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
-        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
+        let iso = isolate_repo(&census.files, &census.type_index, &WorkspaceCallGraph::build(&census.files, &census.type_index), &contracts, None, &rustc, host_triple);
         let by_name: BTreeMap<&str, &IsolatedFunction> = iso
             .isolated
             .iter()
@@ -775,7 +886,7 @@ pub fn guarded_slice_read(data: &[u32], idx: usize) -> u32 {
         } else {
             "x86_64-unknown-linux-gnu"
         };
-        let iso = isolate_repo(&census.files, &census.type_index, &contracts, &rustc, host_triple);
+        let iso = isolate_repo(&census.files, &census.type_index, &WorkspaceCallGraph::build(&census.files, &census.type_index), &contracts, None, &rustc, host_triple);
         let by_name: BTreeMap<&str, &IsolatedFunction> = iso
             .isolated
             .iter()
@@ -810,5 +921,438 @@ pub fn guarded_slice_read(data: &[u32], idx: usize) -> u32 {
             .get(&by_name["unchecked_slice_read"].isolated_name)
             .expect("should catch out-of-bounds slice indexing");
         assert!(oob_bug.panic_message.contains("index out of bounds"));
+    }
+
+    fn test_rustc_and_triple() -> (PathBuf, &'static str) {
+        let sysroot = resolve_host_rustc_sysroot().unwrap();
+        let rustc = sysroot.join("bin/rustc");
+        let rustc = if rustc.is_file() {
+            rustc
+        } else {
+            PathBuf::from("rustc")
+        };
+        let host_triple = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        (rustc, host_triple)
+    }
+
+    #[test]
+    fn pillars_1_and_4_cross_file_inlining_cache_and_diff_closure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("config.rs"),
+            r#"
+pub struct ModelCfg {
+    pub hidden_size: usize,
+    pub num_heads: usize,
+}
+impl ModelCfg {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.num_heads == 0 {
+            return Err("zero heads".to_owned());
+        }
+        Ok(())
+    }
+    pub fn head_dim(&self) -> usize {
+        self.hidden_size / self.num_heads
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("math.rs"),
+            r#"
+pub fn round_up_16(x: usize) -> usize {
+    x.wrapping_add(15) & !15usize
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("kernel.rs"),
+            r#"
+pub fn kv_stride(cfg: &ModelCfg, seq_len: usize) -> usize {
+    let hd = cfg.head_dim();
+    math::round_up_16(hd.wrapping_mul(seq_len))
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("unrelated.rs"),
+            r#"
+pub fn idle_add(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        assert!(cg.get_pure_method("ModelCfg", "head_dim").is_some());
+        assert!(cg.helpers.contains_key("round_up_16"));
+
+        // Pillar #4: `--diff` expands changed `src/config.rs` to include direct caller `kv_stride`
+        // in `src/kernel.rs`, while excluding `src/unrelated.rs::idle_add`!
+        let mut changed = BTreeSet::new();
+        changed.insert("src/config.rs".to_owned());
+        let diff_targets = cg.expand_diff_targets(&census.files, &changed);
+        assert!(diff_targets.contains(&("src/config.rs".to_owned(), "ModelCfg::head_dim".to_owned())));
+        assert!(diff_targets.contains(&("src/kernel.rs".to_owned(), "kv_stride".to_owned())));
+        assert!(!diff_targets.contains(&("src/unrelated.rs".to_owned(), "idle_add".to_owned())));
+
+        // Pillar #1: `kv_stride` inlines BOTH `cfg.head_dim()` and `math::round_up_16(...)`!
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            Some(&diff_targets),
+            &rustc,
+            host_triple,
+        );
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+        let kv = by_name
+            .get("kv_stride")
+            .expect("kv_stride must be isolated via cross-file inlining");
+        assert!(kv.notes.iter().any(|n| n.contains("ModelCfg::head_dim")));
+        assert!(!by_name.contains_key("idle_add"));
+
+        // Pillar #4: Content-addressed SHA-256 cache hit + automatic invalidation on edit.
+        let cache_tmp = tempfile::tempdir().unwrap();
+        let cache = ScanCache::open(Some(cache_tmp.path()), true);
+        let key1 = cache.compute_key(kv, "tool-fp-v6");
+        let fake_report = crate::scan::prove::VerifiedFunctionReport {
+            crate_name: kv.crate_name.clone(),
+            rel_path: kv.rel_path.clone(),
+            line: kv.line,
+            qual_name: kv.orig_qual_name.clone(),
+            isolated_name: kv.isolated_name.clone(),
+            isolation_tier: kv.tier,
+            isolation_notes: kv.notes.clone(),
+            contracts_applied: kv.contracts.notes.clone(),
+            verdict: crate::scan::prove::FunctionVerdict::VerifiedStrict,
+            lean_replayed: true,
+            replay_declarations: Some(1234),
+            sandbox: Some("macos_seatbelt".to_owned()),
+            receipt_path: None,
+            mir_overflow_asserts: Vec::new(),
+            smt_overflow_proven: true,
+            smt_postcond_proven: false,
+            from_cache: false,
+            counterexample: None,
+            diagnostic: None,
+        };
+        cache.put(&key1, &fake_report);
+        let hit = cache.get(&key1, kv).expect("cache should hit");
+        assert!(hit.from_cache);
+        assert!(hit.smt_overflow_proven);
+        assert_eq!(hit.replay_declarations, Some(1234));
+
+        let mut modified = (*kv).clone();
+        modified.fn_source.push_str(" /* edited */");
+        let key2 = cache.compute_key(&modified, "tool-fp-v6");
+        assert_ne!(key1, key2);
+        assert!(cache.get(&key2, &modified).is_none());
+    }
+
+    #[test]
+    fn pillars_5_and_6_loops_iterators_adt_generics_and_float_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub enum Span {
+    Empty,
+    Single(u32),
+    Range { start: usize, end: usize },
+}
+
+pub fn span_len(s: Span) -> usize {
+    match s {
+        Span::Empty => 0usize,
+        Span::Single(x) => (x as usize) + 1usize,
+        Span::Range { start, end } => end - start,
+    }
+}
+
+pub fn unrolled_accum(stride: usize) -> usize {
+    let mut acc = 0usize;
+    for i in 0..4 {
+        acc += i * stride;
+    }
+    acc
+}
+
+pub fn bad_chunks(data: &[u32], k: usize) -> usize {
+    let mut count = 0usize;
+    for _c in data.chunks(k) {
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
+pub fn map_sum_overflow(data: &[u32]) -> u32 {
+    data.iter().map(|x| x * 2u32).sum()
+}
+
+pub fn generic_byte_len<T: Copy>(data: &[T]) -> usize {
+    data.len() * std::mem::size_of::<T>()
+}
+
+pub fn float_bad_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    x.clamp(lo, hi)
+}
+
+pub fn float_bad_div(a: f32, b: f32) -> f32 {
+    a / b
+}
+
+pub fn float_safe_half(x: f32) -> f32 {
+    if x.is_finite() { x * 0.5f32 } else { 0.0f32 }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        assert!(census.type_index.adt_enums.contains_key("Span"));
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        // Pillar #5a: stateful constant-bound loop unrolled cleanly (no `for` in Lean source!).
+        let unrolled = by_name
+            .get("unrolled_accum")
+            .expect("unrolled_accum should isolate");
+        assert!(!unrolled.fn_source.contains("for "));
+        assert!(unrolled.notes.iter().any(|n| n.contains("unrolled")));
+
+        // Pillar #5b: iterator `.chunks(k)` & `.map(...).sum()` isolated!
+        assert!(by_name.contains_key("bad_chunks"));
+        assert!(by_name.contains_key("map_sum_overflow"));
+
+        // Pillar #6a: data-carrying ADT enum `Span` isolated!
+        let span_fn = by_name.get("span_len").expect("span_len ADT should isolate");
+        assert!(span_fn.notes.iter().any(|n| n.contains("ADT")));
+
+        // Pillar #6b: generic `generic_byte_len<T: Copy>` monomorphized with `size_of::<T>() -> 4usize`!
+        let gen_fn = by_name
+            .get("generic_byte_len")
+            .expect("generic_byte_len should monomorphize");
+        assert!(gen_fn.notes.iter().any(|n| n.contains("monomorphized<T=u32>")));
+
+        // Prober catches ALL 5 real bugs: `end - start` underflow, unrolled `i * stride` overflow,
+        // `chunks(0)` panic, `map(|x| x * 2).sum()` overflow, and `data.len() * 4` overflow!
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let empty_mir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let cex = probe_counterexamples(&refs, &empty_mir, &rustc);
+        assert!(cex.contains_key(&span_fn.isolated_name), "should catch ADT Range underflow");
+        assert!(cex.contains_key(&unrolled.isolated_name), "should catch unrolled loop overflow");
+        assert!(
+            cex.get(&by_name["bad_chunks"].isolated_name)
+                .is_some_and(|c| c.panic_message.contains("zero chunk")),
+            "should catch chunks(0) panic"
+        );
+        assert!(
+            cex.contains_key(&by_name["map_sum_overflow"].isolated_name),
+            "should catch iterator map/sum overflow"
+        );
+        assert!(
+            cex.contains_key(&gen_fn.isolated_name),
+            "should catch monomorphized generic byte_len overflow"
+        );
+
+        // Pillar #6c: IEEE-754 float safety auditor catches clamp panic, NaN-from-finite (0/0),
+        // and Inf-from-finite (1/0), while confirming `float_safe_half` is clean!
+        let fa = run_float_audit(&census.files, &iso.excluded, &census.type_index, &rustc);
+        assert_eq!(fa.float_functions_audited, 3);
+        assert_eq!(fa.clean_functions, 1);
+        assert!(fa.panic_findings >= 1);
+        assert!(fa.nan_findings >= 1);
+        assert!(fa.inf_findings >= 1);
+    }
+
+    #[test]
+    fn pillar_2_lean_bv_decide_proves_overflow_freedom_and_finds_hidden_sat_bug() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            // Skip gracefully on CI environments without the local Lean + cadical bundle.
+            return;
+        };
+        if !lean.parent().is_some_and(|d| d.join("cadical").is_file()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:requires a <= 1000u32 && b <= 1000u32
+/// @anneal:ensures result >= a
+pub fn safe_bounded_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+pub fn hidden_needle_overflow(x: u32) -> u32 {
+    if x == 305419896u32 {
+        x + 4294967295u32
+    } else {
+        x
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 30,
+            receipts_dir: None,
+        };
+
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let mut fake_mir = BTreeMap::new();
+        for f in &refs {
+            fake_mir.insert(f.isolated_name.clone(), vec!["Overflow(Add)".to_owned()]);
+        }
+
+        let smt = crate::scan::smt_bv::run_smt_batch(&refs, &fake_mir, &tc);
+        let safe_res = smt
+            .get(&by_name["safe_bounded_add"].isolated_name)
+            .expect("safe_bounded_add should have SMT result");
+        assert!(
+            safe_res.overflow_proven,
+            "bv_decide must formally prove safe_bounded_add overflow-free"
+        );
+        assert!(
+            safe_res.postcond_proven,
+            "bv_decide must formally prove @anneal:ensures result >= a"
+        );
+        assert!(safe_res.counterexample.is_none());
+
+        let bug_res = smt
+            .get(&by_name["hidden_needle_overflow"].isolated_name)
+            .expect("hidden_needle_overflow should have SMT result");
+        assert!(!bug_res.overflow_proven);
+        let cex = bug_res
+            .counterexample
+            .as_ref()
+            .expect("bv_decide SAT solver must find hidden needle x=305419896");
+        assert!(
+            cex.args.contains("305419896"),
+            "unexpected SAT witness: {:?}",
+            cex
+        );
+    }
+
+    #[test]
+    fn pillar_3_profile_v2_scaffold_certifies_capture_readiness() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub unsafe fn load_u32_ptr(p: *const u32) -> u32 {
+    unsafe { *p }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            None,
+            &rustc,
+            host_triple,
+        );
+        assert_eq!(iso.excluded.len(), 1);
+        assert_eq!(iso.excluded[0].reason, ExclusionReason::UnsafeCode);
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: false,
+            timeout_secs: 30,
+            receipts_dir: None,
+        };
+        let v2 = emit_profile_v2_scaffolds(&iso.excluded, &census.files, &tc, out_dir.path());
+        assert_eq!(v2.emitted, 1);
+        assert_eq!(
+            v2.capture_ready, 1,
+            "pure pointer unsafe fn must certify mir_profile_version == 2 capture readiness"
+        );
     }
 }

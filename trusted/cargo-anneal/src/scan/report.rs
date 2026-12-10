@@ -14,9 +14,25 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use serde::Serialize;
 
 use super::{
+    float_audit::{FloatAuditSummary, FloatFindingKind},
     isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
     prove::{FunctionVerdict, VerifiedFunctionReport},
 };
+
+/// Auxiliary v6 scan metrics aggregated into [`ScanSummary`].
+#[derive(Clone, Debug, Default)]
+pub struct ScanExtraMetrics {
+    pub explicit_contracts: usize,
+    pub inferred_invariants: usize,
+    pub v2_scaffolds_emitted: usize,
+    pub v2_capture_ready: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub diff_base: Option<String>,
+    pub diff_changed_files: usize,
+    pub diff_affected_functions: usize,
+    pub float_audit: FloatAuditSummary,
+}
 
 /// Per-crate verification and coverage counts.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -55,9 +71,18 @@ pub struct ScanSummary {
     pub lean_verified_coverage_pct: f64,
     pub receipts_emitted: usize,
     pub total_replayed_declarations: u64,
+    pub smt_overflow_proven: usize,
+    pub smt_postcond_proven: usize,
     pub explicit_contracts: usize,
     pub inferred_invariants: usize,
     pub v2_scaffolds_emitted: usize,
+    pub v2_capture_ready: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_base: Option<String>,
+    pub diff_changed_files: usize,
+    pub diff_affected_functions: usize,
     pub sandbox: String,
     pub elapsed_ms: u128,
 }
@@ -74,6 +99,7 @@ pub struct RepoScanReport {
     pub verified_functions: Vec<VerifiedFunctionReport>,
     pub unproven_functions: Vec<VerifiedFunctionReport>,
     pub excluded_functions: Vec<ExcludedFunction>,
+    pub float_audit: FloatAuditSummary,
 }
 
 /// Aggregate raw per-function verification and exclusion records into a
@@ -87,9 +113,7 @@ pub fn build_report(
     mut excluded: Vec<ExcludedFunction>,
     receipts_emitted: usize,
     total_replayed_declarations: u64,
-    explicit_contracts: usize,
-    inferred_invariants: usize,
-    v2_scaffolds_emitted: usize,
+    extra: ScanExtraMetrics,
     sandbox: Option<String>,
     elapsed_ms: u128,
 ) -> RepoScanReport {
@@ -127,6 +151,8 @@ pub fn build_report(
     let mut verified_risk = 0usize;
     let mut refuted_count = 0usize;
     let mut unproven_count = 0usize;
+    let mut smt_overflow_proven = 0usize;
+    let mut smt_postcond_proven = 0usize;
 
     let mut refuted_bugs = Vec::new();
     let mut overflow_risks = Vec::new();
@@ -134,6 +160,12 @@ pub fn build_report(
     let mut unproven_functions = Vec::new();
 
     for r in results {
+        if r.smt_overflow_proven {
+            smt_overflow_proven += 1;
+        }
+        if r.smt_postcond_proven {
+            smt_postcond_proven += 1;
+        }
         match r.isolation_tier {
             IsolationTier::L0ExactPure => isolated_l0 += 1,
             IsolationTier::L1FieldProjected => isolated_l1 += 1,
@@ -230,15 +262,23 @@ pub fn build_report(
         lean_verified_coverage_pct: pct(lean_verified_total + refuted_count, total_functions),
         receipts_emitted,
         total_replayed_declarations,
-        explicit_contracts,
-        inferred_invariants,
-        v2_scaffolds_emitted,
+        smt_overflow_proven,
+        smt_postcond_proven,
+        explicit_contracts: extra.explicit_contracts,
+        inferred_invariants: extra.inferred_invariants,
+        v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
+        v2_capture_ready: extra.v2_capture_ready,
+        cache_hits: extra.cache_hits,
+        cache_misses: extra.cache_misses,
+        diff_base: extra.diff_base,
+        diff_changed_files: extra.diff_changed_files,
+        diff_affected_functions: extra.diff_affected_functions,
         sandbox: sandbox.unwrap_or_else(|| "none".to_owned()),
         elapsed_ms,
     };
 
     RepoScanReport {
-        schema_version: 1,
+        schema_version: 2,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -247,6 +287,7 @@ pub fn build_report(
         verified_functions,
         unproven_functions,
         excluded_functions: excluded,
+        float_audit: extra.float_audit,
     }
 }
 
@@ -276,11 +317,32 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         "  Containment: {} ({} Receipt v3 bundle(s), {} con-ron replayed decls)",
         s.sandbox, s.receipts_emitted, s.total_replayed_declarations
     );
+    if s.smt_overflow_proven > 0 || s.smt_postcond_proven > 0 {
+        let _ = writeln!(
+            out,
+            "  BitVec SMT : {} overflow-free proof(s), {} @anneal:ensures postcondition proof(s) via Lean 4 bv_decide",
+            s.smt_overflow_proven, s.smt_postcond_proven
+        );
+    }
     if s.explicit_contracts > 0 || s.inferred_invariants > 0 || s.v2_scaffolds_emitted > 0 {
         let _ = writeln!(
             out,
-            "  Contracts  : {} explicit contract(s), {} inferred validate() invariant(s), {} Profile v2 scaffold(s)",
-            s.explicit_contracts, s.inferred_invariants, s.v2_scaffolds_emitted
+            "  Contracts  : {} explicit contract(s), {} inferred validate() invariant(s), {} Profile v2 scaffold(s) ({} capture-ready)",
+            s.explicit_contracts, s.inferred_invariants, s.v2_scaffolds_emitted, s.v2_capture_ready
+        );
+    }
+    if s.cache_hits > 0 || s.diff_base.is_some() {
+        let diff_str = match &s.diff_base {
+            Some(base) => format!(
+                " | diff({base}): {} file(s), {} fn(s)",
+                s.diff_changed_files, s.diff_affected_functions
+            ),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  Incremental: {} cache hit(s), {} freshly verified{diff_str}",
+            s.cache_hits, s.cache_misses
         );
     }
     let _ = writeln!(out, "  Timing     : {:.2}s", (s.elapsed_ms as f64) / 1000.0);
@@ -438,6 +500,45 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 u.qual_name,
                 u.isolation_tier.as_str(),
                 u.diagnostic.as_deref().unwrap_or("unproven")
+            );
+        }
+    }
+
+    if report.float_audit.float_functions_audited > 0 {
+        let fa = &report.float_audit;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "IEEE-754 FLOAT ADVERSARIAL AUDIT (dynamic probing, separate from Lean 4 integer proofs):"
+        );
+        let _ = writeln!(
+            out,
+            "  Audited {} of {} float function(s): {} clean, {} panic(s), {} NaN-from-finite, {} Inf-from-finite",
+            fa.float_functions_audited,
+            fa.float_functions_discovered,
+            fa.clean_functions,
+            fa.panic_findings,
+            fa.nan_findings,
+            fa.inf_findings
+        );
+        let limit = if verbose { fa.findings.len() } else { 10 };
+        for f in fa.findings.iter().take(limit) {
+            let tag = match f.kind {
+                FloatFindingKind::Panic => "FLOAT-PANIC",
+                FloatFindingKind::NanFromFinite => "FLOAT-NAN",
+                FloatFindingKind::InfFromFinite => "FLOAT-INF",
+            };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` on ({}) -> {}",
+                f.rel_path, f.line, f.qual_name, f.sample_args, f.detail
+            );
+        }
+        if fa.findings.len() > limit {
+            let _ = writeln!(
+                out,
+                "  ... and {} more float finding(s) (pass -v or --report-out)",
+                fa.findings.len() - limit
             );
         }
     }
