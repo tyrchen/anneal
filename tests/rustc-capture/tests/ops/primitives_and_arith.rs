@@ -886,11 +886,11 @@ pub fn selected(x: usize, y: i32, p: LayoutPair) -> (usize, bool, i32) {
     bad_fixture.assert_no_capture_artifacts();
 }
 
-/// Profile v2 captures `f32` and `f64` as opaque bit patterns: arguments,
-/// returns, struct fields, constants (as exact bit patterns), reads and writes
-/// through raw pointers, and transmutes to and from integers of the same size.
-/// Every operation that interprets the bits stays refused: arithmetic,
-/// negation, comparisons, numeric casts, other transmutes, and `f32::to_bits`.
+/// Profile v2 captures `f32` and `f64` bit patterns: arguments, returns,
+/// struct fields, constants (as exact bit patterns), reads and writes through
+/// raw pointers, and transmutes to and from integers of the same size.
+/// Operations with rounding or NaN-payload nondeterminism stay refused: float
+/// arithmetic, numeric casts, other transmutes, and `f32::to_bits`.
 #[test]
 fn profile_v2_captures_floats_as_opaque_bit_patterns() {
     let source = b"
@@ -930,9 +930,10 @@ pub fn selected(x: f32, p: Pair, out: *mut f64) -> (f32, Pair) {
 
     for (name, bad_src, needle) in [
         ("add", "pub fn selected(x: f32) -> f32 { x + x }\n", "invalid arithmetic operand"),
-        ("neg", "pub fn selected(x: f64) -> f64 { -x }\n", "Neg"),
-        ("cmp", "pub fn selected(x: f32, y: f32) -> bool { x < y }\n", "invalid comparison"),
-        ("eq", "pub fn selected(x: f64, y: f64) -> bool { x == y }\n", "invalid comparison"),
+        ("sub", "pub fn selected(x: f64) -> f64 { x - x }\n", "invalid arithmetic operand"),
+        ("mul", "pub fn selected(x: f32) -> f32 { x * x }\n", "invalid arithmetic operand"),
+        ("div", "pub fn selected(x: f64) -> f64 { x / x }\n", "invalid arithmetic operand"),
+        ("rem", "pub fn selected(x: f32) -> f32 { x % x }\n", "invalid arithmetic operand"),
         ("float_to_int", "pub fn selected(x: f32) -> u32 { x as u32 }\n", "FloatToInt"),
         ("int_to_float", "pub fn selected(x: u32) -> f32 { x as f32 }\n", "IntToFloat"),
         ("float_to_float", "pub fn selected(x: f32) -> f64 { x as f64 }\n", "FloatToFloat"),
@@ -1073,4 +1074,47 @@ pub unsafe fn selected(p: *mut [u8], q: *const u32) -> u32 {
         assert!(fail.to_string().contains(needle), "{name}: expected {needle:?} in {fail}");
         bad.assert_no_capture_artifacts();
     }
+}
+
+/// Profile v2 captures IEEE-754 unary negation (`UnOp::Neg`) and all six
+/// IEEE-754 partial-order comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) on
+/// `f32` and `f64`, including `zerocopy`-style byte-wrapper `Neg` patterns and
+/// constant-only float comparisons.
+#[test]
+fn profile_v2_captures_float_neg_and_comparisons() {
+    let source = b"
+pub struct F32Wrap(pub [u8; 4]);
+
+pub fn neg_f32_wrap(x: F32Wrap) -> F32Wrap {
+    let raw = u32::from_le_bytes(x.0);
+    let f: f32 = unsafe { core::mem::transmute(raw) };
+    let neg = -f;
+    let out: u32 = unsafe { core::mem::transmute(neg) };
+    F32Wrap(out.to_le_bytes())
+}
+
+pub fn selected(a: f32, b: f32, x: f64, y: f64) -> (f32, f64, bool, bool) {
+    let na = -a;
+    let nx = -x;
+    let cmp32 = (a == b) ^ (a != b) ^ (a < b) ^ (a <= b) ^ (a > b) ^ (a >= b);
+    let cmp64 = (x == y) ^ (x != y) ^ (x < y) ^ (x <= y) ^ (x > y) ^ (x >= y);
+    let const_cmp = 1.0_f64 < 2.0_f64;
+    (na, nx, cmp32 ^ cmp64, const_cmp)
+}
+";
+    let fixture = Capture::new(source);
+    let out = fixture.selected_command().output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(status(&out)["status"], "captured");
+    let lean = fixture.lean_source();
+    assert!(lean.contains("Trusted.MirAst.UnOp.neg"), "{lean}");
+    for op in ["eq", "ne", "lt", "le", "gt", "ge"] {
+        assert!(lean.contains(&format!("Trusted.MirAst.BinOp.{op}")), "missing {op} in {lean}");
+    }
+
+    let wrap_fixture = Capture::new(source);
+    let wrap_out = wrap_fixture.command().arg("--select=neg_f32_wrap").output().unwrap();
+    assert_eq!(wrap_out.status.code(), Some(0), "{wrap_out:?}");
+    assert_eq!(status(&wrap_out)["status"], "captured");
+    assert!(wrap_fixture.lean_source().contains("Trusted.MirAst.UnOp.neg"));
 }

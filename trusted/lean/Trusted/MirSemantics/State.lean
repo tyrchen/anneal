@@ -755,8 +755,8 @@ mutual
     | .recAdt _ defn => tyHasRefV2 defn
     | .vec _ => true
     -- A back edge is under a `Box` or `Vec` of its binder, already counted.
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .unit | .never | .char
-    | .ordering | .enum _ | .rawPtr _ _ | .slice _ | .str | .fmtFormatter
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .unit | .never
+    | .char | .ordering | .enum _ | .rawPtr _ _ | .slice _ | .str | .fmtFormatter
     | .recSelf _ | .dynTrait _ | .dynMetadata _
     | .unsupported => false
 
@@ -770,7 +770,8 @@ projection's index local). -/
 noncomputable def projElemMentionsLocalV2 (lid : LocalId) :
     ProjectionElem → Bool
   | .index i => Nat.beq i lid
-  | .deref | .field _ _ | .constantIndex _ _ _ | .downcast _ | .unsupported =>
+  | .deref | .field _ _ | .constantIndex _ _ _ | .subslice _ _ _
+  | .downcast _ | .unsupported =>
     false
 
 /-- Return `true` when `p` accesses local `lid`, as its base local or as the
@@ -871,6 +872,12 @@ noncomputable def stmtRespectsFakePtrMetadataLocalV2 (locals : List MirTy)
       true
   -- A `PlaceMention` evaluates its place, so it may not read the local.
   | .placeMention p => !placeMentionsLocalV2 lid p
+  -- Statement intrinsics evaluate their operands, so they may not read the
+  -- fake-metadata local.
+  | .intrinsicAssume cond => !operandMentionsLocalV2 lid cond
+  | .intrinsicCopyNonoverlapping _ src dst count =>
+    !operandMentionsLocalV2 lid src && !operandMentionsLocalV2 lid dst &&
+      !operandMentionsLocalV2 lid count
   | .storageLive _ | .storageDead _ | .nop | .unsupported => true
 
 /-- Return `true` when local `lid` of `body` is a compiler-synthesized
@@ -1075,6 +1082,7 @@ structure StateTb where
   allocRootTags : List (AllocId × Nat)
   callerMem : CallerMemory := ⟨[]⟩
   mem : MemoryState
+  exposedTags : List (AllocId × Nat) := []
 
 /-- Initialize local tag slots from explicit pre-reborrowed `argTags`. -/
 noncomputable def tbInitCallLocalTags (argCount : Nat)

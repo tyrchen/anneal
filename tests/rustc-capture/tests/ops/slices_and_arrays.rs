@@ -563,6 +563,53 @@ fn profile_v2_lowers_non_usize_owned_ranges_to_layout_structs() {
     assert!(lean.contains("Trusted.MirAst.Rvalue.aggregateRangeTo "), "{lean}");
 }
 
+/// `RangeInclusive<I>`, `RangeToInclusive<I>` (across integer widths including
+/// `usize` and `isize`), and `RangeFull` lower to layout-verified synthetic
+/// `MirTy.struct_` values, and `const` `RangeInclusive` / `RangeFull` items
+/// capture cleanly under `--scope=crate`.
+#[test]
+fn profile_v2_lowers_range_inclusive_to_inclusive_and_full_to_synthetic_structs() {
+    let source = br#"
+use core::ops::{RangeFull, RangeInclusive, RangeToInclusive};
+
+const CONST_INC: RangeInclusive<u32> = 1..=5;
+const CONST_FULL: RangeFull = ..;
+
+pub fn inc_u8_id(r: RangeInclusive<u8>) -> RangeInclusive<u8> { r }
+pub fn inc_u16_id(r: RangeInclusive<u16>) -> RangeInclusive<u16> { r }
+pub fn inc_u32_id(r: RangeInclusive<u32>) -> RangeInclusive<u32> { r }
+pub fn inc_u64_id(r: RangeInclusive<u64>) -> RangeInclusive<u64> { r }
+pub fn inc_u128_id(r: RangeInclusive<u128>) -> RangeInclusive<u128> { r }
+pub fn inc_i8_id(r: RangeInclusive<i8>) -> RangeInclusive<i8> { r }
+pub fn inc_i16_id(r: RangeInclusive<i16>) -> RangeInclusive<i16> { r }
+pub fn inc_i32_id(r: RangeInclusive<i32>) -> RangeInclusive<i32> { r }
+pub fn inc_i64_id(r: RangeInclusive<i64>) -> RangeInclusive<i64> { r }
+pub fn inc_i128_id(r: RangeInclusive<i128>) -> RangeInclusive<i128> { r }
+pub fn inc_isize_id(r: RangeInclusive<isize>) -> RangeInclusive<isize> { r }
+pub fn inc_usize_id(r: RangeInclusive<usize>) -> RangeInclusive<usize> { r }
+pub fn inc_const_val() -> RangeInclusive<u32> { CONST_INC }
+pub fn inc_size_of() -> usize { core::mem::size_of::<RangeInclusive<u32>>() }
+pub fn to_inc_u16_make(end: u16) -> RangeToInclusive<u16> { ..=end }
+pub fn to_inc_usize_end(r: RangeToInclusive<usize>) -> usize { r.end }
+pub fn full_make() -> RangeFull { .. }
+pub fn full_const_val() -> RangeFull { CONST_FULL }
+pub fn full_size_of() -> usize { core::mem::size_of::<RangeFull>() }
+"#;
+    let fixture = Capture::new(source);
+    let out = fixture.command().arg("--scope=crate").output().unwrap();
+    assert!(
+        out.status.success(),
+        "inclusive/full ranges should capture cleanly:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let manifest = fixture.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2);
+    let lean = std::fs::read_to_string(fixture.output.join("Captured.lean")).unwrap();
+    assert!(lean.contains("Trusted.MirAst.MirTy.struct_"), "{lean}");
+    compile_captured_lean_if_trusted_sources_present(&fixture.output.join("Captured.lean"));
+}
+
 /// Non-owned-data range index types (references, raw pointers, layout-less
 /// primitive tuples, and `usize` ranges) must fail closed.
 #[test]
@@ -645,9 +692,19 @@ fn profile_v2_refuses_uninhabited_recursive_spoofed_and_const_ranges() {
             "recursive occurrence inside synthetic struct",
         ),
         (
-            "range-inclusive-u64",
+            "range-inclusive-start-unmodeled-call",
             &b"pub fn selected(r: core::ops::RangeInclusive<u64>) -> u64 { *r.start() }\n"[..],
-            "unsupported type",
+            "unsupported core/alloc call",
+        ),
+        (
+            "range-inclusive-shared-ref-idx",
+            &b"pub fn selected<'a>(r: core::ops::RangeInclusive<&'a u64>) -> core::ops::RangeInclusive<&'a u64> { r }\n"[..],
+            "unsupported range index type",
+        ),
+        (
+            "range-inclusive-infallible-uninhabited",
+            &b"pub fn selected(r: core::ops::RangeInclusive<core::convert::Infallible>) -> core::ops::RangeInclusive<core::convert::Infallible> { r }\n"[..],
+            "uninhabited structs are unsupported",
         ),
         (
             "local-spoof-range-u64",
@@ -917,4 +974,191 @@ fn refuses_unsupported_slice_raw_parts_element_types_in_v3() {
         let failure = status(&out);
         assert_eq!(failure["status"], "unsupported", "{name}: {failure}");
     }
+}
+
+/// Verbatim `zerocopy` mixed reference + raw-pointer targets
+/// (`<&mut [u8] as SplitByteSlice>::split_at_unchecked` and
+/// `util::copy_unchecked` with `#[inline(always)]` + `debug_assert!`) and
+/// mixed pointer-arithmetic bodies (`byte_add` / `offset`) capture cleanly
+/// under `--experimental-tree-borrows --panic=abort`, while mixing `Vec`/`Box`
+/// heap handles with raw pointers stays fail-closed even in Profile v3.
+#[test]
+fn captures_verbatim_zerocopy_mixed_ref_raw_ptr_patterns_in_v3() {
+    let src = br#"
+pub unsafe trait SplitByteSlice: Sized {
+    unsafe fn split_at_unchecked(self, mid: usize) -> (Self, Self);
+}
+
+unsafe impl SplitByteSlice for &mut [u8] {
+    #[inline]
+    unsafe fn split_at_unchecked(self, mid: usize) -> (Self, Self) {
+        use core::slice::from_raw_parts_mut;
+        let l_ptr = self.as_mut_ptr();
+        let r_ptr = unsafe { l_ptr.add(mid) };
+        let l_len = mid;
+        let r_len = unsafe { self.len().unchecked_sub(mid) };
+        unsafe {
+            (
+                from_raw_parts_mut(l_ptr, l_len),
+                from_raw_parts_mut(r_ptr, r_len),
+            )
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) unsafe fn copy_unchecked(src: &[u8], dst: &mut [u8]) {
+    debug_assert!(src.len() <= dst.len());
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len());
+    }
+}
+
+pub unsafe fn mixed_ptr_byte_add_and_offset(s: &mut [u8], mid: usize) -> &mut [u8] {
+    let p = s.as_mut_ptr();
+    let q = unsafe { p.byte_add(mid) };
+    let r = unsafe { q.offset(0) };
+    unsafe { core::slice::from_raw_parts_mut(r, s.len().unchecked_sub(mid)) }
+}
+"#;
+    let cap = Capture::new(src);
+    let out = cap
+        .command()
+        .args([
+            "--experimental-tree-borrows",
+            "--panic=abort",
+            "--select=<&mut [u8] as SplitByteSlice>::split_at_unchecked",
+            "--select=copy_unchecked",
+            "--select=mixed_ptr_byte_add_and_offset",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "capture failed:\n{}\n{}", stdout(&out), stderr(&out));
+    let manifest = cap.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 3, "{manifest}");
+    let lean_path = cap.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    for needle in [
+        "CoreCallOp.sliceAsPtr",
+        "CoreCallOp.sliceAsMutPtr",
+        "CoreCallOp.sliceFromRawPartsMut",
+        "CoreCallOp.ptrAdd",
+        "CoreCallOp.ptrByteAdd",
+        "CoreCallOp.ptrOffset",
+        "CoreCallOp.ptrCopyNonoverlapping",
+        "CoreCallOp.panicAbort",
+    ] {
+        assert!(lean.contains(needle), "missing {needle} in:\n{lean}");
+    }
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
+
+    // Profile v3 Tree Borrows must still refuse mixing `Vec`/`Box` heap
+    // handles with non-fake raw-pointer locals.
+    for (name, bad_src) in [
+        (
+            "vec-plus-raw-ptr",
+            "pub fn selected(v: Vec<u8>, p: *const u8) -> (usize, *const u8) { (v.len(), p) }\n",
+        ),
+        (
+            "box-plus-raw-ptr",
+            "pub fn selected(b: Box<u8>, p: *const u8) -> (u8, *const u8) { (*b, p) }\n",
+        ),
+    ] {
+        let bad_cap = Capture::new(bad_src.as_bytes());
+        let bad_out = bad_cap
+            .command()
+            .args([
+                "--experimental-tree-borrows",
+                "--panic=abort",
+                "--select=selected",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_out.status.code(), Some(1), "{name}: {bad_out:?}");
+        let failure = status(&bad_out);
+        assert_eq!(failure["status"], "unsupported", "{name}: {failure}");
+        assert!(
+            failure.to_string().contains("mixes Vec/Box heap-handle and raw-pointer locals"),
+            "{name}: {failure}"
+        );
+    }
+}
+
+#[test]
+fn profile_v2_captures_subslice_projections() {
+    let src = br#"
+        pub fn slice_mid_len(s: &[u8]) -> usize {
+            match s {
+                [_, m @ .., _] => m.len(),
+                _ => 0,
+            }
+        }
+
+        pub fn slice_mut_subslice(s: &mut [u8]) -> usize {
+            match s {
+                [_, m @ .., _] => {
+                    if !m.is_empty() {
+                        m[0] = 7;
+                    }
+                    m.len()
+                }
+                _ => 0,
+            }
+        }
+
+        pub fn slice_nested_subslice(s: &[u8]) -> &[u8] {
+            match s {
+                [_, mid @ .., _] => match mid {
+                    [_, inner @ ..] => inner,
+                    _ => &[],
+                },
+                _ => &[],
+            }
+        }
+
+        pub fn array_subslice_val(a: [u8; 5]) -> [u8; 3] {
+            let [_, mid @ .., _] = a;
+            mid
+        }
+
+        pub fn array_subslice_ref(a: &[u8; 5]) -> &[u8; 3] {
+            let [_, mid @ .., _] = a;
+            mid
+        }
+
+        pub fn array_subslice_mut(a: &mut [u8; 5]) -> &mut [u8; 3] {
+            let [_, mid @ .., _] = a;
+            mid
+        }
+
+        pub fn array_empty_subslice(a: &[u8; 3]) -> &[u8; 0] {
+            let [_, _, _, rest @ ..] = a;
+            rest
+        }
+    "#;
+    let cap = Capture::new(src);
+    let out = cap
+        .command()
+        .args([
+            "--panic=abort",
+            "--select=slice_mid_len",
+            "--select=slice_mut_subslice",
+            "--select=slice_nested_subslice",
+            "--select=array_subslice_val",
+            "--select=array_subslice_ref",
+            "--select=array_subslice_mut",
+            "--select=array_empty_subslice",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "capture failed:\n{}\n{}", stdout(&out), stderr(&out));
+    let manifest = cap.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2, "{manifest}");
+    let cap_json = std::fs::read_to_string(cap.output.join("capture.json")).unwrap();
+    assert!(cap_json.contains("\"kind\": \"subslice\""), "{cap_json}");
+    let lean_path = cap.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    assert!(lean.contains("Trusted.MirAst.ProjectionElem.subslice"), "{lean}");
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
 }

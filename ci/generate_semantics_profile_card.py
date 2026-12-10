@@ -13,7 +13,7 @@ Mechanically extracts pinned revisions, file inventories, `Trusted.MirAst` /
 `Trusted.MirModel` constructors, `TrustedBoundary.lean`-enforced Pass 2
 `*Claim` definitions, MiniRust theorem lists, and anchor counts from
 `trusted/audit/TrustedBoundary.lean`, `trusted/correspondence/`,
-`correspondence/`, `trusted/lean/`, `trusted/anneal-lean-host/src/trusted_bundle.rs`,
+`correspondence/`, `trusted/lean/`, `trusted/cargo-anneal/src/trusted_bundle.rs`,
 and upstream pin manifests (`vendor/lean-miri/UPSTREAM_PIN.json`,
 `vendor/minirust/UPSTREAM_PIN.json`, `ci/miri_oracle_pin.json`).
 
@@ -480,7 +480,7 @@ def collect_profile_card_data(repo_root: Path) -> dict[str, object]:
     repo_root = repo_root.resolve()
 
     bundle_src = _require_regular_file(
-        repo_root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+        repo_root / "trusted/cargo-anneal/src/trusted_bundle.rs",
         "trusted_bundle.rs",
         root=repo_root,
     ).decode("utf-8")

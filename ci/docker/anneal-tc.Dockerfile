@@ -61,7 +61,6 @@ COPY flake.nix /tmp/anneal-seed/anneal/flake.nix
 COPY flake.lock /tmp/anneal-seed/anneal/flake.lock
 COPY Cargo.toml /tmp/anneal-seed/anneal/Cargo.toml
 COPY Cargo.lock /tmp/anneal-seed/anneal/Cargo.lock
-COPY trusted/anneal-lean-host/Cargo.toml /tmp/anneal-seed/anneal/trusted/anneal-lean-host/Cargo.toml
 COPY trusted/anneal-tcb-verify/Cargo.toml /tmp/anneal-seed/anneal/trusted/anneal-tcb-verify/Cargo.toml
 COPY trusted/audit/Cargo.toml /tmp/anneal-seed/anneal/trusted/audit/Cargo.toml
 COPY trusted/cargo-anneal/Cargo.toml /tmp/anneal-seed/anneal/trusted/cargo-anneal/Cargo.toml
@@ -84,7 +83,6 @@ RUN mkdir -p /opt/anneal-nix/lean-toolchain /opt/anneal-nix/rust-toolchain \
       /tmp/anneal-seed/anneal/ci \
       /tmp/anneal-seed/anneal/correspondence \
       /tmp/anneal-seed/anneal/theory \
-      /tmp/anneal-seed/anneal/trusted/anneal-lean-host/src \
       /tmp/anneal-seed/anneal/trusted/anneal-tcb-verify/src \
       /tmp/anneal-seed/anneal/trusted/audit/TrustedBoundary \
       /tmp/anneal-seed/anneal/trusted/audit/src \
@@ -108,8 +106,6 @@ RUN mkdir -p /opt/anneal-nix/lean-toolchain /opt/anneal-nix/rust-toolchain \
       /tmp/anneal-seed/anneal/trusted/audit/SpecPreflight.lean \
       /tmp/anneal-seed/anneal/trusted/audit/TrustedBoundary.lean \
       /tmp/anneal-seed/anneal/trusted/audit/library-lock.json \
-      /tmp/anneal-seed/anneal/trusted/anneal-lean-host/src/lib.rs \
-      /tmp/anneal-seed/anneal/trusted/anneal-lean-host/src/trusted_bundle.rs \
       /tmp/anneal-seed/anneal/trusted/anneal-tcb-verify/src/lib.rs \
       /tmp/anneal-seed/anneal/trusted/anneal-tcb-verify/src/main.rs \
       /tmp/anneal-seed/anneal/trusted/audit/src/lib.rs \
@@ -117,6 +113,7 @@ RUN mkdir -p /opt/anneal-nix/lean-toolchain /opt/anneal-nix/rust-toolchain \
       /tmp/anneal-seed/anneal/trusted/cargo-anneal/examples/regenerate_bundle.rs \
       /tmp/anneal-seed/anneal/trusted/cargo-anneal/src/lib.rs \
       /tmp/anneal-seed/anneal/trusted/cargo-anneal/src/main.rs \
+      /tmp/anneal-seed/anneal/trusted/cargo-anneal/src/trusted_bundle.rs \
       /tmp/anneal-seed/anneal/trusted/core-verified/src/lib.rs \
       /tmp/anneal-seed/anneal/trusted/mir-ir/src/lib.rs \
       /tmp/anneal-seed/anneal/trusted/rustc-capture/src/lib.rs \

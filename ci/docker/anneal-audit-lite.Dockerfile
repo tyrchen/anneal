@@ -122,7 +122,6 @@ RUN mkdir -p /opt/anneal-nix/lean-toolchain /opt/anneal-nix/runtime-libs && \
 
 COPY Cargo.toml /tmp/anneal-cargo-seed/Cargo.toml
 COPY Cargo.lock /tmp/anneal-cargo-seed/Cargo.lock
-COPY trusted/anneal-lean-host/Cargo.toml /tmp/anneal-cargo-seed/trusted/anneal-lean-host/Cargo.toml
 COPY trusted/anneal-tcb-verify/Cargo.toml /tmp/anneal-cargo-seed/trusted/anneal-tcb-verify/Cargo.toml
 COPY trusted/audit/Cargo.toml /tmp/anneal-cargo-seed/trusted/audit/Cargo.toml
 COPY trusted/cargo-anneal/Cargo.toml /tmp/anneal-cargo-seed/trusted/cargo-anneal/Cargo.toml
@@ -137,7 +136,6 @@ COPY tests/rustc-capture/Cargo.toml /tmp/anneal-cargo-seed/tests/rustc-capture/C
 COPY tests/itree_diff/Cargo.toml /tmp/anneal-cargo-seed/tests/itree_diff/Cargo.toml
 
 RUN mkdir -p /opt/anneal-cargo-vendor /tmp/vendor-cargo-home \
-      /tmp/anneal-cargo-seed/trusted/anneal-lean-host/src \
       /tmp/anneal-cargo-seed/trusted/anneal-tcb-verify/src \
       /tmp/anneal-cargo-seed/trusted/audit/src \
       /tmp/anneal-cargo-seed/trusted/cargo-anneal/examples \
@@ -151,8 +149,7 @@ RUN mkdir -p /opt/anneal-cargo-vendor /tmp/vendor-cargo-home \
       /tmp/anneal-cargo-seed/tests/differential/src/bin \
       /tmp/anneal-cargo-seed/tests/rustc-capture/src/bin \
       /tmp/anneal-cargo-seed/tests/itree_diff/src/bin && \
-    touch /tmp/anneal-cargo-seed/trusted/anneal-lean-host/src/lib.rs \
-      /tmp/anneal-cargo-seed/trusted/anneal-tcb-verify/src/lib.rs \
+    touch /tmp/anneal-cargo-seed/trusted/anneal-tcb-verify/src/lib.rs \
       /tmp/anneal-cargo-seed/trusted/anneal-tcb-verify/src/main.rs \
       /tmp/anneal-cargo-seed/trusted/audit/src/lib.rs \
       /tmp/anneal-cargo-seed/trusted/audit/src/main.rs \

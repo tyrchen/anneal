@@ -1071,6 +1071,46 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         | .error k => .error k
         | .ok () => .ok (.ptr p)
     | _ => .error .unsupported
+  -- `core::intrinsics::simd::simd_splat` / `core::simd::Simd::<T, N>::splat`
+  -- (`library/core/src/intrinsics/simd/mod.rs` and
+  -- `library/portable-simd/crates/core_simd/src/vector.rs`, `rust-lang/rust`
+  -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`): replicates a validated scalar
+  -- lane value across every lane of an admitted packed SIMD vector.
+  | .simdSplat ty, [(argTy, argVal)] =>
+    match ty with
+    | .simd elem lanes alignLog2 =>
+      if !MirTy.beq dstTy ty || !MirTy.beq argTy elem.toMirTy ||
+          !simdAdmitted elem lanes alignLog2 ||
+          !checkSimdLaneVal elem argVal then
+        .error .unsupported
+      else
+        .ok (.array (List.replicate lanes argVal))
+    | _ => .error .unsupported
+  -- `core::simd::Simd::<T, N>::from_array`: converts a fixed array `[T; N]`
+  -- into the lane-identical packed SIMD vector `Simd<T, N>` (same pin).
+  | .simdFromArray ty, [(.array argElem argLen, .array vs)] =>
+    match ty with
+    | .simd elem lanes alignLog2 =>
+      if !MirTy.beq dstTy ty || !MirTy.beq argElem elem.toMirTy ||
+          !Nat.beq argLen lanes || !simdAdmitted elem lanes alignLog2 ||
+          !checkValV2 (.array vs) ty then
+        .error .unsupported
+      else
+        .ok (.array vs)
+    | _ => .error .unsupported
+  -- `core::simd::Simd::<T, N>::to_array`: extracts the lane values of an
+  -- admitted packed SIMD vector `Simd<T, N>` into `[T; N]` (same pin).
+  | .simdToArray ty, [(.simd argElem argLanes argAlign, .array vs)] =>
+    match ty with
+    | .simd elem lanes alignLog2 =>
+      if !MirTy.beq (.simd argElem argLanes argAlign) ty ||
+          !MirTy.beq dstTy (.array elem.toMirTy lanes) ||
+          !simdAdmitted elem lanes alignLog2 ||
+          !checkValV2 (.array vs) ty then
+        .error .unsupported
+      else
+        .ok (.array vs)
+    | _ => .error .unsupported
   | _, _ => .error .unsupported
 
 /-- Execute any `CoreCallOp` in Profile v2, threading updated `MemoryState`
@@ -1109,7 +1149,8 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .manuallyDropDeref _ _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
-  | .partialEqNe _ =>
+  | .partialEqNe _
+  | .simdSplat _ | .simdFromArray _ | .simdToArray _ =>
     match execCoreCallOp m op args dstTy with
     | .ok v => .ok v m
     | .error k => .fault k
@@ -1330,6 +1371,7 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .usizeUncheckedSub
   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _
+  | .simdSplat _ | .simdFromArray _ | .simdToArray _
   | .tryBranchResult _ _ | .tryBranchOption _
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
   | _ => false
@@ -1737,6 +1779,17 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         | .error k => (.fault k, .none, st2)
         | .ok st3 => (.ok oldVal st3.mem, oldTv, st3)
   | .ptrAdd _ _, _, t0 :: _
+  | .ptrOffset _ _, _, t0 :: _
+  | .ptrSub _ _, _, t0 :: _
+  | .ptrWrappingOffset _ _, _, t0 :: _
+  | .ptrWrappingAdd _ _, _, t0 :: _
+  | .ptrWrappingSub _ _, _, t0 :: _
+  | .ptrByteOffset _ _, _, t0 :: _
+  | .ptrByteAdd _ _, _, t0 :: _
+  | .ptrByteSub _ _, _, t0 :: _
+  | .ptrWrappingByteOffset _ _, _, t0 :: _
+  | .ptrWrappingByteAdd _ _, _, t0 :: _
+  | .ptrWrappingByteSub _ _, _, t0 :: _
   | .ptrSliceFromRawParts _ _, _, t0 :: _
   | .ptrCast _, _, t0 :: _
   | .nonNullNewUnchecked _, _, t0 :: _ => execPure t0

@@ -240,4 +240,30 @@ theorem refute_ops_unop_unsupported_combo :
   ⟨refutes_wf_of_execFault (fuel := 1) rfl,
    refutes_wf_of_execFault (fuel := 1) rfl⟩
 
+/-- Guard `ops_float_unop_wf`: `evalFloatUnOp` rejects signed or wrong-width
+scalar encodings for `f32` with `.unsupported`. -/
+theorem refute_ops_float_unop_wf :
+    (match evalFloatUnOp .neg .f32 (.scalar ⟨.i32, true, BitVec.ofNat 128 0⟩) with
+     | .error .unsupported => True
+     | _ => False) ∧
+    (match evalFloatUnOp .neg .f32 (.scalar ⟨.i64, false, BitVec.ofNat 128 0⟩) with
+     | .error .unsupported => True
+     | _ => False) :=
+  ⟨trivial, trivial⟩
+
+/-- Guard `ops_float_binop_arith_refused`: `evalFloatBinOp` rejects float
+arithmetic operators (such as `.add`) and `.cmp` with `.unsupported`. -/
+theorem refute_ops_float_binop_arith_refused :
+    (match evalFloatBinOp .add .f32
+        (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩)
+        (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩) with
+     | .error .unsupported => True
+     | _ => False) ∧
+    (match evalFloatBinOp .cmp .f64
+        (.scalar ⟨.i64, false, BitVec.ofNat 128 0⟩)
+        (.scalar ⟨.i64, false, BitVec.ofNat 128 0⟩) with
+     | .error .unsupported => True
+     | _ => False) :=
+  ⟨trivial, trivial⟩
+
 end GuardMutation

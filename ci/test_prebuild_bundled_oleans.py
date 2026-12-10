@@ -64,7 +64,7 @@ class PrebuildBundledOleansTests(unittest.TestCase):
 
             (root / "trusted/audit").mkdir(parents=True)
             (root / "trusted/lean/Trusted").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "theory/Anneal").mkdir(parents=True)
 
             inspector = root / "trusted/audit/TrustedBoundary.lean"
@@ -87,7 +87,7 @@ class PrebuildBundledOleansTests(unittest.TestCase):
 
             mir_ast = root / "trusted/lean/Trusted/MirAst.lean"
             mir_ast.write_text("module\nprelude\npublic import Init.Core\n", encoding="utf-8")
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
                 '    "trusted/lean/Trusted/MirAst.lean",\n'
                 '];\n',
@@ -228,7 +228,7 @@ sys.exit(1)
 
             (root / "trusted/audit").mkdir(parents=True)
             (root / "trusted/lean/Trusted").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "theory/Anneal").mkdir(parents=True)
 
             (root / "trusted/audit/TrustedBoundary.lean").write_text(
@@ -254,7 +254,7 @@ sys.exit(1)
             (root / "trusted/lean/Trusted/MirAst.lean").write_text(
                 "prelude\nimport Init.Core\n", encoding="utf-8"
             )
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
                 '    "trusted/lean/Trusted/MirAst.lean",\n'
                 '];\n',
@@ -359,7 +359,7 @@ sys.exit(1)
             (lean_prefix / "lib/lean/Init/Core.olean").write_bytes(b"olean\x02synthetic")
             (root / "trusted/audit").mkdir(parents=True)
             (root / "trusted/lean").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "theory").mkdir(parents=True)
             (root / "trusted/audit/TrustedBoundary.lean").write_text("-- inspector\n", encoding="utf-8")
             (root / "trusted/audit/SpecPreflight.lean").write_text("-- spec preflight\n", encoding="utf-8")
@@ -367,7 +367,7 @@ sys.exit(1)
                 json.dumps({"modules": {"Init.Core": {}}, "graph": {"Init.Core": []}}),
                 encoding="utf-8",
             )
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &["trusted/lean/Trusted.lean"];\n',
                 encoding="utf-8",
             )
@@ -428,7 +428,7 @@ sys.exit(1)
 
             (root / "trusted/audit").mkdir(parents=True)
             (root / "trusted/lean/Trusted").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "theory/Anneal").mkdir(parents=True)
             (root / "trusted/audit/TrustedBoundary.lean").write_text(
                 "-- inspector\n", encoding="utf-8"
@@ -452,7 +452,7 @@ sys.exit(1)
             barrel.write_text("prelude\nimport Trusted.Leaf\n", encoding="utf-8")
             downstream.write_text("prelude\nimport Trusted.Barrel\n", encoding="utf-8")
 
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
                 '    "trusted/lean/Trusted/Leaf.lean",\n'
                 '    "trusted/lean/Trusted/Barrel.lean",\n'
@@ -773,7 +773,7 @@ sys.exit(1)
 
             (root / "trusted/audit").mkdir(parents=True)
             (root / "trusted/lean/Trusted").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "theory/Anneal").mkdir(parents=True)
             (root / "trusted/audit/TrustedBoundary.lean").write_text("-- inspector\n", encoding="utf-8")
             (root / "trusted/audit/SpecPreflight.lean").write_text("-- spec preflight\n", encoding="utf-8")
@@ -788,7 +788,7 @@ sys.exit(1)
             (root / "trusted/lean/Trusted/MirAst.lean").write_text(
                 "module\nprelude\npublic import Init.Core\n", encoding="utf-8"
             )
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
                 '    "trusted/lean/Trusted/MirAst.lean",\n'
                 '];\n',
@@ -1310,7 +1310,7 @@ sys.exit(1)
 
         (root / "trusted/audit").mkdir(parents=True, exist_ok=True)
         (root / "trusted/lean").mkdir(parents=True, exist_ok=True)
-        (root / "trusted/anneal-lean-host/src").mkdir(parents=True, exist_ok=True)
+        (root / "trusted/cargo-anneal/src").mkdir(parents=True, exist_ok=True)
         (root / "theory/Anneal").mkdir(parents=True, exist_ok=True)
 
         src_paths: dict[str, Path] = {}
@@ -1373,7 +1373,7 @@ sys.exit(1)
             tb_sub_block = (
                 f"pub const TRUSTED_BOUNDARY_SUBMODULES: &[&str] = &[\n{tb_sub_lines}];\n"
             )
-        (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+        (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
             f"{tb_sub_block}pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n{bundle_lines}];\n",
             encoding="utf-8",
         )
@@ -2446,13 +2446,13 @@ sys.exit(1)
         # 3. `load_trusted_boundary_submodule_sources` positive + fail-closed.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "trusted/audit/TrustedBoundary").mkdir(parents=True)
             # Absent `trusted_bundle.rs` -> empty list.
             self.assertEqual(
                 prebuild_bundled_oleans.load_trusted_boundary_submodule_sources(root), []
             )
-            tb_rs = root / "trusted/anneal-lean-host/src/trusted_bundle.rs"
+            tb_rs = root / "trusted/cargo-anneal/src/trusted_bundle.rs"
             # Missing const -> empty list.
             tb_rs.write_text("pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[];\n", encoding="utf-8")
             self.assertEqual(
@@ -2493,9 +2493,9 @@ sys.exit(1)
     def test_load_trusted_module_sources_reads_and_validates_candidate_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
-            (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+            (root / "trusted/cargo-anneal/src").mkdir(parents=True)
             (root / "trusted/lean/Trusted").mkdir(parents=True)
-            (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
                 '    "trusted/lean/Trusted.lean",\n'
                 "];\n",

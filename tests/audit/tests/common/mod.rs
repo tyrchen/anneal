@@ -129,9 +129,8 @@ pub fn copy_excluded_workspace_manifests(checkout: &Path, dest_root: &Path) {
 
 /// Copies root `Cargo.toml`, every root `[workspace].members` manifest, every
 /// excluded crate/tool manifest and lockfile (including sub-workspace member
-/// manifests), and the full `trusted/rustc-capture`,
-/// `trusted/anneal-lean-host`, and `trusted/cargo-anneal` trees from
-/// `checkout` into `root`, omitting root `Cargo.lock`, `flake.nix`,
+/// manifests), and the full `trusted/rustc-capture` and `trusted/cargo-anneal`
+/// trees from `checkout` into `root`, omitting root `Cargo.lock`, `flake.nix`,
 /// `flake.lock`, and `trusted/root-manifest.sha256`.
 pub fn copy_cargo_workspace_manifests(checkout: &Path, root: &Path) {
     let root_toml_src = checkout.join("Cargo.toml");
@@ -142,7 +141,7 @@ pub fn copy_cargo_workspace_manifests(checkout: &Path, root: &Path) {
         copy_file(&checkout.join(&rel), &root.join(&rel));
     }
     copy_excluded_workspace_manifests(checkout, root);
-    for rel in ["trusted/rustc-capture", "trusted/anneal-lean-host", "trusted/cargo-anneal"] {
+    for rel in ["trusted/rustc-capture", "trusted/cargo-anneal"] {
         copy_dir_all(&checkout.join(rel), &root.join(rel)).unwrap();
     }
 }

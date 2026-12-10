@@ -35,7 +35,7 @@ use rustc_middle::{
     middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs, SanitizerFnAttrs},
     mir,
     mir::interpret::{AllocRange, Allocation, GlobalAlloc, Provenance},
-    ty::{self, TyCtxt, TypingEnv},
+    ty::{self, TyCtxt, TypeFoldable, TypeSuperFoldable, TypingEnv},
 };
 use rustc_span::def_id::{CrateNum, DefId, LocalDefId};
 use sha2::{Digest, Sha256};
@@ -85,6 +85,45 @@ pub(crate) fn canonical_def_path(tcx: TyCtxt<'_>, def: impl Into<DefId>) -> Stri
     )
 }
 
+/// Replace every `ty::Closure` inside generic arguments with a synthetic type
+/// parameter printed as `{closure@<canonical_def_path>}` so
+/// [`canonical_def_path_with_args`] never embeds local filesystem paths or
+/// source line/column spans into monomorphized instance identities.
+///
+/// Upstream `PrettyPrinter::pretty_print_type` formats local closures via
+/// `span_to_diagnostic_string(def_span)` unless `-Zspan-free-formats` is set,
+/// while printing external or span-free closures via `print_def_path`
+/// (`default_print_def_path` ignores the closure's own three synthetic capture
+/// parameters and forwards only its `parent_count` parent arguments):
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/print/pretty.rs#L954-L988
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/print/mod.rs#L170-L194
+struct SpanFreeClosureFolder<'tcx> {
+    tcx: TyCtxt<'tcx>,
+}
+
+impl<'tcx> ty::TypeFolder<TyCtxt<'tcx>> for SpanFreeClosureFolder<'tcx> {
+    fn cx(&self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+
+    fn fold_ty(&mut self, t: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
+        if let ty::Closure(did, closure_args) = *t.kind() {
+            let generics = self.tcx.generics_of(did);
+            let parent_args = &closure_args[..generics.parent_count.min(closure_args.len())];
+            let path = if parent_args.is_empty() {
+                canonical_def_path(self.tcx, did)
+            } else {
+                let folded_parent =
+                    self.tcx.mk_args_from_iter(parent_args.iter().map(|a| a.fold_with(self)));
+                canonical_def_path_with_args(self.tcx, did, folded_parent)
+            };
+            let sym = rustc_span::Symbol::intern(&format!("{{closure@{path}}}"));
+            return ty::Ty::new_param(self.tcx, u32::MAX, sym);
+        }
+        t.super_fold_with(self)
+    }
+}
+
 /// Print `def` applied to `args` with path trimming and visible-reexport
 /// shortcuts disabled, shared across monomorphized instance identities and
 /// instantiation diagnostics.
@@ -97,8 +136,15 @@ pub(crate) fn canonical_def_path_with_args<'tcx>(
     args: ty::GenericArgsRef<'tcx>,
 ) -> String {
     let def = def.into();
+    let has_closure = args.iter().any(|arg| {
+        arg.walk().any(|sub| sub.as_type().is_some_and(|t| matches!(t.kind(), ty::Closure(..))))
+    });
+    let printed_args =
+        if has_closure { args.fold_with(&mut SpanFreeClosureFolder { tcx }) } else { args };
     rustc_middle::ty::print::with_no_trimmed_paths!(
-        rustc_middle::ty::print::with_no_visible_paths!(tcx.def_path_str_with_args(def, args))
+        rustc_middle::ty::print::with_no_visible_paths!(
+            tcx.def_path_str_with_args(def, printed_args)
+        )
     )
 }
 
@@ -643,13 +689,16 @@ pub(crate) enum CoreRange {
     To,
     From,
     Range,
+    Inclusive,
+    ToInclusive,
+    Full,
 }
 
-/// Classify `def` as sysroot `core::ops::range::{RangeTo, RangeFrom, Range}`
-/// by lang item (`LangItem::{RangeTo, RangeFrom, Range}`, each a
-/// `Target::Struct`), after pinning `def` to the authenticated sysroot `core`
-/// as in [`core_def_path`]. The newer `core::range::{RangeFrom, Range}`
-/// (`RangeFromCopy`, `RangeCopy`) are distinct lang items and stay refused.
+/// Classify `def` as sysroot `core::ops::range::{RangeTo, RangeFrom, Range,
+/// RangeInclusive, RangeToInclusive, RangeFull}`, after pinning `def` to the
+/// authenticated sysroot `core` as in [`core_def_path`]. The newer
+/// `core::range::{RangeFrom, Range}` (`RangeFromCopy`, `RangeCopy`) are
+/// distinct types under `core::range` and stay refused.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_hir/src/lang_items.rs#L406-L421
 pub(crate) fn core_range(tcx: TyCtxt<'_>, def: DefId) -> Option<CoreRange> {
     if def.is_local() || Some(def.krate) != sysroot_core_crate(tcx) {
@@ -662,14 +711,19 @@ pub(crate) fn core_range(tcx: TyCtxt<'_>, def: DefId) -> Option<CoreRange> {
     } else if tcx.is_lang_item(def, rustc_hir::LangItem::Range) {
         Some(CoreRange::Range)
     } else {
-        None
+        match core_def_path(tcx, def).as_deref() {
+            Some("core::ops::range::RangeInclusive") => Some(CoreRange::Inclusive),
+            Some("core::ops::range::RangeToInclusive") => Some(CoreRange::ToInclusive),
+            Some("core::ops::range::RangeFull") => Some(CoreRange::Full),
+            _ => None,
+        }
     }
 }
 
-/// Return `true` when `def` is sysroot
-/// `core::ops::range::{RangeTo, RangeFrom, Range}`
-/// (`LangItem::{RangeTo, RangeFrom, Range}`), pinned to the authenticated
-/// sysroot `core` crate ([`core_range`]).
+/// Return `true` when `def` is one of the admitted sysroot `core::ops::range`
+/// structs (`RangeTo`, `RangeFrom`, `Range`, `RangeInclusive`,
+/// `RangeToInclusive`, `RangeFull`), pinned to the authenticated sysroot
+/// `core` crate ([`core_range`]).
 pub(crate) fn is_core_range(tcx: TyCtxt<'_>, def: DefId) -> bool {
     core_range(tcx, def).is_some()
 }
@@ -1485,14 +1539,18 @@ pub(crate) fn un_op(op: mir::UnOp) -> Result<ir::UnOp> {
 /// Extract MIR cast kinds: `IntToInt`, `PtrToPtr` (raw-to-raw pointer casts;
 /// `ir::Body::try_new` refuses reference sources),
 /// `PointerWithExposedProvenance` ("An address-to-pointer cast that picks up
-/// an exposed provenance", rendered as `ir::CastKind::IntToPtr`), and
+/// an exposed provenance", rendered as `ir::CastKind::IntToPtr`),
+/// `PointerExposeProvenance` (thin raw pointer to integer exposing provenance,
+/// rendered as `ir::CastKind::PtrToInt`), and
 /// `PointerCoercion::Unsize` (rendered as `ir::CastKind::Unsize`;
 /// `ir::Body::try_new` admits only array-to-slice pointer/reference unsizing).
 /// `Transmute` is rendered as `ir::CastKind::Transmute`, which
 /// `ir::Body::try_new` admits across equal-size plain data types, same-width
-/// raw pointers (excluding `*const` to `*mut`), and same-extent shared
-/// references. Pointer-expose, numeric float, and subtype casts stay refused
-/// exhaustively.
+/// raw pointers (excluding `*const` to `*mut`), same-extent shared references,
+/// and matching-layout `CoerceShared` struct reference-downgrade pairs.
+/// Numeric float, fn-ptr, and subtype casts stay refused exhaustively here
+/// (`extract::rvalues::rvalue` handles same-lowered-type equal-layout
+/// `CastKind::Subtype` directly before falling back to `cast_kind`).
 ///
 /// Every other `PointerCoercion` is refused outright rather than normalized.
 /// Upstream says `ArrayToPointer` and `MutToConstPointer` "are allowed in
@@ -1512,13 +1570,13 @@ pub(crate) fn cast_kind(kind: mir::CastKind) -> Result<ir::CastKind> {
         mir::CastKind::IntToInt => Ok(ir::CastKind::IntToInt),
         mir::CastKind::PtrToPtr => Ok(ir::CastKind::PtrToPtr),
         mir::CastKind::PointerWithExposedProvenance => Ok(ir::CastKind::IntToPtr),
+        mir::CastKind::PointerExposeProvenance => Ok(ir::CastKind::PtrToInt),
         mir::CastKind::PointerCoercion(
             rustc_middle::ty::adjustment::PointerCoercion::Unsize,
             _,
         ) => Ok(ir::CastKind::Unsize),
         mir::CastKind::Transmute => Ok(ir::CastKind::Transmute),
-        mir::CastKind::PointerExposeProvenance
-        | mir::CastKind::PointerCoercion(..)
+        mir::CastKind::PointerCoercion(..)
         | mir::CastKind::FloatToInt
         | mir::CastKind::FloatToFloat
         | mir::CastKind::IntToFloat

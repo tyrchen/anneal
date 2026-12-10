@@ -1594,7 +1594,8 @@ impl Checker {
     }
 
     /// Configure the maximum Door 1 inspector `result.json` output size in
-    /// bytes (`None` resets to [`DEFAULT_MAX_INSPECTOR_RESULT_BYTES`], 64 MiB).
+    /// bytes (`None` resets to [`DEFAULT_MAX_INSPECTOR_RESULT_BYTES`],
+    /// 128 MiB).
     ///
     /// Rejects `0` and values above
     /// [`crate::sandbox::MAX_CONFIGURABLE_INSPECTOR_RESULT_BYTES`] (`1 GiB`).
@@ -7635,7 +7636,11 @@ mod process_tests {
         assert!(
             matches!(
                 ok_checker.active_sandbox(),
-                Some(ActiveSandbox::LinuxBwrap | ActiveSandbox::LinuxLandlockSeccomp)
+                Some(
+                    ActiveSandbox::LinuxBwrap
+                        | ActiveSandbox::LinuxLandlockSeccomp
+                        | ActiveSandbox::MacosSeatbelt
+                )
             ),
             "expected sandboxed backend after pinned admission, got {:?}",
             ok_checker.active_sandbox()
@@ -7653,7 +7658,11 @@ mod process_tests {
         assert!(
             matches!(
                 timeout_checker.active_sandbox(),
-                Some(ActiveSandbox::LinuxBwrap | ActiveSandbox::LinuxLandlockSeccomp)
+                Some(
+                    ActiveSandbox::LinuxBwrap
+                        | ActiveSandbox::LinuxLandlockSeccomp
+                        | ActiveSandbox::MacosSeatbelt
+                )
             ),
             "expected probed active_sandbox after post-probe pinned query timeout"
         );

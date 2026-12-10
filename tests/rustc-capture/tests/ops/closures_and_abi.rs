@@ -249,6 +249,180 @@ fn static_non_escaping_closures_lower_to_upvar_structs_and_direct_calls() {
 }
 
 #[test]
+fn static_closures_admit_cross_trait_adapters_borrowing_fnonce_and_generic_hofs() {
+    // Cross-trait `Fn` -> `FnMut` reborrows and drop-free `ClosureOnceShim`
+    // (`Fn` -> `FnOnce`, `FnMut` -> `FnOnce`) lower via `ClosureTemps`
+    // preludes directly to the closure body without new IR or Lean AST nodes.
+    for (name, src) in [
+        (
+            "fn-called-via-fnmut",
+            &b"#![feature(fn_traits, unboxed_closures)]\n\
+               pub fn selected(y: u32) -> u32 {\n\
+                   let mut f = move |x: u32| x.wrapping_add(y);\n\
+                   core::ops::FnMut::call_mut(&mut f, (3,))\n\
+               }\n"[..],
+        ),
+        (
+            "fn-called-via-fnonce-shim",
+            &b"#![feature(fn_traits, unboxed_closures)]\n\
+               pub fn selected(y: u32) -> u32 {\n\
+                   let f = move |x: u32| x.wrapping_add(y);\n\
+                   core::ops::FnOnce::call_once(f, (3,))\n\
+               }\n"[..],
+        ),
+        (
+            "fnmut-called-via-fnonce-shim",
+            &b"#![feature(fn_traits, unboxed_closures)]\n\
+               pub fn selected(mut y: u32) -> u32 {\n\
+                   let f = move |x: u32| { y = y.wrapping_add(x); y };\n\
+                   core::ops::FnOnce::call_once(f, (3,))\n\
+               }\n"[..],
+        ),
+        (
+            "zero-capture-fn-via-fnonce-shim",
+            &b"#![feature(fn_traits, unboxed_closures)]\n\
+               pub fn selected() -> u32 {\n\
+                   let f = || 7u32;\n\
+                   core::ops::FnOnce::call_once(f, ())\n\
+               }\n"[..],
+        ),
+    ] {
+        let cap = Capture::new(src);
+        let out = cap
+            .selected_command()
+            .arg("--panic=abort")
+            .arg("--allow-unstable-feature=fn_traits")
+            .arg("--allow-unstable-feature=unboxed_closures")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}:\n{}\n{}", stdout(&out), stderr(&out));
+        let manifest = cap.manifest();
+        let bodies = manifest["program"]["bodies"].as_array().expect("bodies");
+        assert!(
+            bodies.iter().any(|b| b["identity"].as_str().unwrap_or("").contains("{closure#")),
+            "{name}: missing closure body: {manifest}"
+        );
+    }
+
+    // Borrowing `FnOnce` upvars (including `&usize`, `&[u8]`, `&mut u32`) and
+    // monomorphized crate-local generic HOF closure passing (`map_split`-style
+    // over `&[u8]` and `&mut [u8]`, plus cross-trait HOF adapters) capture
+    // end-to-end with span-free `{closure@<path>}` instance identities.
+    for (name, src, expect_mono_identity) in [
+        (
+            "fnonce-direct-borrowing-upvar",
+            &b"pub struct Token(pub usize);\n\
+               pub fn selected(s: &[u8], mid: usize) -> usize {\n\
+                   let tok = Token(1);\n\
+                   let f = |x: &[u8]| {\n\
+                       let t = tok;\n\
+                       x.len().wrapping_add(mid).wrapping_add(t.0)\n\
+                   };\n\
+                   f(s)\n\
+               }\n"[..],
+            false,
+        ),
+        (
+            "map-split-style-shared-slice",
+            &b"fn map_split_local<'a, F>(slice: &'a [u8], f: F) -> (&'a [u8], &'a [u8])\n\
+               where\n\
+                   F: FnOnce(&'a [u8]) -> (&'a [u8], &'a [u8]),\n\
+               {\n\
+                   f(slice)\n\
+               }\n\
+               pub fn selected<'a>(slice: &'a [u8], mid: usize) -> (&'a [u8], &'a [u8]) {\n\
+                   map_split_local(slice, |s| s.split_at(mid))\n\
+               }\n"[..],
+            true,
+        ),
+        (
+            "map-split-style-mut-slice",
+            &b"fn map_split_mut_local<'a, F>(\n\
+                   slice: &'a mut [u8],\n\
+                   f: F,\n\
+               ) -> (&'a mut [u8], &'a mut [u8])\n\
+               where\n\
+                   F: FnOnce(&'a mut [u8]) -> (&'a mut [u8], &'a mut [u8]),\n\
+               {\n\
+                   f(slice)\n\
+               }\n\
+               pub fn selected<'a>(\n\
+                   slice: &'a mut [u8],\n\
+                   mid: usize,\n\
+               ) -> (&'a mut [u8], &'a mut [u8]) {\n\
+                   map_split_mut_local(slice, |s| s.split_at_mut(mid))\n\
+               }\n"[..],
+            true,
+        ),
+        (
+            "map-split-wrapper-struct-and-trait",
+            &b"pub struct LocalRef<'a>(&'a [u8]);\n\
+               impl<'a> LocalRef<'a> {\n\
+                   fn map_split<F>(self, f: F) -> (Self, Self)\n\
+                   where\n\
+                       F: FnOnce(&'a [u8]) -> (&'a [u8], &'a [u8]),\n\
+                   {\n\
+                       let (l, r) = f(self.0);\n\
+                       (LocalRef(l), LocalRef(r))\n\
+                   }\n\
+               }\n\
+               pub fn selected<'a>(r: LocalRef<'a>, mid: usize) -> (LocalRef<'a>, LocalRef<'a>) {\n\
+                   r.map_split(|s| s.split_at(mid))\n\
+               }\n"[..],
+            true,
+        ),
+        (
+            "generic-hof-fn-and-fnmut-via-adapters",
+            &b"fn apply_fn<F: Fn(u32) -> u32>(f: &F, x: u32) -> u32 { f(x) }\n\
+               fn apply_mut<F: FnMut(u32) -> u32>(f: &mut F, x: u32) -> u32 { f(x) }\n\
+               fn apply_once<F: FnOnce(u32) -> u32>(f: F, x: u32) -> u32 { f(x) }\n\
+               pub fn selected(y: u32) -> u32 {\n\
+                   let mut f = move |x: u32| x.wrapping_add(y);\n\
+                   let a = apply_fn(&f, 1);\n\
+                   let b = apply_mut(&mut f, 2);\n\
+                   let c = apply_once(f, 3);\n\
+                   a.wrapping_add(b).wrapping_add(c)\n\
+               }\n"[..],
+            true,
+        ),
+        (
+            "generic-hof-fnmut-via-fnonce",
+            &b"fn apply_once<F: FnOnce(u32) -> u32>(f: F, x: u32) -> u32 { f(x) }\n\
+               pub fn selected(mut y: u32) -> u32 {\n\
+                   let f = move |x: u32| { y = y.wrapping_add(x); y };\n\
+                   apply_once(f, 4)\n\
+               }\n"[..],
+            true,
+        ),
+    ] {
+        let cap = Capture::new(src);
+        let out = cap.selected_command().arg("--panic=abort").output().unwrap();
+        assert!(out.status.success(), "{name}:\n{}\n{}", stdout(&out), stderr(&out));
+        let manifest = cap.manifest();
+        let bodies = manifest["program"]["bodies"].as_array().expect("bodies");
+        assert!(
+            bodies.iter().any(|b| b["identity"].as_str().unwrap_or("").contains("{closure#")),
+            "{name}: missing closure body: {manifest}"
+        );
+        if expect_mono_identity {
+            let mono_ids: Vec<&str> = bodies
+                .iter()
+                .filter_map(|b| b["identity"].as_str())
+                .filter(|id| id.contains("{closure@"))
+                .collect();
+            assert!(!mono_ids.is_empty(), "{name}: missing instantiated HOF body: {manifest}");
+            for id in mono_ids {
+                assert!(!id.contains(".rs:"), "{name}: instance identity leaked source span: {id}");
+                assert!(
+                    id.contains("{closure@selected::{closure#"),
+                    "{name}: expected span-free closure def path in {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn static_closures_admit_whole_crate_scope_when_their_function_is_captured() {
     let cap = Capture::new(
         b"pub fn selected(y: u32) -> u32 {\n\
@@ -368,12 +542,20 @@ fn closure_argument_tuples_must_be_fresh_temporaries() {
 fn closures_that_escape_or_leave_the_admitted_fragment_fail_closed() {
     for (name, src, needle) in [
         (
-            "by-reference-capture",
+            "by-reference-capture-fn",
             &b"pub fn selected(y: u32) -> u32 {\n\
                    let f = |x: u32| x.wrapping_add(y);\n\
                    f(3)\n\
                }\n"[..],
-            "by-reference captures are unsupported",
+            "by-reference or raw-pointer upvars are unsupported for Fn closures",
+        ),
+        (
+            "by-reference-capture-fnmut",
+            &b"pub fn selected(mut y: u32) -> u32 {\n\
+                   let mut f = |x: u32| { y = y.wrapping_add(x); y };\n\
+                   f(3)\n\
+               }\n"[..],
+            "by-reference or raw-pointer upvars are unsupported for FnMut closures",
         ),
         (
             "escapes-into-external-call",
@@ -415,10 +597,33 @@ fn closures_that_escape_or_leave_the_admitted_fragment_fail_closed() {
             "holds a closure inside another type",
         ),
         (
-            "passed-to-generic-local-fn",
-            &b"fn apply<F: Fn() -> u32>(f: F) -> u32 { f() }\n\
+            "generic-hof-returns-closure",
+            &b"fn id<F>(f: F) -> F { f }\n\
                pub fn selected(y: u32) -> u32 {\n\
-                   apply(move || y)\n\
+                   let g = id(move || y);\n\
+                   g()\n\
+               }\n"[..],
+            "closure value escapes into a call",
+        ),
+        (
+            "generic-hof-wraps-closure-in-option",
+            &b"fn wrap<F>(f: F) -> bool {\n\
+                   let o = Some(f);\n\
+                   o.is_some()\n\
+               }\n\
+               pub fn selected(y: u32) -> bool {\n\
+                   wrap(move || y)\n\
+               }\n"[..],
+            "holds a closure inside another type",
+        ),
+        (
+            "generic-hof-diverging-call",
+            &b"fn diverge<F: FnOnce()>(f: F) -> ! {\n\
+                   let _ = f;\n\
+                   loop {}\n\
+               }\n\
+               pub fn selected(y: u32) -> ! {\n\
+                   diverge(move || { let _ = y; })\n\
                }\n"[..],
             "closure value escapes into a call",
         ),
@@ -458,4 +663,29 @@ fn closures_that_escape_or_leave_the_admitted_fragment_fail_closed() {
         assert!(fail.to_string().contains(needle), "{name}: expected {needle:?} in {fail}");
         bad.assert_no_capture_artifacts();
     }
+
+    // Under `--experimental-tree-borrows`, `core::cell::Cell<u32>` is admitted
+    // as a standalone local in `selected`, so `closure_ty`'s `!Freeze` check is
+    // what rejects capturing it inside a closure.
+    let tb_bad = Capture::new(
+        b"pub fn selected(y: u32) -> u32 {\n\
+              let c = core::cell::Cell::new(y);\n\
+              let f = move || c.get();\n\
+              f()\n\
+          }\n",
+    );
+    let tb_out = tb_bad
+        .selected_command()
+        .arg("--experimental-tree-borrows")
+        .arg("--panic=abort")
+        .output()
+        .unwrap();
+    assert_eq!(tb_out.status.code(), Some(1), "interior-mutable-closure: {tb_out:?}");
+    let tb_fail = status(&tb_out);
+    assert_eq!(tb_fail["status"], "unsupported", "interior-mutable-closure: {tb_fail}");
+    assert!(
+        tb_fail.to_string().contains("interior-mutable closures are unsupported"),
+        "interior-mutable-closure: unexpected {tb_fail}"
+    );
+    tb_bad.assert_no_capture_artifacts();
 }

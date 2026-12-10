@@ -366,7 +366,7 @@ theorem coreCall_memSizeOfVal_str_ok {m : MemoryState} {p : PtrVal}
       .ok (.scalar (mkUint .isize len.toNat)) := by
   have hFit : Nat.blt len.toNat isizeMaxBytes = true := by
     have hRaw : ∃ optA, sliceRefRawCheck m false 1 0 p len = .ok optA := by
-      unfold refValidInMem sliceFromRawPartsCheck at hRef
+      unfold refValidInMem sliceFromRawPartsCheck Mutability.beq at hRef
       dsimp only at hRef
       cases hSr : sliceRefRawCheck m false 1 0 p len with
       | error k => rw [hSr] at hRef; cases hRef

@@ -84,7 +84,7 @@ private noncomputable def isIntMirTy : MirTy → Bool
   | .bool | .unit | .never | .char | .str | .ordering | .enum _
   | .rawPtr _ _ | .ref _ _ | .slice _ | .rangeTo _ | .rangeFrom _
   | .range _ | .option _ | .tuple _ | .array _ _ | .vec _ | .box _
-  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
   | .unsupported => false
 
 private noncomputable def isStrTy : MirTy → Bool
@@ -92,7 +92,7 @@ private noncomputable def isStrTy : MirTy → Bool
   | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
   | .rawPtr _ _ | .ref _ _ | .slice _ | .rangeTo _ | .rangeFrom _
   | .range _ | .option _ | .tuple _ | .array _ _ | .vec _ | .box _
-  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
   | .unsupported => false
 
 private noncomputable def isSharedIntRef : MirTy → Bool
@@ -101,7 +101,7 @@ private noncomputable def isSharedIntRef : MirTy → Bool
   | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
   | .enum _ | .rawPtr _ _ | .slice _ | .rangeTo _ | .rangeFrom _
   | .range _ | .option _ | .tuple _ | .array _ _ | .vec _ | .box _
-  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
   | .unsupported => false
 
 private noncomputable def isSharedStrRef : MirTy → Bool
@@ -110,7 +110,7 @@ private noncomputable def isSharedStrRef : MirTy → Bool
   | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
   | .enum _ | .rawPtr _ _ | .slice _ | .rangeTo _ | .rangeFrom _
   | .range _ | .option _ | .tuple _ | .array _ _ | .vec _ | .box _
-  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
   | .unsupported => false
 
 private noncomputable def isRefOrStrTy : MirTy → Bool
@@ -119,14 +119,14 @@ private noncomputable def isRefOrStrTy : MirTy → Bool
   | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
   | .rawPtr _ _ | .slice _ | .rangeTo _ | .rangeFrom _ | .range _
   | .option _ | .tuple _ | .array _ _ | .vec _ | .box _ | .struct_ _ _
-  | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => false
+  | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => false
 
 private noncomputable def isSliceTy : MirTy → Bool
   | .slice _ => true
   | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
   | .enum _ | .rawPtr _ _ | .ref _ _ | .rangeTo _ | .rangeFrom _
   | .range _ | .option _ | .tuple _ | .array _ _ | .vec _ | .box _
-  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+  | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
   | .unsupported => false
 
 private noncomputable def isPtrOrSliceVal : Val → Bool
@@ -150,7 +150,7 @@ private noncomputable def isDynTraitTy : MirTy → Bool
   | .ordering | .enum _ | .ref _ _ | .rawPtr _ _ | .slice _ | .str
   | .array _ _ | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _
   | .option _ | .tuple _ | .struct_ _ _ | .recAdt _ _ | .recSelf _
-  | .adtEnum _ _ | .dynMetadata _ | .fmtFormatter | .unsupported => false
+  | .adtEnum _ _ | .dynMetadata _ | .simd _ _ _ | .fmtFormatter | .unsupported => false
 
 private theorem bool_false_ne_true : false ≠ true := Bool.noConfusion
 
@@ -203,6 +203,12 @@ private theorem eq_shared_int_ref_of_isSharedIntRef {rm : Mutability}
     cases rpt with
     | int w s => intro _; exact ⟨rfl, w, s, rfl⟩
     | _ => exact Function.comp False.elim bool_false_ne_true
+
+private theorem eq_str_of_isStrTy {t : MirTy} :
+    isStrTy t = true → t = .str := by
+  cases t with
+  | str => intro _; rfl
+  | _ => exact Function.comp False.elim bool_false_ne_true
 
 private theorem eq_shared_str_ref_of_isSharedStrRef {rm : Mutability}
     {rpt : MirTy} :
@@ -372,7 +378,7 @@ private theorem eq_fmtFormatter_of_beq {t : MirTy} :
   | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _
   | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | unsupported =>
+  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | unsupported =>
     exact Function.comp False.elim bool_false_ne_true
 
 private theorem refValidInMem_ptr_eq (m : MemoryState) (reqMut : Mutability)
@@ -389,7 +395,7 @@ private theorem refValidInMem_ptr_eq (m : MemoryState) (reqMut : Mutability)
 private theorem refValidInMem_nestedRef_eq (m : MemoryState)
     (reqMut innerMut : Mutability) (innerPt : MirTy) (p : PtrVal)
     (hNotSR : isSharedIntRef (.ref innerMut innerPt) = false)
-    (hNotSStr : isSharedStrRef (.ref innerMut innerPt) = false)
+    (hNotStr : isStrTy innerPt = false)
     (hNotSl : isSliceTy innerPt = false) :
     refValidInMem m reqMut (.ref innerMut innerPt) (.ptr p) =
       refNestedRefBody m reqMut innerMut innerPt p := by
@@ -398,12 +404,13 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
     cases innerMut with
     | «mut» =>
       cases innerPt with
+      | str => cases hNotStr
       | slice _ => cases hNotSl
       | _ => unfold refValidInMem refNestedRefBody; dsimp only; rw [h1]; rfl
     | shared =>
       cases innerPt with
       | int _ _ => cases hNotSR
-      | str => cases hNotSStr
+      | str => cases hNotStr
       | slice _ => cases hNotSl
       | _ => unfold refValidInMem refNestedRefBody; dsimp only; rw [h1]; rfl
   | false =>
@@ -413,12 +420,13 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
       cases innerMut with
       | «mut» =>
         cases innerPt with
+        | str => cases hNotStr
         | slice _ => cases hNotSl
         | _ => rfl
       | shared =>
         cases innerPt with
         | int _ _ => cases hNotSR
-        | str => cases hNotSStr
+        | str => cases hNotStr
         | slice _ => cases hNotSl
         | _ => rfl
     | some aid =>
@@ -427,12 +435,13 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
         cases innerMut with
         | «mut» =>
           cases innerPt with
+          | str => cases hNotStr
           | slice _ => cases hNotSl
           | _ => unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]
         | shared =>
           cases innerPt with
           | int _ _ => cases hNotSR
-          | str => cases hNotSStr
+          | str => cases hNotStr
           | slice _ => cases hNotSl
           | _ => unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]
       | some a =>
@@ -441,13 +450,14 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
           cases innerMut with
           | «mut» =>
             cases innerPt with
+            | str => cases hNotStr
             | slice _ => cases hNotSl
             | _ =>
               unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB]; rfl
           | shared =>
             cases innerPt with
             | int _ _ => cases hNotSR
-            | str => cases hNotSStr
+            | str => cases hNotStr
             | slice _ => cases hNotSl
             | _ =>
               unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB]; rfl
@@ -458,13 +468,14 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
             cases innerMut with
             | «mut» =>
               cases innerPt with
+              | str => cases hNotStr
               | slice _ => cases hNotSl
               | _ =>
                 unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
             | shared =>
               cases innerPt with
               | int _ _ => cases hNotSR
-              | str => cases hNotSStr
+              | str => cases hNotStr
               | slice _ => cases hNotSl
               | _ =>
                 unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
@@ -474,13 +485,14 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
               cases innerMut with
               | «mut» =>
                 cases innerPt with
+                | str => cases hNotStr
                 | slice _ => cases hNotSl
                 | _ =>
                   unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
               | shared =>
                 cases innerPt with
                 | int _ _ => cases hNotSR
-                | str => cases hNotSStr
+                | str => cases hNotStr
                 | slice _ => cases hNotSl
                 | _ =>
                   unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
@@ -488,6 +500,7 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
               cases innerMut with
               | «mut» =>
                 cases innerPt with
+                | str => cases hNotStr
                 | slice _ => cases hNotSl
                 | _ =>
                   unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
@@ -495,7 +508,7 @@ private theorem refValidInMem_nestedRef_eq (m : MemoryState)
               | shared =>
                 cases innerPt with
                 | int _ _ => cases hNotSR
-                | str => cases hNotSStr
+                | str => cases hNotStr
                 | slice _ => cases hNotSl
                 | _ =>
                   unfold refValidInMem refNestedRefBody; dsimp only; rw [h1, hF]; dsimp only; rw [hB, hDec]
@@ -628,16 +641,17 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
                   | none => rw [hF] at h0; dsimp only at h0; cases h0
                   | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
                 | false =>
-                  cases hSStr : isSharedStrRef (.ref innerMut innerPt) with
+                  cases hStr : isStrTy innerPt with
                   | true =>
-                    let ⟨hMutEq, hPtEq⟩ := eq_shared_str_ref_of_isSharedStrRef hSStr
-                    subst hMutEq; subst hPtEq
-                    unfold refValidInMem at hOk
-                    dsimp only at hOk
-                    let ⟨_, h0⟩ := ite_err_eq_ok hOk
-                    cases hF : findAllocation aid mem.allocations with
-                    | none => rw [hF] at h0; dsimp only at h0; cases h0
-                    | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                    have hPtEq := eq_str_of_isStrTy hStr
+                    subst hPtEq
+                    cases innerMut <;> (
+                      unfold refValidInMem at hOk
+                      dsimp only at hOk
+                      let ⟨_, h0⟩ := ite_err_eq_ok hOk
+                      cases hF : findAllocation aid mem.allocations with
+                      | none => rw [hF] at h0; dsimp only at h0; cases h0
+                      | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF)
                   | false =>
                     cases hSl : isSliceTy innerPt with
                     | true =>
@@ -652,7 +666,7 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
                         | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF)
                     | false =>
                       rw [refValidInMem_nestedRef_eq mem reqMut innerMut innerPt
-                        ⟨some aid, pOff, pW⟩ hSR hSStr hSl] at hOk
+                        ⟨some aid, pOff, pW⟩ hSR hStr hSl] at hOk
                       unfold refNestedRefBody at hOk
                       let ⟨_, h0⟩ := ite_err_eq_ok hOk
                       dsimp only at h0
@@ -731,26 +745,23 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
               cases pt with
               | str =>
                 refine ⟨Or.inr rfl, ?_⟩
-                cases reqMut with
-                | «mut» => unfold refValidInMem at hOk; cases hOk
-                | shared =>
-                  unfold refValidInMem at hOk
-                  dsimp only [Mutability.beq] at hOk
-                  cases hRes : sliceFromRawPartsCheck mem
-                      false 1 0 ⟨some aid, pOff, pW⟩ len with
-                  | error k => rw [hRes] at hOk; cases hOk
+                unfold refValidInMem at hOk
+                dsimp only at hOk
+                cases hRes : sliceFromRawPartsCheck mem
+                    (Mutability.beq reqMut .mut) 1 0 ⟨some aid, pOff, pW⟩ len with
+                | error k => rw [hRes] at hOk; cases hOk
+                | ok _ =>
+                  unfold sliceFromRawPartsCheck at hRes
+                  cases hRaw : sliceRefRawCheck mem
+                      (Mutability.beq reqMut .mut) 1 0 ⟨some aid, pOff, pW⟩ len with
+                  | error k => rw [hRaw] at hRes; cases hRes
                   | ok _ =>
-                    unfold sliceFromRawPartsCheck at hRes
-                    cases hRaw : sliceRefRawCheck mem
-                        false 1 0 ⟨some aid, pOff, pW⟩ len with
-                    | error k => rw [hRaw] at hRes; cases hRes
-                    | ok _ =>
-                      unfold sliceRefRawCheck at hRaw
-                      let ⟨_, h1⟩ := ite_err_eq_ok hRaw
-                      dsimp only at h1
-                      cases hF : findAllocation aid mem.allocations with
-                      | none => rw [hF] at h1; dsimp only at h1; cases h1
-                      | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                    unfold sliceRefRawCheck at hRaw
+                    let ⟨_, h1⟩ := ite_err_eq_ok hRaw
+                    dsimp only at h1
+                    cases hF : findAllocation aid mem.allocations with
+                    | none => rw [hF] at h1; dsimp only at h1; cases h1
+                    | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
               | slice _ => cases hSl
               | _ =>
                 rw [refValidInMem_nonSlice_nonStr_slicePtr_err mem reqMut _
@@ -795,7 +806,7 @@ tuple, struct, `Option`, array, or `adtEnum` variant traversed by
     | .struct_ _ ts => mirTyListAll (tyHasNoRefV2Go fuel) ts
     | .recAdt _ _ => true
     | .recSelf _ => true
-    | .nonZero _ _ | .float _ | .fmtFormatter => true
+    | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter => true
     | .adtEnum _ ts => mirTyListAll (tyHasNoRefV2Go fuel) ts
     | .dynTrait _ => true
     | .dynMetadata _ => true
@@ -838,7 +849,7 @@ private theorem refAllocIds_nil_of_noRefGo :
     cases ty with
     | bool | int _ _ | unit | never | char | ordering | enum _
     | rawPtr _ _ | slice _ | str | vec _ | box _ | rangeTo _ | rangeFrom _
-    | range _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported => cases v <;> rfl
+    | range _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported => cases v <;> rfl
     | ref _ _ => cases hN
     | tuple ts =>
       cases v with
@@ -924,7 +935,7 @@ inside `ty` is validated by `refsValidInMem`. -/
     | .struct_ _ ts => mirTyListAll (refsTrackedByValidV2Go fuel) ts
     | .recAdt _ _ => true
     | .recSelf _ => true
-    | .nonZero _ _ | .float _ | .fmtFormatter => true
+    | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter => true
     | .adtEnum l ts =>
       if isRefEnumTyV2 (.adtEnum l ts) then mirTyListAll (refsTrackedByValidV2Go fuel) ts
       else mirTyListAll (tyHasNoRefV2Go fuel) ts
@@ -989,7 +1000,7 @@ private theorem refsStayInCallerMem_of_callerScope_refsValidGo (cm : CallerMemor
     cases ty with
     | bool | int _ _ | unit | never | char | ordering | enum _
     | rawPtr _ _ | slice _ | str | vec _ | box _ | rangeTo _ | rangeFrom _
-    | range _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported => cases v <;> rfl
+    | range _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported => cases v <;> rfl
     | ref reqMut pt =>
       exact refsStay_of_refValid_callerScope hScope reqMut pt v hV
     | tuple ts =>
@@ -1092,7 +1103,7 @@ private theorem refsStayInCallerMem_of_callerScope_refsValidGo (cm : CallerMemor
               | bool | int _ _ | unit | never | char | ordering | enum _
               | tuple _ | ref _ _ | rawPtr _ _ | slice _ | str | array _ _
               | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-              | option _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+              | option _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
               | unsupported => cases hV
           | bool _ | scalar _ | char _ | ordering _ | unit | enumVal _ _
           | ptr _ | slicePtr _ _ | dynPtr _ _ | dynMeta _ | array _
@@ -1468,12 +1479,12 @@ initialized values (`0` `_sparseCasesOn`). -/
       | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
       | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .array _ _
       | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
-      | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .unsupported =>
+      | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .unsupported =>
         .error .unsupported
     | .bool | .int _ _ | .unit | .never | .char | .str
     | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .array _ _ | .vec _
     | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .struct_ _ _
-    | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .unsupported => .error .unsupported
+    | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .unsupported => .error .unsupported
   match res with
   | .ok (dVal, _, _) => some dVal
   | .error _ => none

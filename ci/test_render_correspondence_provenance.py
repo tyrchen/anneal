@@ -41,7 +41,7 @@ def _make_tree_writable(root: Path) -> None:
 def _stage_writable_anneal_fixture(src_root: Path, dst_root: Path) -> None:
     """Copy minimal provenance inputs into `dst_root` with writable perms."""
     for rel in (
-        "trusted/anneal-lean-host/src/trusted_bundle.rs",
+        "trusted/cargo-anneal/src/trusted_bundle.rs",
         "vendor/lean-miri/UPSTREAM_PIN.json",
         "vendor/minirust/UPSTREAM_PIN.json",
     ):
@@ -70,7 +70,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
 
     def test_renders_valid_schema_and_all_canonical_entries(self):
         rendered = render_provenance_json(
-            trusted_bundle_rs=ANNEAL_ROOT / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+            trusted_bundle_rs=ANNEAL_ROOT / "trusted/cargo-anneal/src/trusted_bundle.rs",
             upstream_pin=ANNEAL_ROOT / "vendor/lean-miri/UPSTREAM_PIN.json",
             minirust_upstream_pin=ANNEAL_ROOT / "vendor/minirust/UPSTREAM_PIN.json",
             correspondence_adapters_dir=ANNEAL_ROOT / "trusted/correspondence",
@@ -142,7 +142,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
                 render_main(
                     [
                         "--trusted-bundle-rs",
-                        str(ANNEAL_ROOT / "trusted/anneal-lean-host/src/trusted_bundle.rs"),
+                        str(ANNEAL_ROOT / "trusted/cargo-anneal/src/trusted_bundle.rs"),
                         "--upstream-pin",
                         str(ANNEAL_ROOT / "vendor/lean-miri/UPSTREAM_PIN.json"),
                         "--minirust-upstream-pin",
@@ -172,7 +172,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             extra.write_text("prelude\n")
             with self.assertRaisesRegex(ValueError, "inventory mismatch"):
                 render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=root / "vendor/lean-miri/UPSTREAM_PIN.json",
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -188,7 +188,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             target.symlink_to(outside)
             with self.assertRaisesRegex(ValueError, "symlink"):
                 render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=root / "vendor/lean-miri/UPSTREAM_PIN.json",
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -205,7 +205,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             pin_path.write_text('{"repository":"a","repository":"b"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
                 render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=pin_path,
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -218,7 +218,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             pin_path.write_text(json.dumps(bad_pin), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "malformed patched_files"):
                 render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=pin_path,
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -235,7 +235,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             (root / "vendor/lean-miri").symlink_to(outside_vendor)
             with self.assertRaisesRegex(ValueError, "regular directory"):
                 render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=pin_path,
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -254,7 +254,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
 
             def call_render() -> str:
                 return render_provenance_json(
-                    trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                    trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                     upstream_pin=pin_path,
                     minirust_upstream_pin=mr_pin_path,
                     correspondence_adapters_dir=root / "trusted/correspondence",
@@ -304,7 +304,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             try:
                 with self.assertRaisesRegex(ValueError, "cannot traverse directory"):
                     render_provenance_json(
-                        trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                        trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                         upstream_pin=root / "vendor/lean-miri/UPSTREAM_PIN.json",
                         minirust_upstream_pin=root / "vendor/minirust/UPSTREAM_PIN.json",
                         correspondence_adapters_dir=root / "trusted/correspondence",
@@ -336,7 +336,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
             root = Path(tmp) / "anneal"
             _stage_writable_anneal_fixture(ANNEAL_ROOT, root)
             kwargs = dict(
-                trusted_bundle_rs=root / "trusted/anneal-lean-host/src/trusted_bundle.rs",
+                trusted_bundle_rs=root / "trusted/cargo-anneal/src/trusted_bundle.rs",
                 upstream_pin=root / "vendor/lean-miri/UPSTREAM_PIN.json",
                 minirust_upstream_pin=root / "vendor/minirust/UPSTREAM_PIN.json",
                 correspondence_adapters_dir=root / "trusted/correspondence",

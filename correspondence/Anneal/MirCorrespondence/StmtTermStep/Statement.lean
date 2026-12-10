@@ -464,6 +464,73 @@ theorem step_evalStatement_ref_eq (rp : RefProg) (c : Choice)
       let ⟨err, st', h_err, h_fk⟩ := h_ev
       rw [h_err]
       exact ⟨err, st', rfl, h_fk⟩
+  | intrinsicAssume rop' =>
+    dsimp only [decodeStmt] at h_st_dec
+    cases h_o : decodeOperand rp.types rop' with
+    | none => rw [h_o] at h_st_dec; cases h_st_dec
+    | some _ =>
+      rw [h_o] at h_st_dec
+      injection h_st_dec with h_eq; subst h_eq
+      have h_ev := evalRvalueIntoPlace_ref_eq rp c ctx rbody body f.blockIdx
+        f.stmtIdx f.locals cache amem mem ctrl cm ⟨0, []⟩ ⟨0, []⟩ .unsupported
+        .unsupported h_bdec h_c_len
+        (Or.inr (by dsimp only [mirAssignStmtOk]; cases MirSemantics.getElem? body.locals 0 <;> rfl))
+        h_supp h_inv rfl rfl
+        (fun _ _ _ _ h => by cases h)
+        (fun _ _ _ h => by cases h)
+      have h_res :
+          res = Miri.Interpreter.MachineHooks.run
+            (Miri.Interpreter.evalRvalueIntoPlace
+              (Miri.Interpreter.ExecutionMachine.rvalueHooks (refExecCfg rp) refLimits)
+              c (toMiriRvalue rp.types .unsupported) (toMiriPlace ⟨0, []⟩)) st := rfl
+      rw [h_res]
+      dsimp only [evalStatement, Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run]
+      have h_pos : 0 < body.locals.length :=
+        Nat.lt_of_le_of_lt (Nat.zero_le _) (Nat.blt_eq.mp h_arg)
+      let ⟨ty₀, h_ty₀⟩ := mirGetElem?_some_of_lt h_pos
+      rw [h_ty₀] at h_ev
+      dsimp only [evalRvalue] at h_ev
+      let ⟨err, st', h_err, h_fk⟩ := h_ev
+      rw [h_err]
+      exact ⟨err, st', rfl, h_fk⟩
+  | intrinsicCopyNonoverlapping rty rsrc rdst rcnt =>
+    dsimp only [decodeStmt] at h_st_dec
+    cases h_t : MirSemantics.getElem? rp.types rty with
+    | none => rw [h_t] at h_st_dec; cases h_st_dec
+    | some _ =>
+      cases h_s : decodeOperand rp.types rsrc with
+      | none => rw [h_t, h_s] at h_st_dec; cases h_st_dec
+      | some _ =>
+        cases h_d : decodeOperand rp.types rdst with
+        | none => rw [h_t, h_s, h_d] at h_st_dec; cases h_st_dec
+        | some _ =>
+          cases h_c : decodeOperand rp.types rcnt with
+          | none => rw [h_t, h_s, h_d, h_c] at h_st_dec; cases h_st_dec
+          | some _ =>
+            rw [h_t, h_s, h_d, h_c] at h_st_dec
+            injection h_st_dec with h_eq; subst h_eq
+            have h_ev := evalRvalueIntoPlace_ref_eq rp c ctx rbody body f.blockIdx
+              f.stmtIdx f.locals cache amem mem ctrl cm ⟨0, []⟩ ⟨0, []⟩ .unsupported
+              .unsupported h_bdec h_c_len
+              (Or.inr (by dsimp only [mirAssignStmtOk]; cases MirSemantics.getElem? body.locals 0 <;> rfl))
+              h_supp h_inv rfl rfl
+              (fun _ _ _ _ h => by cases h)
+              (fun _ _ _ h => by cases h)
+            have h_res :
+                res = Miri.Interpreter.MachineHooks.run
+                  (Miri.Interpreter.evalRvalueIntoPlace
+                    (Miri.Interpreter.ExecutionMachine.rvalueHooks (refExecCfg rp) refLimits)
+                    c (toMiriRvalue rp.types .unsupported) (toMiriPlace ⟨0, []⟩)) st := rfl
+            rw [h_res]
+            dsimp only [evalStatement, Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run]
+            have h_pos : 0 < body.locals.length :=
+              Nat.lt_of_le_of_lt (Nat.zero_le _) (Nat.blt_eq.mp h_arg)
+            let ⟨ty₀, h_ty₀⟩ := mirGetElem?_some_of_lt h_pos
+            rw [h_ty₀] at h_ev
+            dsimp only [evalRvalue] at h_ev
+            let ⟨err, st', h_err, h_fk⟩ := h_ev
+            rw [h_err]
+            exact ⟨err, st', rfl, h_fk⟩
   | unsupported =>
     injection h_st_dec with h_eq; subst h_eq
     have h_ev := evalRvalueIntoPlace_ref_eq rp c ctx rbody body f.blockIdx

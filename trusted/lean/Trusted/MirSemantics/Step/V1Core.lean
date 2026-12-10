@@ -508,8 +508,9 @@ noncomputable def deallocateLocal (mem : MemoryState) :
   fault `.unsupported` before write-time `DeadLocal`, and `.use` checks
   uninitialized input before writing while `rustc`'s `copy_op` validates after
   writing, both producing `.undefined`).
-- `.placeMention _` faults with `.unsupported`: Profile v1 does not model
-  projected places. -/
+- `.placeMention _`, `.intrinsicAssume _`, and
+  `.intrinsicCopyNonoverlapping _ _ _ _` fault with `.unsupported`: Profile v1
+  does not model projected places or statement intrinsics. -/
 noncomputable def evalStatement (body : Body) (frame : FrameState)
     (mem : MemoryState) (callerMem : CallerMemory) (stmt : StatementKind) :
     StepResult State TerminalOut :=
@@ -587,7 +588,8 @@ noncomputable def evalStatement (body : Body) (frame : FrameState)
               callerMem
               mem := memAfterWrite
             }
-  | .placeMention _ | .unsupported => .fault .unsupported
+  | .placeMention _ | .intrinsicAssume _ | .intrinsicCopyNonoverlapping _ _ _ _
+  | .unsupported => .fault .unsupported
 
 /-- Evaluate a `SwitchTargets` branch list against discriminant bits `discrBits`
 at width `w`, matching `SwitchInt` in

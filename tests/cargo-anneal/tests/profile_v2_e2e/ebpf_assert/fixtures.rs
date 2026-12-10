@@ -405,6 +405,7 @@ private theorem body0_safeContract :
           decide
         have hG2 : (!Nat.blt 26 (Nat.pow 2 64)) = false := by decide
         have hG3 : Mutability.beq .shared .mut = false := rfl
+        rw [show mem.exposedAllocs = [] from rfl]
         rw [ite_bool_false hG1, ite_bool_false hG2, ite_bool_false hG3, hRefRo]
         dsimp only
         rw [ite_bool_false hUtf8Ro]
@@ -695,6 +696,7 @@ const EBPF_REG_FMT_SAFE_CONTRACT: &str = r#"private theorem body0_safeContract :
           decide
         have hG2 : (!Nat.blt 7 (Nat.pow 2 64)) = false := by decide
         have hG3 : Mutability.beq .shared .mut = false := rfl
+        rw [show mem.exposedAllocs = [] from rfl]
         rw [ite_bool_false hG1, ite_bool_false hG2, ite_bool_false hG3, hRefRo]
         dsimp only
         rw [ite_bool_false hUtf8Ro]

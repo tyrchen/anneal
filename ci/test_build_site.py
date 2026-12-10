@@ -10,11 +10,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import email.utils
 import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +25,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import xml.etree.ElementTree as ET
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -508,8 +512,30 @@ class AgentEntrypointsTests(unittest.TestCase):
             'title="LLM Documentation Index">'
         )
         for rel in ("site/templates/index.html",
-                    "site/templates/acknowledgments.html"):
+                    "site/templates/base.html"):
             self.assertIn(expected, (REPO_ROOT / rel).read_text(encoding="utf-8"))
+        self.assertIn(
+            '{% extends "base.html" %}',
+            (REPO_ROOT / "site/templates/acknowledgments.html").read_text(
+                encoding="utf-8"
+            ),
+        )
+
+    def test_html_templates_declare_blog_feed_autodiscovery(self):
+        atom_link = (
+            '<link rel="alternate" type="application/atom+xml" '
+            'href="{{ get_url(path=\'blog/atom.xml\') }}" '
+            'title="Anneal Blog (Atom)">'
+        )
+        rss_link = (
+            '<link rel="alternate" type="application/rss+xml" '
+            'href="{{ get_url(path=\'blog/rss.xml\') }}" '
+            'title="Anneal Blog (RSS)">'
+        )
+        for rel in ("site/templates/index.html", "site/templates/base.html"):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(atom_link, txt)
+            self.assertIn(rss_link, txt)
 
     def test_anneal_ci_tests_inputs_cover_build_site_repo_targets(self):
         cfg = tomllib.loads(
@@ -577,7 +603,99 @@ class AgentEntrypointsTests(unittest.TestCase):
         )
 
 
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+RSS_NS = {
+    "atom": "http://www.w3.org/2005/Atom",
+    "content": "http://purl.org/rss/1.0/modules/content/",
+    "dc": "http://purl.org/dc/elements/1.1/",
+}
+RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
 class RealZolaBuildTests(unittest.TestCase):
+    def _assert_valid_rfc3339(self, ts: str | None) -> None:
+        self.assertIsNotNone(ts)
+        assert ts is not None
+        self.assertRegex(ts.strip(), RFC3339_RE)
+        datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+
+    def _assert_valid_rfc822(self, ts: str | None) -> None:
+        self.assertIsNotNone(ts)
+        assert ts is not None
+        parsed = email.utils.parsedate_to_datetime(ts.strip())
+        self.assertIsNotNone(parsed.tzinfo)
+
+    def _validate_blog_feeds(
+        self, out_dir: Path, base_url: str, expected_entries: int
+    ) -> tuple[ET.Element, ET.Element]:
+        # Feeds are section-scoped to `/blog/`; root feeds must not exist.
+        self.assertFalse((out_dir / "atom.xml").exists())
+        self.assertFalse((out_dir / "rss.xml").exists())
+
+        atom_path = out_dir / "blog" / "atom.xml"
+        rss_path = out_dir / "blog" / "rss.xml"
+        self.assertTrue(atom_path.is_file(), "missing blog/atom.xml")
+        self.assertTrue(rss_path.is_file(), "missing blog/rss.xml")
+
+        atom_raw = atom_path.read_text(encoding="utf-8")
+        rss_raw = rss_path.read_text(encoding="utf-8")
+        self.assertTrue(atom_raw.startswith('<?xml version="1.0"'))
+        self.assertTrue(rss_raw.startswith('<?xml version="1.0"'))
+
+        atom_root = ET.fromstring(atom_raw)
+        self.assertEqual(atom_root.tag, "{http://www.w3.org/2005/Atom}feed")
+        self.assertEqual(
+            atom_root.findtext("atom:id", namespaces=ATOM_NS),
+            f"{base_url}/blog/atom.xml",
+        )
+        self._assert_valid_rfc3339(
+            atom_root.findtext("atom:updated", namespaces=ATOM_NS)
+        )
+        self.assertTrue(
+            atom_root.findtext("atom:title", namespaces=ATOM_NS)
+        )
+        self.assertIsNotNone(
+            atom_root.find("atom:author/atom:name", namespaces=ATOM_NS)
+        )
+        atom_self = atom_root.find(
+            'atom:link[@rel="self"]', namespaces=ATOM_NS
+        )
+        self.assertIsNotNone(atom_self)
+        assert atom_self is not None
+        self.assertEqual(
+            atom_self.attrib.get("href"), f"{base_url}/blog/atom.xml"
+        )
+        atom_alt = atom_root.find(
+            'atom:link[@rel="alternate"]', namespaces=ATOM_NS
+        )
+        self.assertIsNotNone(atom_alt)
+        assert atom_alt is not None
+        self.assertEqual(atom_alt.attrib.get("href"), f"{base_url}/blog/")
+        entries = atom_root.findall("atom:entry", namespaces=ATOM_NS)
+        self.assertEqual(len(entries), expected_entries)
+
+        rss_root = ET.fromstring(rss_raw)
+        self.assertEqual(rss_root.tag, "rss")
+        self.assertEqual(rss_root.attrib.get("version"), "2.0")
+        chan = rss_root.find("channel")
+        self.assertIsNotNone(chan)
+        assert chan is not None
+        self.assertTrue(chan.findtext("title"))
+        self.assertEqual(chan.findtext("link"), f"{base_url}/blog/")
+        self.assertTrue(chan.findtext("description"))
+        self._assert_valid_rfc822(chan.findtext("lastBuildDate"))
+        rss_self = chan.find('atom:link[@rel="self"]', namespaces=RSS_NS)
+        self.assertIsNotNone(rss_self)
+        assert rss_self is not None
+        self.assertEqual(
+            rss_self.attrib.get("href"), f"{base_url}/blog/rss.xml"
+        )
+        items = chan.findall("item")
+        self.assertEqual(len(items), expected_entries)
+        return atom_root, rss_root
+
     def test_build_site_on_repo_root_for_both_base_urls(self):
         if shutil.which("zola") is None:
             if os.environ.get("ANNEAL_CI_STRICT") == "1":
@@ -609,7 +727,19 @@ class RealZolaBuildTests(unittest.TestCase):
                     ack = (
                         out_dir / "acknowledgments" / "index.html"
                     ).read_text(encoding="utf-8")
+                    blog = (
+                        out_dir / "blog" / "index.html"
+                    ).read_text(encoding="utf-8")
                     self.assertIn(f"{base_url}/acknowledgments/", idx)
+                    self.assertIn(f"{base_url}/blog/", idx)
+                    self.assertIn(f'href="{base_url}/blog/atom.xml"', idx)
+                    self.assertIn(f'href="{base_url}/blog/rss.xml"', idx)
+                    self.assertIn(f'href="{base_url}/blog/atom.xml"', blog)
+                    self.assertIn(f'href="{base_url}/blog/rss.xml"', blog)
+                    self.assertIn("No posts published yet", blog)
+                    self._validate_blog_feeds(
+                        out_dir, base_url, expected_entries=0
+                    )
                     self.assertIn(f'href="{base_url}/"', ack)
                     self.assertIn(
                         f'href="{base_url}/llms.txt"', idx
@@ -617,6 +747,7 @@ class RealZolaBuildTests(unittest.TestCase):
                     self.assertIn(
                         f'href="{base_url}/llms.txt"', ack
                     )
+                    self.assertNotIn("<script", idx)
                     self.assertEqual(ack.count("<h1>"), 1)
                     self.assertIn("𝔽₂", ack)
                     self.assertIn(
@@ -637,6 +768,96 @@ class RealZolaBuildTests(unittest.TestCase):
                         self.assertTrue(
                             (out_dir / rel).is_file(), f"missing {rel}"
                         )
+
+    def test_blog_feeds_render_synthetic_post_end_to_end(self):
+        zola_bin = shutil.which("zola")
+        if zola_bin is None:
+            if os.environ.get("ANNEAL_CI_STRICT") == "1":
+                self.fail("zola is required when ANNEAL_CI_STRICT=1")
+            self.skipTest("zola is not installed")
+
+        base_url = "https://anneal.rs"
+        with tempfile.TemporaryDirectory(prefix="anneal-blog-1post-") as td:
+            td_path = Path(td)
+            staged = build_site.stage_site(REPO_ROOT, td_path / "stage", base_url)
+            post_path = staged / "content" / "blog" / "sample-post.md"
+            post_path.write_text(
+                "+++\n"
+                'title = "Sample Post & Feed Check"\n'
+                "date = 2026-12-15\n"
+                "updated = 2026-12-16T08:30:00Z\n"
+                'description = "Verifying Atom & RSS entry stability."\n'
+                'authors = ["Anneal Team"]\n'
+                "+++\n\n"
+                "Body with **HTML**, `a < b && b > c`, and `]]>`.\n",
+                encoding="utf-8",
+            )
+            out_dir = td_path / "out"
+            res = subprocess.run(
+                [
+                    zola_bin,
+                    "--root", str(staged),
+                    "build",
+                    "--base-url", base_url,
+                    "--output-dir", str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            blog_idx = (out_dir / "blog" / "index.html").read_text(
+                encoding="utf-8"
+            )
+            post_html = (
+                out_dir / "blog" / "sample-post" / "index.html"
+            ).read_text(encoding="utf-8")
+            self.assertIn("Sample Post &amp; Feed Check", blog_idx)
+            self.assertIn(f"{base_url}/blog/sample-post/", blog_idx)
+            self.assertNotIn("No posts published yet", blog_idx)
+            self.assertIn("Anneal Team", post_html)
+            self.assertIn("<strong>HTML</strong>", post_html)
+
+            atom_root, rss_root = self._validate_blog_feeds(
+                out_dir, base_url, expected_entries=1
+            )
+            entry = atom_root.find("atom:entry", namespaces=ATOM_NS)
+            assert entry is not None
+            self.assertEqual(
+                entry.findtext("atom:id", namespaces=ATOM_NS),
+                f"{base_url}/blog/sample-post/",
+            )
+            self._assert_valid_rfc3339(
+                entry.findtext("atom:published", namespaces=ATOM_NS)
+            )
+            self._assert_valid_rfc3339(
+                entry.findtext("atom:updated", namespaces=ATOM_NS)
+            )
+            self.assertEqual(
+                entry.findtext("atom:author/atom:name", namespaces=ATOM_NS),
+                "Anneal Team",
+            )
+            atom_content = entry.findtext("atom:content", namespaces=ATOM_NS)
+            assert atom_content is not None
+            self.assertIn("<strong>HTML</strong>", atom_content)
+            self.assertIn("]]&gt;", atom_content)
+
+            item = rss_root.find("channel/item")
+            assert item is not None
+            guid = item.find("guid")
+            assert guid is not None
+            self.assertEqual(guid.attrib.get("isPermaLink"), "true")
+            self.assertEqual(guid.text, f"{base_url}/blog/sample-post/")
+            self._assert_valid_rfc822(item.findtext("pubDate"))
+            self.assertEqual(
+                item.findtext("dc:creator", namespaces=RSS_NS), "Anneal Team"
+            )
+            rss_content = item.findtext("content:encoded", namespaces=RSS_NS)
+            assert rss_content is not None
+            self.assertIn("<strong>HTML</strong>", rss_content)
+            self.assertNotIn("acknowledgments", ET.tostring(atom_root, encoding="unicode"))
+            self.assertNotIn("acknowledgments", ET.tostring(rss_root, encoding="unicode"))
 
 
 if __name__ == "__main__":

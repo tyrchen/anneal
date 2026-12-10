@@ -19,10 +19,10 @@ use super::{RawTerminator, Result};
 
 /// `Place` has a local plus projections. This adapter preserves the compiler
 /// local index without renumbering and translates `Deref`, `Field`,
-/// `ConstantIndex`, and `Index` projections 1:1, refusing every other
-/// `ProjectionElem`. Which projection sequences are admitted where (at most
-/// one leading `Deref`, `Field` only on tuples, structs, overflow pairs, and
-/// ranges) is checked by `ir::Body::try_new`.
+/// `ConstantIndex`, `Subslice`, `Downcast`, and `Index` projections 1:1,
+/// refusing every other `ProjectionElem`. Which projection sequences are
+/// admitted where (at most one leading `Deref`, `Field` only on tuples,
+/// structs, overflow pairs, and ranges) is checked by `ir::Body::try_new`.
 /// `Field(FieldIdx, T)` records "A field (e.g., `f` in `_1.f`)" with its
 /// type `T`, which `ir::Body::try_new` checks against the projected type.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1182-L1201
@@ -54,6 +54,19 @@ pub(super) fn place<'tcx>(tcx: TyCtxt<'tcx>, place: &mir::Place<'tcx>) -> Result
                     from_end,
                 });
             }
+            mir::ProjectionElem::Subslice { from, to, from_end } => {
+                let from_usize = usize::try_from(from).map_err(|_| {
+                    format!("Subslice from {from} overflows usize in `{place:?}`")
+                })?;
+                let to_usize = usize::try_from(to).map_err(|_| {
+                    format!("Subslice to {to} overflows usize in `{place:?}`")
+                })?;
+                projection.push(ir::PlaceElem::Subslice {
+                    from: from_usize,
+                    to: to_usize,
+                    from_end,
+                });
+            }
             mir::ProjectionElem::Downcast(_, variant) => {
                 projection.push(ir::PlaceElem::Downcast {
                     variant_idx: variant.as_usize(),
@@ -67,9 +80,33 @@ pub(super) fn place<'tcx>(tcx: TyCtxt<'tcx>, place: &mir::Place<'tcx>) -> Result
             mir::ProjectionElem::Index(local) => {
                 projection.push(ir::PlaceElem::Index { local: local.as_u32() })
             }
-            other => {
+            // `OpaqueCast` is analysis-only: `PostAnalysisNormalize` removes
+            // it before `MirPhase::Runtime(RuntimePhase::Initial)`, MIR
+            // validation rejects it in runtime MIR, and Miri/const-eval ICEs
+            // on it ("OpaqueCast({ty}) encountered after borrowck").
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_mir_transform/src/post_analysis_normalize.rs#L42-L57
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_mir_transform/src/validate.rs#L864-L871
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/projection.rs#L411-L413
+            mir::ProjectionElem::OpaqueCast(target) => {
                 return Err(format!(
-                    "unsupported place projection `{other:?}` in `{place:?}`"
+                    "unsupported place projection `OpaqueCast({target:?})` in `{place:?}`: \
+                     analysis-only projection removed by PostAnalysisNormalize before \
+                     Runtime(PostCleanup)"
+                ));
+            }
+            // `UnwrapUnsafeBinder` requires `#![feature(unsafe_binders)]`
+            // (marked `incomplete` upstream) and operates on
+            // `ty::UnsafeBinder`, whose validity invariant is unimplemented
+            // in `rustc_const_eval` (`ty::UnsafeBinder(_)` hits an
+            // unimplemented panic at `validity.rs:994`).
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1276-L1278
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_feature/src/unstable.rs#L753-L754
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/validity.rs#L994
+            mir::ProjectionElem::UnwrapUnsafeBinder(inner) => {
+                return Err(format!(
+                    "unsupported place projection `UnwrapUnsafeBinder({inner:?})` in \
+                     `{place:?}`: #![feature(unsafe_binders)] is incomplete and unvalidated \
+                     in rustc_const_eval"
                 ));
             }
         }
@@ -313,6 +350,23 @@ pub(super) fn promote_box_as_ref(
                     ir::Statement::PlaceMentionPlace { place } => {
                         if place.local == lid
                             && !matches!(place.projection.as_slice(), [ir::PlaceElem::Deref])
+                        {
+                            eligible = false;
+                            break 'scan;
+                        }
+                    }
+                    ir::Statement::IntrinsicAssume { cond } => {
+                        if !operand_only_shared_deref_reads(cond, lid) {
+                            eligible = false;
+                            break 'scan;
+                        }
+                    }
+                    ir::Statement::IntrinsicCopyNonoverlapping {
+                        src, dst, count, ..
+                    } => {
+                        if !operand_only_shared_deref_reads(src, lid)
+                            || !operand_only_shared_deref_reads(dst, lid)
+                            || !operand_only_shared_deref_reads(count, lid)
                         {
                             eligible = false;
                             break 'scan;
@@ -564,6 +618,22 @@ pub(super) fn collect_mir_fake_ptr_metadata_locals(
                     | mir::StatementKind::BackwardIncompatibleDropHint { .. } => {}
                     mir::StatementKind::PlaceMention(p) => {
                         if mir_place_mentions_local(p, lid) {
+                            valid = false;
+                            break 'blocks;
+                        }
+                    }
+                    mir::StatementKind::Intrinsic(intrinsic) => {
+                        let mentions = match &**intrinsic {
+                            mir::NonDivergingIntrinsic::Assume(cond) => {
+                                mir_operand_mentions_local(cond, lid)
+                            }
+                            mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                                mir_operand_mentions_local(&cno.src, lid)
+                                    || mir_operand_mentions_local(&cno.dst, lid)
+                                    || mir_operand_mentions_local(&cno.count, lid)
+                            }
+                        };
+                        if mentions {
                             valid = false;
                             break 'blocks;
                         }

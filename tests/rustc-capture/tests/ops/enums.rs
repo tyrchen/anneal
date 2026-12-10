@@ -383,42 +383,113 @@ fn identically_named_enums_in_distinct_modules_capture_with_distinct_ids() {
 }
 
 #[test]
-fn over_aligned_enums_are_refused_because_their_layout_differs_from_the_tag() {
-    for (name, source, expected) in [
-        (
-            "repr-u8-align-4",
-            "#[repr(u8, align(4))]\npub enum A4 { X = 0, Y = 1 }\n\
-             pub fn selected(x: A4) -> u8 { match x { A4::X => 0, A4::Y => 1 } }\n",
-            "over-aligned enum representations are unsupported",
-        ),
-        (
-            "repr-align-8",
-            "#[repr(align(8))]\npub enum A8 { X, Y }\n\
-             pub fn selected(x: A8) -> u8 { match x { A8::X => 0, A8::Y => 1 } }\n",
-            "over-aligned enum representations are unsupported",
-        ),
-        (
-            "repr-align-8-behind-raw-pointer",
-            "#[repr(align(8))]\npub enum A8 { X, Y }\n\
-             pub unsafe fn selected(p: *const A8) -> *const A8 {\n\
-                 unsafe { p.add(1) }\n\
-             }\n",
-            "over-aligned enum representations are unsupported",
-        ),
-        (
-            "repr-align-16-zero-sized",
-            "#[repr(align(16))]\npub enum Z { Only }\n\
-             pub fn selected(x: Z) -> u8 { match x { Z::Only => 0 } }\n",
-            "over-aligned single-variant enum",
-        ),
-    ] {
-        let fixture = Capture::new(source.as_bytes());
-        let output = fixture.selected_command().output().unwrap();
-        assert_eq!(status(&output)["status"], "unsupported", "{name}: {output:?}");
-        assert_refused(name, &fixture, &output, expected);
-    }
+fn over_aligned_enums_capture_as_adt_enum_with_exact_layout_and_drop_fails_closed() {
+    // Overaligned fieldless and zero-variant enums (`#[repr(uN, align(N))]`,
+    // `#[repr(align(N))]`) have a layout size or alignment larger than their
+    // tag, so capture lowers them to Profile v2 `MirTy.adtEnum` with their
+    // exact `rustc` size, alignment, tag offset, and uninitialized padding.
+    let src = br#"
+        #[repr(u8, align(4))]
+        #[derive(Copy, Clone)]
+        pub enum A4 { X = 0, Y = 1 }
 
-    // An alignment request that changes nothing keeps the tag's layout.
+        #[repr(align(8))]
+        #[derive(Copy, Clone)]
+        pub enum A8 { X, Y }
+
+        #[repr(align(16))]
+        #[derive(Copy, Clone)]
+        pub enum Z { Only }
+
+        #[repr(u8, align(16))]
+        #[derive(Copy, Clone)]
+        pub enum SingleTag { Only = 7 }
+
+        #[derive(Copy, Clone)]
+        pub enum Empty {}
+
+        #[repr(align(16))]
+        #[derive(Copy, Clone)]
+        pub struct Align16Zst;
+
+        #[derive(Copy, Clone)]
+        pub enum AlignEmpty { A(Align16Zst, Empty) }
+
+        pub const C_A4: A4 = A4::X;
+
+        pub fn match_a4(x: A4) -> u8 { match x { A4::X => 0, A4::Y => 1 } }
+        pub fn make_a4() -> A4 { A4::Y }
+        pub fn const_a4() -> A4 { C_A4 }
+        pub fn match_a8(x: A8) -> u8 { match x { A8::X => 0, A8::Y => 1 } }
+        pub unsafe fn ptr_add_a8(p: *const A8) -> *const A8 { unsafe { p.add(1) } }
+        pub fn match_z(x: Z) -> u8 { match x { Z::Only => 0 } }
+        pub fn match_single_tag(x: SingleTag) -> u8 { match x { SingleTag::Only => 7 } }
+        pub fn match_align_empty(x: AlignEmpty) -> u8 { match x { AlignEmpty::A(_, e) => match e {} } }
+    "#;
+    let fixture = Capture::new(src);
+    let output = fixture.command().args(["--scope=crate", "--panic=abort"]).output().unwrap();
+    assert!(output.status.success(), "{}\n{}", stdout(&output), stderr(&output));
+    let manifest = fixture.manifest();
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let body = |name: &str| {
+        bodies
+            .iter()
+            .find(|b| b["identity"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}: {manifest}"))
+    };
+
+    let a4 = &body("match_a4")["local_tys"][1];
+    assert_eq!(a4["kind"], "adt_enum", "{a4}");
+    assert_eq!(a4["layout"]["size"], 4, "{a4}");
+    assert_eq!(a4["layout"]["align_log2"], 2, "{a4}");
+    assert_eq!(a4["layout"]["tag_offset"], 0, "{a4}");
+    assert_eq!(a4["layout"]["encoding"]["kind"], "direct", "{a4}");
+    assert_eq!(a4["layout"]["discriminants"], serde_json::json!(["0", "1"]), "{a4}");
+
+    let a8 = &body("match_a8")["local_tys"][1];
+    assert_eq!(a8["kind"], "adt_enum", "{a8}");
+    assert_eq!(a8["layout"]["size"], 8, "{a8}");
+    assert_eq!(a8["layout"]["align_log2"], 3, "{a8}");
+    assert_eq!(a8["layout"]["encoding"]["kind"], "direct", "{a8}");
+
+    let p_a8 = &body("ptr_add_a8")["local_tys"][1];
+    assert_eq!(p_a8["kind"], "raw_ptr", "{p_a8}");
+    assert_eq!(p_a8["pointee"]["kind"], "adt_enum", "{p_a8}");
+    assert_eq!(p_a8["pointee"]["layout"]["size"], 8, "{p_a8}");
+    assert_eq!(p_a8["pointee"]["layout"]["align_log2"], 3, "{p_a8}");
+
+    let z = &body("match_z")["local_tys"][1];
+    assert_eq!(z["kind"], "adt_enum", "{z}");
+    assert_eq!(z["layout"]["size"], 0, "{z}");
+    assert_eq!(z["layout"]["align_log2"], 4, "{z}");
+    assert_eq!(z["layout"]["encoding"]["kind"], "single", "{z}");
+    assert_eq!(z["layout"]["tag_valid_start"], "0", "{z}");
+
+    let st = &body("match_single_tag")["local_tys"][1];
+    assert_eq!(st["kind"], "adt_enum", "{st}");
+    assert_eq!(st["layout"]["size"], 16, "{st}");
+    assert_eq!(st["layout"]["align_log2"], 4, "{st}");
+    assert_eq!(st["layout"]["encoding"]["kind"], "direct", "{st}");
+    assert_eq!(st["layout"]["discriminants"], serde_json::json!(["7"]), "{st}");
+
+    let ae = &body("match_align_empty")["local_tys"][1];
+    assert_eq!(ae["kind"], "adt_enum", "{ae}");
+    assert_eq!(ae["layout"]["size"], 0, "{ae}");
+    assert_eq!(ae["layout"]["align_log2"], 4, "{ae}");
+    assert_eq!(ae["layout"]["encoding"]["kind"], "empty", "{ae}");
+    assert_eq!(ae["variants"].as_array().unwrap().len(), 1, "{ae}");
+
+    let mut lean = fixture.lean_source();
+    if let Ok(entries) = std::fs::read_dir(fixture.output.join("Captured")) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "lean") {
+                lean.push_str(&std::fs::read_to_string(entry.path()).expect("read shard lean"));
+            }
+        }
+    }
+    assert!(lean.contains("AdtTagEncoding.empty"), "{lean}");
+
+    // An alignment request that changes nothing keeps the v1 tag layout.
     let fixture = Capture::new(
         b"#[repr(u8, align(1))]\npub enum A1 { X = 0, Y = 1 }\n\
           pub fn selected(x: A1) -> u8 { match x { A1::X => 0, A1::Y => 1 } }\n",
@@ -426,7 +497,31 @@ fn over_aligned_enums_are_refused_because_their_layout_differs_from_the_tag() {
     let output = fixture.selected_command().output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let ty = &fixture.manifest()["program"]["bodies"][0]["local_tys"][1];
+    assert_eq!(ty["kind"], "enum", "{ty}");
     assert_eq!(ty["tag_repr"]["width"], "i8", "{ty}");
+
+    // Overaligned enums with a custom `Drop` impl remain refused fail-closed.
+    for (name, bad_src) in [
+        (
+            "drop-overaligned-fieldless",
+            "#[repr(u8, align(4))]\npub enum DropA4 { X = 0, Y = 1 }\n\
+             impl Drop for DropA4 { fn drop(&mut self) {} }\n\
+             pub fn selected(x: DropA4) -> u8 { match x { DropA4::X => 0, DropA4::Y => 1 } }\n",
+        ),
+        (
+            "drop-overaligned-empty",
+            "pub enum Empty {}\n\
+             #[repr(align(16))]\npub struct Align16Zst;\n\
+             pub enum DropEmpty { A(Align16Zst, Empty) }\n\
+             impl Drop for DropEmpty { fn drop(&mut self) {} }\n\
+             pub fn selected(x: DropEmpty) -> u8 { match x { DropEmpty::A(_, ref e) => match *e {} } }\n",
+        ),
+    ] {
+        let fixture = Capture::new(bad_src.as_bytes());
+        let output = fixture.selected_command().arg("--panic=abort").output().unwrap();
+        assert_eq!(status(&output)["status"], "unsupported", "{name}: {output:?}");
+        assert_refused(name, &fixture, &output, "enums with a Drop impl are unsupported");
+    }
 }
 
 /// A payload enum whose fields are shared references or heap-free owned
@@ -892,18 +987,20 @@ fn captures_addressable_option_heap_handles_with_layout_verification() {
     assert!(lean.contains("MirTy.recAdt"), "{lean}");
 }
 
-/// Crate-local non-generic `Drop`-free zero-variant enums lower to
+/// Crate-local non-generic `Drop`-free 1-aligned zero-variant enums lower to
 /// `MirTy.never` (`size = 0, align = 1`, uninhabited) in both Profile v1 and
 /// Profile v2, admitting derived marker trait method bodies (`Copy`, `Clone`,
 /// `Eq`, `PartialEq::eq`, `Ord::cmp`, `PartialOrd::partial_cmp`),
 /// `Option<Empty>`, `Result<T, Empty>`, `Result<Empty, E>`,
-/// `Result<&u32, Empty>`, local single-inhabited-variant enums,
-/// empty/non-empty arrays/slices/handles, raw pointers, `size_of`, and
-/// uninitialized unused locals, while failing closed on default
-/// `PartialEq::ne`, `PartialOrd::{lt, le, gt, ge}`,
-/// `<&Empty as PartialEq>::{eq, ne}`, and `Option<Empty>::{is_some, is_none}`
-/// calls, `Drop` zero-variant enums, uninhabited structs, uninhabited payload
-/// enums, and `Variants::Multiple` enums carrying an uninhabited variant.
+/// `Result<&u32, Empty>`, `Result<Empty, Empty>`, local single-inhabited
+/// enums, uninhabited payload enums (`AdtTagEncoding::Empty`), inhabited
+/// `Direct` and `Niche` enums carrying uninhabited variants (including
+/// oversized unlaid-out `FieldsShape::Union` fields), empty/non-empty
+/// arrays/slices/handles, raw pointers, `size_of`, and uninitialized unused
+/// locals, while failing closed on default `PartialEq::ne`,
+/// `PartialOrd::{lt, le, gt, ge}`, `<&Empty as PartialEq>::{eq, ne}`,
+/// `Option<Empty>::{is_some, is_none}` calls, `Drop` zero-variant enums, and
+/// uninhabited structs.
 #[test]
 fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_aggregates() {
     let src = br#"
@@ -914,9 +1011,48 @@ fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_a
         #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
         pub enum Marker {}
 
+        #[repr(align(16))]
+        pub struct Align16Zst;
+
+        pub enum AlignEmpty {
+            A(Align16Zst, Marker),
+        }
+
         pub enum LocalRes {
             Ok(u32),
             Err(Marker),
+        }
+
+        #[derive(Copy, Clone)]
+        pub enum OnlyEmpty {
+            A(Marker),
+        }
+
+        #[derive(Copy, Clone)]
+        pub enum PairEmpty {
+            A(u64, Marker),
+        }
+
+        #[derive(Copy, Clone)]
+        pub enum Three {
+            A(u8),
+            B(Marker),
+            C(u16),
+        }
+
+        #[derive(Copy, Clone)]
+        pub enum ThreeBig {
+            A(u8),
+            B(u64, Marker),
+            C(u16),
+        }
+
+        #[derive(Copy, Clone)]
+        pub enum NicheMiddleUninhab {
+            A(bool),
+            B,
+            Z(Marker),
+            C,
         }
 
         pub fn take_val(x: Marker) -> u64 {
@@ -976,6 +1112,63 @@ fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_a
             match r {
                 LocalRes::Ok(v) => v,
                 LocalRes::Err(m) => match m {},
+            }
+        }
+
+        pub fn res_empty_empty(r: Result<Marker, Marker>) -> u32 {
+            match r {
+                Ok(e) | Err(e) => match e {},
+            }
+        }
+
+        pub fn only_empty(e: OnlyEmpty) -> u32 {
+            match e {
+                OnlyEmpty::A(x) => match x {},
+            }
+        }
+
+        pub fn pair_empty(e: PairEmpty) -> u32 {
+            match e {
+                PairEmpty::A(_, x) => match x {},
+            }
+        }
+
+        pub fn three_match(t: Three) -> u16 {
+            match t {
+                Three::A(x) => x as u16,
+                Three::B(e) => match e {},
+                Three::C(y) => y,
+            }
+        }
+
+        pub fn three_big_match(t: ThreeBig) -> u16 {
+            match t {
+                ThreeBig::A(x) => x as u16,
+                ThreeBig::B(_, e) => match e {},
+                ThreeBig::C(y) => y,
+            }
+        }
+
+        pub fn niche_middle_match(n: NicheMiddleUninhab) -> u8 {
+            match n {
+                NicheMiddleUninhab::A(b) => if b { 1 } else { 0 },
+                NicheMiddleUninhab::B => 2,
+                NicheMiddleUninhab::Z(e) => match e {},
+                NicheMiddleUninhab::C => 4,
+            }
+        }
+
+        pub fn opt_only_empty(o: Option<OnlyEmpty>) -> bool {
+            match o {
+                None => true,
+                Some(OnlyEmpty::A(m)) => match m {},
+            }
+        }
+
+        pub fn opt_align_empty(o: Option<AlignEmpty>) -> bool {
+            match o {
+                None => true,
+                Some(AlignEmpty::A(_, e)) => match e {},
             }
         }
 
@@ -1041,10 +1234,64 @@ fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_a
         assert_eq!(uninit_var["fields"][0]["kind"], "never", "{name}: {ty}");
     }
 
+    // Completely uninhabited payload enums capture as `AdtTagEncoding::Empty`.
+    for (name, variant_count) in [
+        ("res_empty_empty", 2usize),
+        ("only_empty", 1),
+        ("pair_empty", 1),
+    ] {
+        let ty = &find_body(name)["local_tys"][1];
+        assert_eq!(ty["kind"], "adt_enum", "{name}: {ty}");
+        assert_eq!(ty["layout"]["encoding"]["kind"], "empty", "{name}: {ty}");
+        assert_eq!(ty["variants"].as_array().unwrap().len(), variant_count, "{name}: {ty}");
+    }
+
+    // Multi-variant `Direct` and `Niche` enums carrying uninhabited variants
+    // capture cleanly, including oversized `FieldsShape::Union` fields.
+    let three_ty = &find_body("three_match")["local_tys"][1];
+    assert_eq!(three_ty["kind"], "adt_enum", "{three_ty}");
+    assert_eq!(three_ty["layout"]["encoding"]["kind"], "direct", "{three_ty}");
+    assert_eq!(three_ty["variants"][1]["fields"][0]["kind"], "never", "{three_ty}");
+
+    let three_big_ty = &find_body("three_big_match")["local_tys"][1];
+    assert_eq!(three_big_ty["kind"], "adt_enum", "{three_big_ty}");
+    assert_eq!(three_big_ty["layout"]["encoding"]["kind"], "direct", "{three_big_ty}");
+    assert_eq!(three_big_ty["layout"]["size"], 16, "{three_big_ty}");
+    assert_eq!(three_big_ty["variants"][1]["fields"][1]["kind"], "never", "{three_big_ty}");
+
+    let niche_ty = &find_body("niche_middle_match")["local_tys"][1];
+    assert_eq!(niche_ty["kind"], "adt_enum", "{niche_ty}");
+    assert_eq!(niche_ty["layout"]["encoding"]["kind"], "niche", "{niche_ty}");
+    assert_eq!(niche_ty["variants"][2]["fields"][0]["kind"], "never", "{niche_ty}");
+
+    // `Option<OnlyEmpty>` (`Single`) and `Option<AlignEmpty>` (`Direct`,
+    // align 16) both carry the nested uninhabited `adt_enum` with `empty`
+    // encoding in variant 1.
+    for (name, enc) in [("opt_only_empty", "single"), ("opt_align_empty", "direct")] {
+        let ty = &find_body(name)["local_tys"][1];
+        assert_eq!(ty["kind"], "adt_enum", "{name}: {ty}");
+        assert_eq!(ty["layout"]["encoding"]["kind"], enc, "{name}: {ty}");
+        assert_eq!(ty["layout"]["tag_valid_start"], "0", "{name}: {ty}");
+        assert_eq!(ty["variants"][1]["fields"][0]["kind"], "adt_enum", "{name}: {ty}");
+        assert_eq!(
+            ty["variants"][1]["fields"][0]["layout"]["encoding"]["kind"], "empty",
+            "{name}: {ty}"
+        );
+    }
+
+    let mut lean = fixture.lean_source();
+    if let Ok(entries) = std::fs::read_dir(fixture.output.join("Captured")) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|e| e == "lean") {
+                lean.push_str(&std::fs::read_to_string(entry.path()).expect("read shard lean"));
+            }
+        }
+    }
+    assert!(lean.contains("AdtTagEncoding.empty"), "{lean}");
+
     // Fail-closed negative cases: default PartialEq::ne, PartialOrd::<, and
     // <&Empty as PartialEq>::{eq, ne} calls on zero-variant enums, Drop
-    // zero-variant enum, uninhabited struct, uninhabited payload enum, and
-    // `Variants::Multiple` with an uninhabited variant.
+    // zero-variant enum, and uninhabited struct.
     for (name, bad_src, needle) in [
         (
             "empty-enum-default-ne",
@@ -1085,21 +1332,6 @@ fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_a
             "uninhabited-struct-with-empty",
             &b"pub enum Empty {}\npub struct Wrap(pub u32, pub Empty);\npub fn selected(w: Wrap) -> u32 { w.0 }\n"[..],
             "uninhabited structs are unsupported",
-        ),
-        (
-            "uninhabited-result-empty-empty",
-            &b"pub enum Empty {}\npub fn selected(r: Result<Empty, Empty>) -> u32 { match r { Ok(e) | Err(e) => match e {} } }\n"[..],
-            "uninhabited enums are unsupported",
-        ),
-        (
-            "uninhabited-single-variant-payload-enum",
-            &b"pub enum Empty {}\npub enum OnlyEmpty { A(Empty) }\npub fn selected(e: OnlyEmpty) -> u32 { match e { OnlyEmpty::A(x) => match x {} } }\n"[..],
-            "uninhabited enums are unsupported",
-        ),
-        (
-            "multiple-variants-with-uninhabited-variant",
-            &b"pub enum Empty {}\npub enum Three { A(u8), B(Empty), C(u16) }\npub fn selected(t: Three) -> u16 { match t { Three::A(x) => x as u16, Three::B(e) => match e {}, Three::C(y) => y } }\n"[..],
-            "uninhabited enum variants are unsupported",
         ),
     ] {
         let bad = Capture::new(bad_src);

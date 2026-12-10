@@ -806,7 +806,7 @@ theorem canary_miriTreeBorrows_negative_fail_closed_tests :
      | .ok stEnd => stEnd.frames.isEmpty
      | .err _ _ => false) = true ∧
     isDeadOrMissingAllocErr 1
-      (miriExitCallFrame ⟨0, []⟩ syntheticConflictState 1) = true ∧
+      (miriExitCallFrame ⟨0, [], []⟩ syntheticConflictState 1) = true ∧
     miriPerformLocAccess 7 ⟨.reservedFrz true, true, .read⟩ .write
       .localAccess true =
       .err ⟨.reservedFrz true, true, .none⟩

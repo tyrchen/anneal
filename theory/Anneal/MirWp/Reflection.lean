@@ -185,6 +185,7 @@ theorem AdtTagEncoding.beq_iff {a b : AdtTagEncoding} :
   constructor
   · intro h
     cases a with
+    | empty => cases b <;> first | rfl | cases h
     | single => cases b <;> first | rfl | cases h
     | direct => cases b <;> first | rfl | cases h
     | niche u₁ f₁ l₁ s₁ =>
@@ -197,10 +198,11 @@ theorem AdtTagEncoding.beq_iff {a b : AdtTagEncoding} :
         have k1 := band_split k2.1
         rw [Nat.eq_of_beq_eq_true k1.1, Nat.eq_of_beq_eq_true k1.2,
           Nat.eq_of_beq_eq_true k2.2, Nat.eq_of_beq_eq_true k3.2]
-      | single | direct => cases h
+      | empty | single | direct => cases h
   · intro h
     subst h
     cases a with
+    | empty => rfl
     | single => rfl
     | direct => rfl
     | niche u f l s =>
@@ -267,7 +269,7 @@ mutual
       | bool | unit | never | char | ordering | enum _ | tuple _ | ref _ _
       | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
       | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .unit => fun t₂ h => by
       cases t₂ <;> first | rfl | cases h
     | .never => fun t₂ h => by
@@ -284,7 +286,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | tuple _ | ref _ _
       | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
       | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .tuple fs₁ => fun t₂ h => by
       cases t₂ with
       | tuple fs₂ =>
@@ -293,7 +295,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | ref _ _
       | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
       | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .ref m₁ p₁ => fun t₂ h => by
       cases t₂ with
       | ref m₂ p₂ =>
@@ -306,7 +308,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | rawPtr _ _ | slice _ | str | vec _ | box _ | array _ _ | rangeTo _
       | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .rawPtr m₁ p₁ => fun t₂ h => by
       cases t₂ with
       | rawPtr m₂ p₂ =>
@@ -319,7 +321,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | slice _ | str | vec _ | box _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .slice e₁ => fun t₂ h => by
       cases t₂ with
       | slice e₂ =>
@@ -328,7 +330,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | str | vec _ | box _ | rangeTo _ | rangeFrom _
       | unsupported | array _ _ | option _ | range _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .vec e₁ => fun t₂ h => by
       cases t₂ with
       | vec e₂ =>
@@ -339,7 +341,7 @@ mutual
       | rangeTo _ | rangeFrom _ | unsupported | array _ _ | option _
       | range _ | str
       | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .box p₁ => fun t₂ h => by
       cases t₂ with
       | box p₂ =>
@@ -349,7 +351,7 @@ mutual
       | ref _ _ | rawPtr _ _ | slice _ | vec _
       | array _ _ | rangeTo _ | rangeFrom _ | range _ | option _
       | unsupported | str | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .str => fun t₂ h => by
       cases t₂ <;> first | rfl | cases h
     | .array e₁ n₁ => fun t₂ h => by
@@ -364,7 +366,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | str | rangeTo _ | rangeFrom _ | unsupported
       | option _ | range _ | box _ | vec _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .rangeTo e₁ => fun t₂ h => by
       cases t₂ with
       | rangeTo e₂ =>
@@ -373,7 +375,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeFrom _
       | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .rangeFrom e₁ => fun t₂ h => by
       cases t₂ with
       | rangeFrom e₂ =>
@@ -382,7 +384,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | range _ | option _
       | unsupported | box _ | vec _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .range e₁ => fun t₂ h => by
       cases t₂ with
       | range e₂ =>
@@ -392,7 +394,7 @@ mutual
       | ref _ _ | rawPtr _ _ | slice _ | vec _ | box _
       | rangeTo _ | rangeFrom _ | option _
       | str | unsupported | array _ _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .option e₁ => fun t₂ h => by
       cases t₂ with
       | option e₂ =>
@@ -401,7 +403,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | rangeTo _ | rangeFrom _ | range _
       | str | unsupported | array _ _ | box _ | vec _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .struct_ l₁ fs₁ => fun t₂ h => by
       cases t₂ with
       | struct_ l₂ fs₂ =>
@@ -414,7 +416,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
     | .recAdt i₁ d₁ => fun t₂ h => by
       cases t₂ with
       | recAdt i₂ d₂ =>
@@ -427,7 +429,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
+      | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
     | .recSelf i₁ => fun t₂ h => by
       cases t₂ with
       | recSelf i₂ =>
@@ -436,7 +438,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
+      | recAdt _ _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
     | .adtEnum l₁ vs₁ => fun t₂ h => by
       cases t₂ with
       | adtEnum l₂ vs₂ =>
@@ -449,7 +451,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
+      | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | str => cases h
     | .nonZero w₁ s₁ => fun t₂ h => by
       cases t₂ with
       | nonZero w₂ s₂ =>
@@ -462,7 +464,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | float _ | str | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | float _ | simd _ _ _ | str | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .float w₁ => fun t₂ h => by
       cases t₂ with
       | float w₂ =>
@@ -471,7 +473,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | str | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | simd _ _ _ | str | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .dynTrait tid₁ => fun t₂ h => by
       cases t₂ with
       | dynTrait tid₂ =>
@@ -480,7 +482,7 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | str | dynMetadata _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | str | dynMetadata _ | fmtFormatter => cases h
     | .dynMetadata tid₁ => fun t₂ h => by
       cases t₂ with
       | dynMetadata tid₂ =>
@@ -489,9 +491,47 @@ mutual
       | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
       | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | str | dynTrait _ | fmtFormatter => cases h
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | str | dynTrait _ | fmtFormatter => cases h
     | .fmtFormatter => fun t₂ h => by
       cases t₂ <;> first | rfl | cases h
+    | .simd e₁ n₁ a₁ => fun t₂ h => by
+      cases t₂ with
+      | simd e₂ n₂ a₂ =>
+        change ((SimdElemTy.beq e₁ e₂ && Nat.beq n₁ n₂) && Nat.beq a₁ a₂) = true at h
+        cases hEA : (SimdElemTy.beq e₁ e₂ && Nat.beq n₁ n₂) with
+        | false => rw [hEA] at h; cases h
+        | true =>
+          rw [hEA] at h
+          have hA : a₁ = a₂ := Nat.eq_of_beq_eq_true h
+          cases hE : SimdElemTy.beq e₁ e₂ with
+          | false => rw [hE] at hEA; cases hEA
+          | true =>
+            rw [hE] at hEA
+            have hN : n₁ = n₂ := Nat.eq_of_beq_eq_true hEA
+            have hElem : e₁ = e₂ := by
+              cases e₁ with
+              | int w₁ s₁ =>
+                cases e₂ with
+                | int w₂ s₂ =>
+                  change (IntWidth.beq w₁ w₂ && (s₁ == s₂)) = true at hE
+                  cases hw : IntWidth.beq w₁ w₂ with
+                  | false => rw [hw] at hE; cases hE
+                  | true =>
+                    rw [hw] at hE
+                    rw [IntWidth.beq_iff.mp hw, eq_of_beq hE]
+                | float _ => cases hE
+              | float w₁ =>
+                cases e₂ with
+                | int _ _ => cases hE
+                | float w₂ =>
+                  change FloatWidth.beq w₁ w₂ = true at hE
+                  cases w₁ <;> cases w₂ <;> first | rfl | cases hE
+            rw [hElem, hN, hA]
+      | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
+      | ref _ _ | rawPtr _ _ | slice _ | array _ _ | rangeTo _ | rangeFrom _
+      | range _ | option _ | box _ | vec _ | unsupported | struct_ _ _
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | str
+      | dynTrait _ | dynMetadata _ | fmtFormatter => cases h
     | .unsupported => fun t₂ h => by
       cases t₂ <;> first | rfl | cases h
 
@@ -572,6 +612,17 @@ mutual
     | .dynTrait tid => Nat.beq_refl tid
     | .dynMetadata tid => Nat.beq_refl tid
     | .fmtFormatter => rfl
+    | .simd e n a => by
+      change ((SimdElemTy.beq e e && Nat.beq n n) && Nat.beq a a) = true
+      have hE : SimdElemTy.beq e e = true := by
+        cases e with
+        | int w s =>
+          change (IntWidth.beq w w && (s == s)) = true
+          rw [IntWidth.beq_iff.mpr rfl, beq_self_eq_true]; rfl
+        | float w =>
+          change FloatWidth.beq w w = true
+          cases w <;> rfl
+      rw [hE, Nat.beq_refl, Nat.beq_refl]; rfl
     | .unsupported => rfl
 
   /-- Reflexivity of `MirTy.beqList`. -/

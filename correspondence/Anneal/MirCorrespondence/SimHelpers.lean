@@ -789,7 +789,8 @@ theorem evalConstLit_checkVal {ty : MirTy} {lit : ConstLit} {v : Val}
     | scalar _ | rodataBytes _ | rodataRef _ _ _ _ => cases h
   | never | tuple _ | ref _ _ | rawPtr _ _ | slice _ | str | array _ _
   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported
-  | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+  | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
+  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ =>
     cases lit <;> cases h
   | int w s =>
     cases lit with

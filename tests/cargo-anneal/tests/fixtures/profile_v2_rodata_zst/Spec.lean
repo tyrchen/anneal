@@ -43,9 +43,9 @@ def property (p : Program) : Prop :=
     BehaviorV2 (entryProgForBody p 1) qRoUnitRef
       (.returned ⟨.scalar ⟨.i64, false, BitVec.ofNat 128 0⟩,
         qRoUnitRef.callerMem⟩) ∧
-    refValidInMem ⟨2, [rodataByteAlloc]⟩ .mut (.slice (.int .i8 false))
+    refValidInMem ⟨2, [rodataByteAlloc], []⟩ .mut (.slice (.int .i8 false))
       (.slicePtr ⟨some 1, 0, .isize⟩ 1) = .error .undefined ∧
-    refValidInMem ⟨2, [rodataByteAlloc]⟩ .mut (.int .i8 false)
+    refValidInMem ⟨2, [rodataByteAlloc], []⟩ .mut (.int .i8 false)
       (.ptr ⟨some 1, 0, .isize⟩) = .error .undefined
   | _, _ => False
 

@@ -578,28 +578,88 @@ theorem evalRvalueV2_unaryOp_inv {bl : List MirTy} {l : List LocalSlot}
     {m : MemoryState} {ty : MirTy} {op : UnOp} {o : Operand} {v : Val}
     {l1 : List LocalSlot} {m1 : MemoryState} (hop : op ≠ .ptrMetadata)
     (h : evalRvalueV2 bl l m ty (.unaryOp op o) = .ok (v, l1, m1)) :
-    ∃ w, evalPrimitiveOperandV2 bl l m o = .ok (w, l1, m1) := by
+    ∃ t ov, evalOperandToSlotV2 bl l m o = .ok (t, ov, l1, m1) := by
   have hEq : evalRvalueV2 bl l m ty (.unaryOp op o) =
       (match evalPrimitiveOperandV2 bl l m o with
-       | .error k => .error k
        | .ok (v, locals1, mem1) =>
          match evalUnOp op v with
          | .error k => .error k
-         | .ok res => .ok (res, locals1, mem1)) := by
+         | .ok res => .ok (res, locals1, mem1)
+       | .error .unsupported =>
+         evalFloatUnOpRvalueV2 bl l m ty op o
+       | .error k => .error k) := by
     cases op <;> first
       | exact absurd rfl hop
       | rfl
   rw [hEq] at h
-  revert h
-  cases evalPrimitiveOperandV2 bl l m o with
-  | error e => intro h; cases h
+  cases hP : evalPrimitiveOperandV2 bl l m o with
   | ok r =>
+    rw [hP] at h
     cases r with
     | mk w r2 =>
       cases r2 with
       | mk la ma =>
-        dsimp only
-        cases evalUnOp op w <;> (intro h; (cases h) <;> exact ⟨w, rfl⟩)
+        dsimp only at h
+        cases hU : evalUnOp op w with
+        | error e =>
+          rw [hU] at h
+          cases h
+        | ok res =>
+          rw [hU] at h
+          cases h
+          let ⟨t, hS⟩ := evalPrimitiveOperandV2_inv hP
+          exact ⟨t, some w, hS⟩
+  | error k =>
+    cases k with
+    | undefined =>
+      rw [hP] at h
+      cases h
+    | unsupported =>
+      rw [hP] at h
+      unfold evalFloatUnOpRvalueV2 at h
+      cases op with
+      | not | ptrMetadata => cases h
+      | neg =>
+        dsimp only at h
+        cases hS : evalOperandToSlotV2 bl l m o with
+        | error e =>
+          rw [hS] at h
+          cases h
+        | ok r =>
+          rw [hS] at h
+          cases r with
+          | mk t r2 =>
+            cases r2 with
+            | mk ov r3 =>
+              cases r3 with
+              | mk la ma =>
+                dsimp only at h
+                cases hF : floatWidthOfTy? t with
+                | none =>
+                  rw [hF] at h
+                  cases h
+                | some fw =>
+                  rw [hF] at h
+                  dsimp only at h
+                  cases hD : MirTy.beq ty (.float fw) with
+                  | false =>
+                    rw [hD] at h
+                    cases h
+                  | true =>
+                    rw [hD] at h
+                    rw [Anneal.MirWp.ite_bool_false (b := !true) rfl] at h
+                    cases ov with
+                    | none => cases h
+                    | some w =>
+                      dsimp only at h
+                      cases hU : evalFloatUnOp .neg fw w with
+                      | error e =>
+                        rw [hU] at h
+                        cases h
+                      | ok res =>
+                        rw [hU] at h
+                        cases h
+                        exact ⟨t, some w, rfl⟩
 
 /-- An `intToInt` or `boxAsRef` cast changes the locals and memory exactly
 as evaluating its operand does. -/
@@ -779,26 +839,13 @@ theorem ptrMeta_keep {bl : List MirTy} {l : List LocalSlot}
               cases t with
               | ref mu pt =>
                 cases pt with
-                | slice _ =>
+                | slice _ | str =>
                   cases w with
                   | slicePtr _ _ =>
                     dsimp only; intro h
                     let ⟨_, a, b⟩ := refOk_inv (ite_err_ok h); exact ⟨a, b⟩
                   | ptr _ => intro h; exact False.elim (eq_error_not_ok (ite_err_ok h))
                   | _ => exact Function.comp False.elim eq_error_not_ok
-                | str =>
-                  cases mu with
-                  | shared =>
-                    cases w with
-                    | slicePtr _ _ =>
-                      dsimp only; intro h
-                      let ⟨_, a, b⟩ := refOk_inv (ite_err_ok h); exact ⟨a, b⟩
-                    | ptr _ => intro h; exact False.elim (eq_error_not_ok (ite_err_ok h))
-                    | _ => exact Function.comp False.elim eq_error_not_ok
-                  | _ =>
-                    cases w with
-                    | ptr _ => intro h; exact False.elim (eq_error_not_ok (ite_err_ok h))
-                    | _ => exact Function.comp False.elim eq_error_not_ok
                 | dynTrait _ =>
                   cases w with
                   | dynPtr _ _ =>
@@ -951,10 +998,11 @@ theorem evalRvalueV2_pure {bl : List MirTy} {l : List LocalSlot}
     cases op with
     | offset => cases hOk
     | _ =>
-      let ⟨_, _, _, _, hA, hB, _⟩ := evalRvalueV2_binaryOp_inv (fun hc => by cases hc) h
-      have hPA := evalPrimitiveOperandV2_pure hN
+      let ⟨_, _, _, _, _, _, hA, hB⟩ :=
+        evalRvalueV2_binaryOp_slot_inv (fun hc => by cases hc) h
+      have hPA := evalOperandToSlotV2_pure hN
         (Anneal.InitLemmas.bool_and_left hOk) hA
-      have hPB := evalPrimitiveOperandV2_pure hPA.2
+      have hPB := evalOperandToSlotV2_pure hPA.2
         (Anneal.InitLemmas.bool_and_right hOk) hB
       rw [hPB.1, hPA.1]
       exact ⟨rfl, hPB.2⟩
@@ -965,8 +1013,8 @@ theorem evalRvalueV2_pure {bl : List MirTy} {l : List LocalSlot}
       exact evalOperandToSlotV2_pure hN hOk hE
     | _ =>
       rw [evalRvalueV2_unaryOp_vtables _ _ _ _ _ _ _ (fun hc => by cases hc)] at h
-      let ⟨_, hA⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
-      exact evalPrimitiveOperandV2_pure hN hOk hA
+      let ⟨_, _, hA⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
+      exact evalOperandToSlotV2_pure hN hOk hA
   | cast ck o cty =>
     cases ck with
     | intToInt =>

@@ -818,7 +818,7 @@ private theorem tyHasDynV2_false_of_isSizedNoRefV2Ty
     (ty : MirTy) (h : isSizedNoRefV2Ty ty = true) :
     tyHasDynV2 ty = false := by
   cases ty with
-  | bool | int _ _ | char | ordering | unit | never | enum _ | nonZero _ _ | float _ => rfl
+  | bool | int _ _ | char | ordering | unit | never | enum _ | nonZero _ _ | float _ | simd _ _ _ => rfl
   | option inner =>
     unfold isSizedNoRefV2Ty at h
     cases hI : isSizedNoRefV2Ty inner with

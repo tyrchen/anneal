@@ -31,7 +31,7 @@ fn retag_flags_are_recorded_on_scalar_use_and_reference_assignments_are_refused(
     let ref_lean = std::fs::read_to_string(ref_fixture.output.join("Captured.lean")).unwrap();
     assert!(ref_lean.contains("Trusted.MirAst.Rvalue.useRetag"), "{ref_lean}");
 
-    let unsupported_ref = Capture::new(b"pub fn selected(x: &mut str) -> &mut str { x }\n");
+    let unsupported_ref = Capture::new(b"pub fn selected<'a>(x: &'a mut &'a str) -> &'a mut &'a str { x }\n");
     let output = unsupported_ref.selected_command().output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(status(&output)["status"], "unsupported", "{output:?}");
@@ -91,7 +91,18 @@ fn raw_str_pointer_casts_capture() {
         pub fn raw_str_struct_field(s: RawStrHolder) -> usize {\n\
             let _ = s;\n\
             0\n\
-        }\n";
+        }\n\
+        pub struct RawStrWrap { pub p: *const str, pub q: *mut str }\n\
+        pub fn raw_str_struct_id(w: RawStrWrap) -> *const str { w.p }\n\
+        pub struct MutStrWrap<'a> { pub s: &'a mut str }\n\
+        pub fn mut_str_id(s: &mut str) -> &mut str { s }\n\
+        pub fn mut_str_len(s: &mut str) -> usize { s.as_bytes().len() }\n\
+        pub fn mut_str_reborrow_bytes(s: &mut str) -> usize { s.as_bytes().len() }\n\
+        pub fn mut_str_nested_local(s: &mut str) -> usize {\n\
+            let r: &&mut str = &s;\n\
+            (*r).as_bytes().len()\n\
+        }\n\
+        pub fn mut_str_struct_len(w: MutStrWrap<'_>) -> usize { w.s.as_bytes().len() }\n";
     let ok_fixture = Capture::new(str_casts_ok);
     let ok_out = ok_fixture
         .command()
@@ -107,6 +118,12 @@ fn raw_str_pointer_casts_capture() {
             "--select=raw_str_zeroed_is_null",
             "--select=raw_str_to_thin_read",
             "--select=raw_str_struct_field",
+            "--select=raw_str_struct_id",
+            "--select=mut_str_id",
+            "--select=mut_str_len",
+            "--select=mut_str_reborrow_bytes",
+            "--select=mut_str_nested_local",
+            "--select=mut_str_struct_len",
         ])
         .output()
         .unwrap();
@@ -118,13 +135,18 @@ fn raw_str_pointer_casts_capture() {
     assert!(ok_lean.contains("CoreCallOp.memZeroed"), "{ok_lean}");
     compile_captured_lean_if_trusted_sources_present(&ok_fixture.output.join("Captured.lean"));
 
-    // `*const str as *mut str` and static raw `str` pointer constants stay
-    // refused fail-closed.
+    // `*const str as *mut str`, static raw `str` pointer constants, and
+    // `Box<str>` stay refused fail-closed.
     for (label, bad_src, needle) in [
         (
             "const_to_mut",
             &b"pub fn selected(p: *const str) -> *mut str { p as *mut str }\n"[..],
             "`*const T` to `*mut T`",
+        ),
+        (
+            "box_str",
+            &b"pub fn selected(s: Box<str>) -> Box<str> { s }\n"[..],
+            "outside the Profile v2 type fragment",
         ),
         (
             "static_const",
@@ -410,7 +432,6 @@ fn captures_profile_v2_slice_and_raw_pointer_bodies_while_keeping_v1_scalar_unch
 #[test]
 fn profile_v2_refuses_unsupported_pointer_casts_and_unsized_types() {
     for (name, source) in [
-        ("expose-provenance-cast", "pub fn selected(p: *const u8) -> usize { p as usize }\n"),
         (
             "ptr-transmute",
             "pub unsafe fn selected(p: *const u8) -> usize {\n\
@@ -1118,8 +1139,8 @@ fn profile_v2_admits_nested_wide_refs_and_owned_primitive_tuples_and_fails_close
             "outside the Profile v2 type fragment",
         ),
         (
-            "local-shared-mut-str",
-            &b"pub fn selected(s: &mut str) -> usize { let r: &&mut str = &s; let _ = r; 0 }\n"[..],
+            "local-mut-outer-nested-mut-str",
+            &b"pub fn selected(mut s: &mut str) -> usize { let r: &mut &mut str = &mut s; let _ = r; 0 }\n"[..],
             "outside the Profile v2 type fragment",
         ),
         (
@@ -1533,4 +1554,202 @@ pub unsafe fn ptr_copy_and_swap_all(
         assert_eq!(fail["status"], "unsupported", "{name}: {fail}");
         bad.assert_no_capture_artifacts();
     }
+}
+#[test]
+fn pointer_expose_and_with_exposed_provenance_casts_capture() {
+    // Thin raw pointers cast to integer types (`PointerExposeProvenance` ->
+    // `CastKind::PtrToInt`) and integer types cast to thin raw pointers
+    // (`PointerWithExposedProvenance` -> `CastKind::IntToPtr`) capture cleanly
+    // in Profile v2, including zerocopy's `AsAddress::addr`-style `p as usize`.
+    let ok_src = b"pub fn as_addr_const(p: *const u8) -> usize { p as usize }\n\
+        pub fn as_addr_mut(p: *mut u32) -> usize { p as usize }\n\
+        pub fn as_addr_i64(p: *const u32) -> i64 { p as i64 }\n\
+        pub fn as_addr_u8(p: *const u8) -> u8 { p as u8 }\n\
+        pub fn from_usize_const(a: usize) -> *const u8 { a as *const u8 }\n\
+        pub fn from_i64_mut(a: i64) -> *mut u32 { a as *mut u32 }\n\
+        pub fn roundtrip_read(x: u32) -> u32 {\n\
+            let p: *const u32 = &raw const x;\n\
+            let a: usize = p as usize;\n\
+            let q: *const u32 = a as *const u32;\n\
+            unsafe { *q }\n\
+        }\n";
+    let ok_fixture = Capture::new(ok_src);
+    let ok_out = ok_fixture
+        .command()
+        .args([
+            "--select=as_addr_const",
+            "--select=as_addr_mut",
+            "--select=as_addr_i64",
+            "--select=as_addr_u8",
+            "--select=from_usize_const",
+            "--select=from_i64_mut",
+            "--select=roundtrip_read",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success(), "{ok_out:?}");
+    assert_eq!(ok_fixture.manifest()["program"]["mir_profile_version"], 2);
+    let ok_lean = ok_fixture.lean_source();
+    assert!(ok_lean.contains("CastKind.ptrToInt"), "{ok_lean}");
+    assert!(ok_lean.contains("CastKind.intToPtr"), "{ok_lean}");
+    compile_captured_lean_if_trusted_sources_present(&ok_fixture.output.join("Captured.lean"));
+}
+
+#[test]
+fn captures_statement_intrinsic_assume_and_copy_nonoverlapping_under_stdlib_core() {
+    // End-to-end `rustc` MIR extraction and `ir::Body::try_new` admission of
+    // `StatementKind::Intrinsic(NonDivergingIntrinsic::{Assume, CopyNonOverlapping})`
+    // under `--stdlib-crate=core`: both clear extraction and IR validation
+    // (`unsupported: []`) and stop solely at `--stdlib-crate`'s Profile-v1-only
+    // policy gate.
+    let assume_core = b"#![feature(no_core, lang_items, intrinsics)]\n\
+        #![allow(internal_features)]\n\
+        #![no_core]\n\
+        #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
+        #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
+        #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
+        #[lang = \"copy\"] pub trait Copy {}\n\
+        impl Copy for bool {}\n\
+        impl Copy for u8 {}\n\
+        #[rustc_intrinsic]\n\
+        pub unsafe fn assume(b: bool);\n\
+        pub unsafe fn selected(b: bool) -> u8 {\n\
+            unsafe { assume(b) };\n\
+            1\n\
+        }\n";
+    let assume_fix = Capture::new(assume_core);
+    let assume_out = assume_fix
+        .command_with("core", true)
+        .args(["--stdlib-crate=core", "--select=selected"])
+        .output()
+        .unwrap();
+    assert_eq!(assume_out.status.code(), Some(1), "{assume_out:?}");
+    let assume_status = status(&assume_out);
+    assert_eq!(assume_status["status"], "unsupported", "{assume_status}");
+    assert_eq!(
+        assume_status["unsupported"],
+        serde_json::json!([]),
+        "StatementKind::Intrinsic(Assume) must clear body extraction & IR checks: {assume_status}"
+    );
+    assert!(
+        assume_status.to_string().contains("--stdlib-crate admits only Profile v1 bodies"),
+        "expected Profile-v1-only stdlib gate after IR admission, got {assume_status}"
+    );
+    assume_fix.assert_no_capture_artifacts();
+
+    let cno_core = b"#![feature(no_core, lang_items, intrinsics)]\n\
+        #![allow(internal_features)]\n\
+        #![no_core]\n\
+        #[lang = \"pointee_sized\"] pub trait PointeeSized {}\n\
+        #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {}\n\
+        #[lang = \"sized\"] pub trait Sized: MetaSized {}\n\
+        #[lang = \"copy\"] pub trait Copy {}\n\
+        impl Copy for u32 {}\n\
+        impl Copy for usize {}\n\
+        impl Copy for *const u32 {}\n\
+        impl Copy for *mut u32 {}\n\
+        #[rustc_intrinsic]\n\
+        pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize);\n\
+        pub unsafe fn selected(src: *const u32, dst: *mut u32, count: usize) {\n\
+            unsafe { copy_nonoverlapping(src, dst, count) };\n\
+        }\n";
+    let cno_fix = Capture::new(cno_core);
+    let cno_out = cno_fix
+        .command_with("core", true)
+        .args(["--stdlib-crate=core", "--select=selected"])
+        .output()
+        .unwrap();
+    assert_eq!(cno_out.status.code(), Some(1), "{cno_out:?}");
+    let cno_status = status(&cno_out);
+    assert_eq!(cno_status["status"], "unsupported", "{cno_status}");
+    assert_eq!(
+        cno_status["unsupported"],
+        serde_json::json!([]),
+        "StatementKind::Intrinsic(CopyNonOverlapping) must clear body extraction & IR checks: {cno_status}"
+    );
+    assert!(
+        cno_status.to_string().contains("--stdlib-crate admits only Profile v1 bodies"),
+        "expected Profile-v1-only stdlib gate after IR admission, got {cno_status}"
+    );
+    cno_fix.assert_no_capture_artifacts();
+}
+
+#[test]
+fn profile_v2_captures_reborrow_and_coerce_shared() {
+    let src = br#"
+#![feature(reborrow)]
+use core::marker::{CoerceShared, Reborrow};
+
+pub struct MutWrap<'a>(pub &'a mut u32);
+#[derive(Copy, Clone)]
+pub struct ShrWrap<'a>(pub &'a u32);
+
+impl Reborrow for MutWrap<'_> {}
+impl<'a> CoerceShared<ShrWrap<'a>> for MutWrap<'a> {}
+
+pub struct MutSlice<'a>(pub &'a mut [u8]);
+#[derive(Copy, Clone)]
+pub struct ShrSlice<'a>(pub &'a [u8]);
+
+impl Reborrow for MutSlice<'_> {}
+impl<'a> CoerceShared<ShrSlice<'a>> for MutSlice<'a> {}
+
+pub fn direct_reborrow(mut x: u32) -> u32 {
+    let m = MutWrap(&mut x);
+    let m2: MutWrap<'_> = m;
+    *m2.0 = 7;
+    let s: ShrWrap<'_> = m;
+    *s.0
+}
+
+pub fn reborrow_slice(s: &mut [u8]) -> usize {
+    let m = MutSlice(s);
+    let a: ShrSlice<'_> = m;
+    let b: ShrSlice<'_> = m;
+    a.0.len() + b.0.len()
+}
+"#;
+    let cap = Capture::new(src);
+    let out = cap
+        .command()
+        .args([
+            "--panic=abort",
+            "--allow-unstable-feature=reborrow",
+            "--select=direct_reborrow",
+            "--select=reborrow_slice",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "capture failed:\n{}\n{}", stdout(&out), stderr(&out));
+    let manifest = cap.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2, "{manifest}");
+    let lean_path = cap.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    for needle in ["Trusted.MirAst.Rvalue.useRetag", "Trusted.MirAst.CastKind.transmute"] {
+        assert!(lean.contains(needle), "missing {needle} in:\n{lean}");
+    }
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
+}
+
+#[test]
+fn profile_v2_refuses_unsafe_binders_wrap_and_unwrap() {
+    let src = br#"
+#![feature(unsafe_binders)]
+use core::unsafe_binder::{unwrap_binder, wrap_binder};
+
+pub fn selected(x: u32) -> u32 {
+    let b: unsafe<'a> u32 = unsafe { wrap_binder!(x) };
+    unsafe { unwrap_binder!(b) }
+}
+"#;
+    let cap = Capture::new(src);
+    let out = cap
+        .selected_command()
+        .args(["--panic=abort", "--allow-unstable-feature=unsafe_binders"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let fail = status(&out);
+    assert_eq!(fail["status"], "unsupported", "{fail}");
+    cap.assert_no_capture_artifacts();
 }

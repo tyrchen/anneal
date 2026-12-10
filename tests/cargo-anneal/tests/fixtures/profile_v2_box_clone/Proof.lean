@@ -302,14 +302,14 @@ private theorem findAllocation_in_valid_prefix {ext : List Allocation} :
 private theorem extractCallerMemory_append_eq {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation}
     (hCM : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨nid', cm.allocations ++ ext⟩ = cm := by
+    extractCallerMemory cm ⟨nid', cm.allocations ++ ext, []⟩ = cm := by
   cases cm with
   | mk allocs =>
     have hFind := findAllocation_in_valid_prefix (ext := ext) [] allocs
       (fun _ hs => by cases hs) hCM
     have hLoop : ∀ xs : List Allocation,
         (∀ a ∈ xs, findAllocation a.allocId (allocs ++ ext) = some a) →
-        extractCallerAllocations ⟨nid', allocs ++ ext⟩ xs = xs := by
+        extractCallerAllocations ⟨nid', allocs ++ ext, []⟩ xs = xs := by
       intro xs hF
       induction xs with
       | nil => rfl
@@ -425,7 +425,7 @@ followed by the live callee allocations in `ext`. -/
 private theorem extractReturnMemoryV2_append {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation} {locals : List LocalSlot}
     (hCM : validCallerMemory cm = true) :
-    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext⟩ locals =
+    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext, []⟩ locals =
       ⟨cm.allocations ++ calleeLiveAllocations (allocIdsOf cm.allocations)
         (frameLocalAllocIds locals) ext⟩ := by
   unfold extractReturnMemoryV2
@@ -1072,7 +1072,9 @@ private theorem rv_copy_deref_proj {bodyLocals : List MirTy}
       (!true && Nat.blt 0 leafLay.size && !a.live) ||
       !Nat.blt (pv.offsetBytes.toNat + subOff) (Nat.pow 2 64)) = false)
     (hLoad : loadIndirectV2 mem leafTy ⟨aid, pv.offsetBytes.toNat + subOff⟩ =
-      .ok (some resVal)) :
+      .ok (some resVal))
+    (hNoUnder : underAlignedPlaceAlignV2 (.rawPtr .shared pt)
+      (.deref :: projs) = none := by rfl) :
     evalRvalueV2 bodyLocals locals mem leafTy
       (.use (.copy ⟨ptrLid, .deref :: projs⟩)) = .ok (resVal, locals, mem) := by
   unfold evalRvalueV2 evalOperandToSlotV2 readPlaceV2; dsimp only
@@ -1085,7 +1087,9 @@ private theorem rv_copy_deref_proj {bodyLocals : List MirTy}
   rw [hLeafLay]; dsimp only
   rw [hAid]; dsimp only
   rw [hFind]; dsimp only
-  rw [ib_false _ hChk, hLoad]; dsimp only
+  rw [ib_false _ hChk]
+  unfold loadPlaceLeafAtV2; rw [hNoUnder]; dsimp only
+  rw [hLoad]; dsimp only
   rw [ib_false (!leafTy.beq leafTy) (by rw [hLeafBeq]; rfl)]
 
 private theorem rv_agg (x0 x1 x2 x3 : UInt8) (pv : PtrVal) (mem : MemoryState) :
@@ -1822,8 +1826,8 @@ private theorem dup_correct (q : Query)
   let A0 : Allocation := ⟨nid, 2, .mut, List.replicate 4 .uninit, true⟩
   let A1 : Allocation := ⟨nid, 2, .mut,
     [.init x0 none, .init x1 none, .init x2 none, .init x3 none], true⟩
-  let m2 : MemoryState := ⟨nid + 1, cm.allocations ++ [A0]⟩
-  let m3 : MemoryState := ⟨nid + 1, cm.allocations ++ [A1]⟩
+  let m2 : MemoryState := ⟨nid + 1, cm.allocations ++ [A0], []⟩
+  let m3 : MemoryState := ⟨nid + 1, cm.allocations ++ [A1], []⟩
   let pr := entryProgForBody Captured.program 1
   let L1 : List LocalSlot :=
     [.immediate none, .immediate (some (.ptr r)), .immediate none]
@@ -1893,11 +1897,11 @@ private theorem dup_correct (q : Query)
     show (Except.ok (⟨nid + 1, replaceAllocation
       ⟨nid, 2, .mut,
         [.init x0 none, .init x1 none, .init x2 none, .init x3 none], true⟩
-      (cm.allocations ++ [A0])⟩ : MemoryState) : Except FaultKind MemoryState) =
+      (cm.allocations ++ [A0]), []⟩ : MemoryState) : Except FaultKind MemoryState) =
       _
     rw [replaceAllocation_append_of_lt (fun a ha => mem_lt_entryNextAllocId cm a ha)]
     change (Except.ok (⟨nid + 1, cm.allocations ++
-      (if Nat.beq nid nid = true then [A1] else A0 :: [])⟩ : MemoryState) :
+      (if Nat.beq nid nid = true then [A1] else A0 :: []), []⟩ : MemoryState) :
       Except FaultKind MemoryState) = _
     rw [Nat.beq_refl]; rfl
   have s8 : evalStepV2 pr

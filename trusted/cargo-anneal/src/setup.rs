@@ -112,8 +112,54 @@ pub fn install(local_archive: Option<PathBuf>, clear_old: bool) -> Result<PathBu
     install_with_quiet(local_archive, clear_old, false)
 }
 
-/// Like [`install`], suppressing the non-interactive old-toolchain `note:` on
-/// `stderr` when `quiet` is `true` (while still emitting operational warnings).
+/// Approximate compressed download size and unpacked disk footprint of the
+/// hosted omnibus toolchain archive, printed to stderr before downloading.
+const APPROX_REMOTE_ARCHIVE_DOWNLOAD: &str = "~842 MiB";
+const APPROX_REMOTE_ARCHIVE_UNPACKED: &str = "~3.6 GiB";
+
+fn cache_dir_display(location: &exocrate::Location) -> PathBuf {
+    match location {
+        exocrate::Location::Custom(path) => path.clone(),
+        exocrate::Location::UserGlobal => crate::default_lean_search_bases_from_env(
+            std::env::var_os("XDG_CACHE_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )[0]
+        .clone(),
+        exocrate::Location::LocalDev => PathBuf::from(".exocrate"),
+    }
+}
+
+fn announce_remote_setup(
+    status_out: &mut impl io::Write,
+    quiet: bool,
+    repairing: bool,
+    dest: &Path,
+) {
+    if quiet {
+        return;
+    }
+    if repairing {
+        let _ = writeln!(
+            status_out,
+            "Repairing incomplete Anneal toolchain: downloading archive \
+             ({APPROX_REMOTE_ARCHIVE_DOWNLOAD}) -> unpacking ({APPROX_REMOTE_ARCHIVE_UNPACKED}) \
+             to {}...",
+            dest.display()
+        );
+    } else {
+        let _ = writeln!(
+            status_out,
+            "Downloading toolchain archive ({APPROX_REMOTE_ARCHIVE_DOWNLOAD}) -> unpacking \
+             ({APPROX_REMOTE_ARCHIVE_UNPACKED}) to {}...",
+            dest.display()
+        );
+    }
+    let _ = status_out.flush();
+}
+
+/// Like [`install`], suppressing progress and non-interactive old-toolchain
+/// notes on `stderr` when `quiet` is `true` (while still emitting operational
+/// warnings).
 pub fn install_with_quiet(
     local_archive: Option<PathBuf>,
     clear_old: bool,
@@ -128,10 +174,13 @@ pub fn install_with_quiet(
     } else {
         PruneMode::NonInteractive
     };
-    let (root, _report) = install_at_with_prune(
+    let announce_local = !quiet && io::stderr().is_terminal();
+    let (root, _report) = install_at_with_prune_and_status(
         local_archive,
         exocrate::Location::UserGlobal,
         mode,
+        quiet,
+        announce_local,
         prompt_stdin_stdout,
         &mut io::stderr(),
     )?;
@@ -742,27 +791,69 @@ fn resolve_complete_existing(
 fn install_remote(
     get_remote: impl Fn() -> Result<exocrate::RemoteArchive, String>,
     location: exocrate::Location,
+    quiet: bool,
+    status_out: &mut impl io::Write,
 ) -> Result<Bundle, String> {
-    install_from_source(|| get_remote().map(exocrate::Source::Remote), location)
+    install_from_source_with_status(
+        || get_remote().map(exocrate::Source::Remote),
+        location,
+        quiet,
+        status_out,
+    )
 }
 
+#[cfg(test)]
 fn install_from_source(
     get_source: impl Fn() -> Result<exocrate::Source, String>,
     location: exocrate::Location,
 ) -> Result<Bundle, String> {
+    install_from_source_with_status(get_source, location, true, &mut io::sink())
+}
+
+fn install_from_source_with_status(
+    get_source: impl Fn() -> Result<exocrate::Source, String>,
+    location: exocrate::Location,
+    quiet: bool,
+    status_out: &mut impl io::Write,
+) -> Result<Bundle, String> {
+    install_from_source_with_runner(
+        get_source,
+        location,
+        quiet,
+        status_out,
+        |loc, source| CONFIG.resolve_installation_dir_or_install(loc, source).map(|(dir, _)| dir),
+        reinstall_existing,
+    )
+}
+
+fn install_from_source_with_runner(
+    get_source: impl Fn() -> Result<exocrate::Source, String>,
+    location: exocrate::Location,
+    quiet: bool,
+    status_out: &mut impl io::Write,
+    mut cold_install: impl FnMut(exocrate::Location, exocrate::Source) -> io::Result<PathBuf>,
+    mut repair_install: impl FnMut(&Path, exocrate::Source, bool) -> io::Result<Bundle>,
+) -> Result<Bundle, String> {
     let source = get_source()?;
+    let is_remote = matches!(&source, exocrate::Source::Remote(_));
     match resolve_installation_dir(&location) {
         Ok(dir) => match acquire_bundle_lease(&dir) {
             Ok(bundle) => Ok(bundle),
             Err(AcquireLeaseError::MissingOrIncomplete(_)) => {
-                reinstall_existing(&dir, source, true)
+                if is_remote {
+                    announce_remote_setup(status_out, quiet, true, dir.parent().unwrap_or(&dir));
+                }
+                repair_install(&dir, source, true)
                     .map_err(|e| format!("failed to install Anneal toolchain: {e}"))
             }
             Err(AcquireLeaseError::Fatal(err)) => Err(err),
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let (dir, _) = CONFIG
-                .resolve_installation_dir_or_install(location, source)
+            if is_remote {
+                let dest = cache_dir_display(&location);
+                announce_remote_setup(status_out, quiet, false, &dest);
+            }
+            let dir = cold_install(location, source)
                 .map_err(|e| format!("failed to install Anneal toolchain: {e}"))?;
             // Immediately take a shared lease on `dir`. If a concurrent pruner
             // deleted `dir` after `exocrate` dropped `<slug>.lock` (or left it
@@ -771,7 +862,7 @@ fn install_from_source(
             match acquire_bundle_lease(&dir) {
                 Ok(bundle) => Ok(bundle),
                 Err(AcquireLeaseError::MissingOrIncomplete(_)) => {
-                    reinstall_existing(&dir, get_source()?, true)
+                    repair_install(&dir, get_source()?, true)
                         .map_err(|e| format!("failed to install Anneal toolchain: {e}"))
                 }
                 Err(AcquireLeaseError::Fatal(err)) => Err(err),
@@ -1178,7 +1269,8 @@ pub fn install_at(
     local_archive: Option<PathBuf>,
     location: exocrate::Location,
 ) -> Result<PathBuf, String> {
-    install_at_bundle(local_archive, location, remote_archive).map(|bundle| bundle.root)
+    install_at_bundle(local_archive, location, remote_archive, true, false, &mut io::sink())
+        .map(|bundle| bundle.root)
 }
 
 /// Installs or resolves the archive at an explicit exocrate location, then
@@ -1187,6 +1279,7 @@ pub fn install_at(
 ///
 /// Obsolete-directory pruning warnings or busy locks never fail returning the
 /// valid current installation root.
+#[cfg(test)]
 pub(crate) fn install_at_with_prune(
     local_archive: Option<PathBuf>,
     location: exocrate::Location,
@@ -1194,7 +1287,27 @@ pub(crate) fn install_at_with_prune(
     prompt: impl FnOnce(&Path, &[PathBuf]) -> io::Result<bool>,
     status_out: &mut impl io::Write,
 ) -> Result<(PathBuf, PruneReport), String> {
-    let bundle = install_at_bundle(local_archive, location, remote_archive)?;
+    let quiet = matches!(mode, PruneMode::NonInteractiveQuiet);
+    install_at_with_prune_and_status(local_archive, location, mode, quiet, false, prompt, status_out)
+}
+
+fn install_at_with_prune_and_status(
+    local_archive: Option<PathBuf>,
+    location: exocrate::Location,
+    mode: PruneMode,
+    quiet: bool,
+    announce_local: bool,
+    prompt: impl FnOnce(&Path, &[PathBuf]) -> io::Result<bool>,
+    status_out: &mut impl io::Write,
+) -> Result<(PathBuf, PruneReport), String> {
+    let bundle = install_at_bundle(
+        local_archive,
+        location,
+        remote_archive,
+        quiet,
+        announce_local,
+        status_out,
+    )?;
     // Keep the shared `<current>.lock` lease alive across the entire pruning
     // pass (including any interactive prompt) so concurrent `setup --clear-old`
     // runs from other `cargo-anneal` versions see this root as busy.
@@ -1210,19 +1323,35 @@ fn install_at_with_remote(
     location: exocrate::Location,
     get_remote: impl Fn() -> Result<exocrate::RemoteArchive, String>,
 ) -> Result<PathBuf, String> {
-    install_at_bundle(local_archive, location, get_remote).map(|bundle| bundle.root)
+    install_at_bundle(local_archive, location, get_remote, true, false, &mut io::sink())
+        .map(|bundle| bundle.root)
 }
 
 fn install_at_bundle(
     local_archive: Option<PathBuf>,
     location: exocrate::Location,
     get_remote: impl Fn() -> Result<exocrate::RemoteArchive, String>,
+    quiet: bool,
+    announce_local: bool,
+    status_out: &mut impl io::Write,
 ) -> Result<Bundle, String> {
     match local_archive {
-        Some(path) => install_local(path, location)
-            .map_err(|e| format!("failed to install Anneal toolchain: {e}")),
+        Some(path) => {
+            if announce_local && !quiet {
+                let dest = cache_dir_display(&location);
+                let _ = writeln!(
+                    status_out,
+                    "Unpacking local toolchain archive {} to {}...",
+                    path.display(),
+                    dest.display()
+                );
+                let _ = status_out.flush();
+            }
+            install_local(path, location)
+                .map_err(|e| format!("failed to install Anneal toolchain: {e}"))
+        }
         None => match get_remote() {
-            Ok(_) => install_remote(get_remote, location),
+            Ok(_) => install_remote(get_remote, location, quiet, status_out),
             Err(reason) => resolve_complete_existing(location, reason),
         },
     }
@@ -2848,5 +2977,114 @@ mod tests {
         .expect_err("NotFound must propagate immediately without retrying");
         assert_eq!(not_found_err.kind(), io::ErrorKind::NotFound);
         assert_eq!(not_found_calls.get(), 1);
+    }
+
+    #[test]
+    fn remote_setup_status_reports_footprint_on_cold_and_repair_and_respects_quiet() {
+        let temp = tempfile::tempdir().expect("create fixture");
+        let archive = temp.path().join("v1.tar.zst");
+        write_archive_with(&archive, b"remote fixture");
+        let fake_remote = || {
+            Ok(exocrate::Source::Remote(exocrate::RemoteArchive {
+                url: "https://example.invalid/anneal.tar.zst",
+                sha256: [1; 32],
+            }))
+        };
+
+        // 1. Cold remote install prints compressed + unpacked footprint and
+        //    cache dir.
+        let cache_cold = temp.path().join("cache-cold");
+        let mut out = Vec::new();
+        let cold_bundle = install_from_source_with_runner(
+            fake_remote,
+            exocrate::Location::Custom(cache_cold.clone()),
+            false,
+            &mut out,
+            |loc, _| {
+                CONFIG
+                    .resolve_installation_dir_or_install(
+                        loc,
+                        exocrate::Source::Local(archive.clone()),
+                    )
+                    .map(|(dir, _)| dir)
+            },
+            |_, _, _| panic!("repair not expected on cold install"),
+        )
+        .expect("cold remote install");
+        let cold_msg = String::from_utf8(out).unwrap();
+        assert!(cold_msg.contains("Downloading toolchain archive"), "{cold_msg}");
+        assert!(cold_msg.contains("~842 MiB"), "{cold_msg}");
+        assert!(cold_msg.contains("~3.6 GiB"), "{cold_msg}");
+        assert!(cold_msg.contains(&cache_cold.display().to_string()), "{cold_msg}");
+        let installed_root = cold_bundle.root.clone();
+        drop(cold_bundle);
+
+        // 2. Reusing a complete cached toolchain prints nothing.
+        let mut reuse_out = Vec::new();
+        let reuse_bundle = install_from_source_with_runner(
+            fake_remote,
+            exocrate::Location::Custom(cache_cold.clone()),
+            false,
+            &mut reuse_out,
+            |_, _| panic!("cold install must not run on cache hit"),
+            |_, _, _| panic!("repair must not run on cache hit"),
+        )
+        .expect("cached remote reuse");
+        assert!(
+            reuse_out.is_empty(),
+            "unexpected output on cache hit: {}",
+            String::from_utf8_lossy(&reuse_out)
+        );
+        drop(reuse_bundle);
+
+        // 3. Repairing an incomplete directory prints footprint line.
+        fs::write(installed_root.join(INCOMPLETE_MARKER), b"").unwrap();
+        let mut repair_out = Vec::new();
+        let repaired = install_from_source_with_runner(
+            fake_remote,
+            exocrate::Location::Custom(cache_cold.clone()),
+            false,
+            &mut repair_out,
+            |_, _| panic!("cold install must not run on repair"),
+            |dir, _, only_if_incomplete| {
+                reinstall_existing(
+                    dir,
+                    exocrate::Source::Local(archive.clone()),
+                    only_if_incomplete,
+                )
+            },
+        )
+        .expect("repair incomplete remote install");
+        let repair_msg = String::from_utf8(repair_out).unwrap();
+        assert!(repair_msg.contains("Repairing incomplete Anneal toolchain"), "{repair_msg}");
+        assert!(repair_msg.contains("~842 MiB"), "{repair_msg}");
+        assert!(repair_msg.contains("~3.6 GiB"), "{repair_msg}");
+        drop(repaired);
+
+        // 4. `--quiet` suppresses download status output on cold install.
+        let cache_quiet = temp.path().join("cache-quiet");
+        let mut quiet_out = Vec::new();
+        let quiet_bundle = install_from_source_with_runner(
+            fake_remote,
+            exocrate::Location::Custom(cache_quiet),
+            true,
+            &mut quiet_out,
+            |loc, _| {
+                CONFIG
+                    .resolve_installation_dir_or_install(
+                        loc,
+                        exocrate::Source::Local(archive.clone()),
+                    )
+                    .map(|(dir, _)| dir)
+            },
+            |_, _, _| panic!("repair not expected on quiet cold install"),
+        )
+        .expect("quiet cold remote install");
+        assert!(
+            quiet_out.is_empty(),
+            "unexpected quiet output: {}",
+            String::from_utf8_lossy(&quiet_out)
+        );
+        drop(quiet_bundle);
     }
 }

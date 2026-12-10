@@ -15,7 +15,7 @@ fn compile_trusted_boundary_into(checker: &mut Checker, tb_lib: &Path) {
     let inspector_path = checker.admitted().unwrap().inspector.clone();
     let control_dir = inspector_path.parent().unwrap().to_path_buf();
     let tb_path = env::join_paths([tb_lib]).unwrap();
-    for rel in anneal_lean_host::bundle::TRUSTED_BOUNDARY_SUBMODULES {
+    for rel in cargo_anneal::bundle::TRUSTED_BOUNDARY_SUBMODULES {
         let leaf = rel
             .strip_prefix("trusted/audit/TrustedBoundary/")
             .and_then(|s| s.strip_suffix(".lean"))

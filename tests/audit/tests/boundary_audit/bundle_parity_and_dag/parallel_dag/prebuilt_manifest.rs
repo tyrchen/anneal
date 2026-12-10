@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// Negative and compatibility regressions at the `anneal_lean_host::Checker`
+/// Negative and compatibility regressions at the `cargo_anneal::Checker`
 /// boundary for prebuilt `.olean` `manifest.json` admission: malformed JSON,
 /// unknown fields on `schema_version: 1`, and `schema_version: 2` entries
 /// omitting `transitive_sha256` must all fail closed with exit code `2`
@@ -86,9 +86,9 @@ exit 1
     ] {
         fs::write(prebuilt.join("manifest.json"), bad_manifest).unwrap();
         let mut checker =
-            anneal_lean_host::Checker::new_with_env(&root, Some(&lean), env_vars.clone()).unwrap();
+            cargo_anneal::Checker::new_with_env(&root, Some(&lean), env_vars.clone()).unwrap();
         checker.set_allow_unpinned_lean(true);
-        checker.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+        checker.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
         checker.set_use_olean_cache(true);
         checker.set_prebuilt_olean_dir(Some(prebuilt.clone()));
         checker.tool_admission().unwrap();
@@ -133,9 +133,9 @@ exit 1
     fs::write(prebuilt.join("manifest.json"), serde_json::to_vec(&valid_v1).unwrap()).unwrap();
 
     let mut no_rebuild =
-        anneal_lean_host::Checker::new_with_env(&root, Some(&lean), env_vars.clone()).unwrap();
+        cargo_anneal::Checker::new_with_env(&root, Some(&lean), env_vars.clone()).unwrap();
     no_rebuild.set_allow_unpinned_lean(true);
-    no_rebuild.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+    no_rebuild.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
     no_rebuild.set_use_olean_cache(true);
     no_rebuild.set_prebuilt_olean_dir(Some(prebuilt.clone()));
     no_rebuild.set_no_rebuild_bundled(true);
@@ -151,9 +151,9 @@ exit 1
     assert!(err.message.contains("schema_version 1 != 2"), "{err}");
 
     let mut default_checker =
-        anneal_lean_host::Checker::new_with_env(&root, Some(&lean), env_vars).unwrap();
+        cargo_anneal::Checker::new_with_env(&root, Some(&lean), env_vars).unwrap();
     default_checker.set_allow_unpinned_lean(true);
-    default_checker.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+    default_checker.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
     default_checker.set_use_olean_cache(true);
     default_checker.set_prebuilt_olean_dir(Some(prebuilt));
     default_checker.tool_admission().unwrap();

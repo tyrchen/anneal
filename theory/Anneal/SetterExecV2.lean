@@ -229,16 +229,17 @@ theorem rvKeep {bl : List MirTy} {l : List LocalSlot} {m : MemoryState}
     cases op with
     | offset => cases hOk
     | _ =>
-      let ⟨_, _, _, _, hA, hB, _⟩ := Anneal.WlpInvV2.evalRvalueV2_binaryOp_inv (fun hc => by cases hc) h
-      rw [primKeep (Anneal.InitLemmas.bool_and_right hOk) hB,
-        primKeep (Anneal.InitLemmas.bool_and_left hOk) hA]
+      let ⟨_, _, _, _, _, _, hA, hB⟩ :=
+        Anneal.WlpInvV2.evalRvalueV2_binaryOp_slot_inv (fun hc => by cases hc) h
+      rw [opKeep (Anneal.InitLemmas.bool_and_right hOk) hB,
+        opKeep (Anneal.InitLemmas.bool_and_left hOk) hA]
   | unaryOp op o =>
     cases op with
     | ptrMetadata => cases hOk
     | _ =>
       rw [evalRvalueV2_unaryOp_vtables _ _ _ _ _ _ _ (fun hc => by cases hc)] at h
-      let ⟨_, hA⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
-      exact primKeep hOk hA
+      let ⟨_, _, hA⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
+      exact opKeep hOk hA
   | cast ck o cty =>
     cases ck with
     | intToInt =>

@@ -205,7 +205,7 @@ theorem resolvePlaceDestV2_slice_ok {bodyLocals : List MirTy}
     {ls : List LocalSlot} {memState : MemoryState} {lid : LocalId}
     {isRef : Bool} {elemTy : MirTy} {tail resolvedRest : List ProjectionElem}
     {sp : PtrVal} {slen : UInt64} {aid offOut : Nat}
-    (hTail : tail ≠ [])
+    (hTail : ∃ e, tail = [e])
     (hIdx : resolveIndexProjsV2 bodyLocals ls memState tail = .ok resolvedRest)
     (hTy : Trusted.MirSemantics.getElem? bodyLocals lid =
       some (if isRef then MirTy.ref .mut (.slice elemTy)
@@ -216,27 +216,20 @@ theorem resolvePlaceDestV2_slice_ok {bodyLocals : List MirTy}
       .ok (elemTy, aid, offOut)) :
     resolvePlaceDestV2 bodyLocals ls memState ⟨lid, .deref :: tail⟩ elemTy =
       .ok (.derefSlice elemTy aid offOut) := by
-  have hResCons :
-      ∃ rh rt, resolvedRest = rh :: rt := by
-    cases tail with
-    | nil => exact False.elim (hTail rfl)
-    | cons e t =>
-      cases e with
-      | index l =>
-        dsimp only [resolveIndexProjsV2] at hIdx
-        cases hR : readIndexLocalV2 bodyLocals ls memState l with
-        | error _ => rw [hR] at hIdx; cases hIdx
-        | ok i =>
-          rw [hR] at hIdx
-          cases hSub : resolveIndexProjsV2 bodyLocals ls memState t with
-          | error _ => rw [hSub] at hIdx; cases hIdx
-          | ok rt => rw [hSub] at hIdx; cases hIdx; exact ⟨_, _, rfl⟩
-      | deref | field _ _ | constantIndex _ _ _ | downcast _ | unsupported =>
-        dsimp only [resolveIndexProjsV2] at hIdx
-        cases hSub : resolveIndexProjsV2 bodyLocals ls memState t with
-        | error _ => rw [hSub] at hIdx; cases hIdx
-        | ok rt => rw [hSub] at hIdx; cases hIdx; exact ⟨_, _, rfl⟩
-  let ⟨rh, rt, hResEq⟩ := hResCons
+  have hResSingle : ∃ rh, resolvedRest = [rh] := by
+    let ⟨e, hEq⟩ := hTail
+    subst hEq
+    cases e with
+    | index l =>
+      dsimp only [resolveIndexProjsV2] at hIdx
+      cases hR : readIndexLocalV2 bodyLocals ls memState l with
+      | error _ => rw [hR] at hIdx; cases hIdx
+      | ok i => rw [hR] at hIdx; cases hIdx; exact ⟨_, rfl⟩
+    | deref | field _ _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ | unsupported =>
+      dsimp only [resolveIndexProjsV2] at hIdx
+      cases hIdx
+      exact ⟨_, rfl⟩
+  let ⟨rh, hResEq⟩ := hResSingle
   subst hResEq
   cases isRef with
   | true =>
@@ -379,12 +372,12 @@ private theorem immNonDerefPlace_span {bodyLocals : List MirTy}
           (fun x hx => by
             cases x with
             | field _ _ | constantIndex _ _ _ => rfl
-            | deref | downcast _ | index _ | unsupported => cases hx)
+            | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases hx)
           hStatic, list_any_eq_false_of_all isStaticFieldOrIndexProj _
           (fun x hx => by
             cases x with
             | field _ _ | constantIndex _ _ _ => rfl
-            | deref | downcast _ | index _ | unsupported => cases hx)
+            | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases hx)
           hStatic⟩
       have hRes : resolveIndexProjsV2 bodyLocals ls m (pr :: rest) =
           .ok (pr :: rest) := resolveIndexProjsV2_static hStatic
@@ -410,7 +403,7 @@ private theorem immNonDerefPlace_span {bodyLocals : List MirTy}
         | inr hP =>
           let ⟨_, hEq⟩ := hP; subst hEq
           dsimp only; rw [hRes]; dsimp only; rw [hNorm]; rfl
-      | deref | downcast _ | index _ | unsupported =>
+      | deref | subslice _ _ _ | downcast _ | index _ | unsupported =>
         cases (symBoolAndLeft hStatic)
 
 private theorem operandDerefBaseSpanV2_static
@@ -425,7 +418,7 @@ private theorem operandDerefBaseSpanV2_static
     cases e with
     | field _ _ | constantIndex _ _ _ =>
       exact operandDerefBaseSpanV2_static bodyLocals ls m src rest h
-    | deref | downcast _ | index _ | unsupported => cases h
+    | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases h
 
 theorem operandIsConstOrImm_span {bodyLocals : List MirTy}
     {args : List Val} {base : MemoryState} {slots : BinTree SymSlotV2}
@@ -740,6 +733,9 @@ private theorem slotValPreserved_of_operand {localsT : BinTree MirTy}
         | constantIndex o ml fe =>
           dsimp only at hOp
           exact hCopyProj (.constantIndex o ml fe) rest _ _ hOp
+        | subslice f t fe =>
+          dsimp only at hOp
+          exact hCopyProj (.subslice f t fe) rest _ _ hOp
         | downcast i =>
           dsimp only at hOp
           exact hCopyProj (.downcast i) rest _ _ hOp
@@ -944,7 +940,7 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
             | bool | int _ _ | unit | never | char | str | ordering | enum _
             | tuple _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
             | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-            | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hBase
+            | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hBase
           cases rest with
           | nil =>
             cases hCond : (!isUnsizedTy ptBase && (layoutOfTyV2 ptBase).isSome) with
@@ -994,7 +990,7 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
                   | bool | int _ _ | unit | never | char | str | ordering
                   | enum _ | tuple _ | ref _ _ | rawPtr _ _ | array _ _
                   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
                   | adtEnum _ _ | unsupported => cases hSlTy
                 cases hBad : (isUnsizedTy sElem || isRefTy sElem ||
                     (layoutOfTyV2 sElem).isNone) with
@@ -1081,9 +1077,9 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
                         | bool | unit | never | char | str | ordering | enum _
                         | tuple _ | ref _ _ | rawPtr _ _ | slice _ | array _ _
                         | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                        | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+                        | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
                         | adtEnum _ _ | unsupported => cases hRes
-                    | deref | field _ _ | downcast _ | unsupported => cases hRes
+                    | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hRes
 
 theorem operandSafeForLocal_props {bodyLocals : List MirTy}
     {args : List Val} {base : MemoryState}
@@ -1284,8 +1280,8 @@ theorem operandSafeForLocal_props {bodyLocals : List MirTy}
                                         | slice _ | array _ _ | vec _ | box _
                                         | rangeTo _ | rangeFrom _ | range _
                                         | option _ | struct_ _ _ | recAdt _ _
-                                        | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hRes
-                                    | deref | field _ _ | downcast _ | unsupported => cases hRes
+                                        | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hRes
+                                    | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hRes
                     | nil =>
                       cases hAsPR : asPtrOrRefTy? baseTy with
                       | none => rw [hAsPR] at hSafeR; cases hSafeR
@@ -1399,9 +1395,9 @@ theorem operandSafeForLocal_props {bodyLocals : List MirTy}
                                   | bool | unit | never | char | str | ordering | enum _
                                   | tuple _ | ref _ _ | rawPtr _ _ | slice _ | array _ _
                                   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+                                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
                                   | adtEnum _ _ | unsupported => cases hIdxSafe
-                              | deref | field _ _ | downcast _ | unsupported => cases hSafeR
+                              | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hSafeR
                   exact ⟨hPtrOk, hIdxOk, .inr (.inr ⟨aid, off, sz, hSrcSpan⟩)⟩
               | field i fTy =>
                 have hProjSpec : (ProjectionElem.field i fTy :: rest) = [] ∨
@@ -1430,7 +1426,7 @@ theorem operandSafeForLocal_props {bodyLocals : List MirTy}
                 exact ⟨.inl (operandDerefBaseSpanV2_static bodyLocals ls0
                     memState src (.constantIndex off minLen fromEnd :: rest) hSt).1,
                   fun ws _ => (hNoIdx ws).1, .inr (.inl ⟨src, steps, hNe, hSpan⟩)⟩
-              | downcast _ | index _ | unsupported =>
+              | subslice _ _ _ | downcast _ | index _ | unsupported =>
                 cases (symBoolAndLeft hSafeR)
 
 /-! ## 3. Copy-Hazard Loops for Immediate & Memory Aggregate Destinations -/
@@ -1704,7 +1700,7 @@ theorem checkAggregateCopyHazardLoopV2_of_constOrImm_memRange
           | bool | int _ _ | unit | never | char | str | ordering | enum _
           | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _
           | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _
-          | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hSub
+          | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hSub
     cases hSpan with
     | inl hConst =>
       let ⟨c, hOpEq, _⟩ := hConst

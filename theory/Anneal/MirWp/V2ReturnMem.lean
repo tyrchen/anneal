@@ -532,8 +532,9 @@ theorem extractCallerAllocations_of_found (m : MemoryState) :
 /-- `extractCallerMemory` ignores allocations appended after a valid caller's
 allocations. -/
 theorem extractCallerMemory_append {cm : CallerMemory} {n : Nat}
+    {exp : List (AllocId × Mutability)}
     (xs : List Allocation) (hValid : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨n, cm.allocations ++ xs⟩ = cm := by
+    extractCallerMemory cm ⟨n, cm.allocations ++ xs, exp⟩ = cm := by
   cases cm with
   | mk allocs =>
     unfold extractCallerMemory
@@ -623,9 +624,10 @@ theorem calleeLiveAllocations_cons_frame {cIds fIds : List AllocId}
 /-- A callee `.shared` (`.rodata`) allocation prepended to caller memory is not
 caller-visible on return. -/
 theorem extractReturnMemoryV2_cons_shared {cm : CallerMemory} {n : Nat}
+    {exp : List (AllocId × Mutability)}
     {a : Allocation} {locals : List LocalSlot} (hA : a.mutability = .shared) :
-    extractReturnMemoryV2 cm ⟨n, a :: cm.allocations⟩ locals =
-      extractCallerMemory cm ⟨n, a :: cm.allocations⟩ := by
+    extractReturnMemoryV2 cm ⟨n, a :: cm.allocations, exp⟩ locals =
+      extractCallerMemory cm ⟨n, a :: cm.allocations, exp⟩ := by
   unfold extractReturnMemoryV2
   rw [calleeLiveAllocations_cons_shared hA,
     calleeLiveAllocations_nil_of_sub (fun _ hb => mem_allocIdsOf hb),
@@ -634,9 +636,10 @@ theorem extractReturnMemoryV2_cons_shared {cm : CallerMemory} {n : Nat}
 /-- On return from `cm.allocations ++ ext`, the caller-visible memory is `cm`
 followed by the live callee allocations in `ext`. -/
 theorem extractReturnMemoryV2_append {cm : CallerMemory} {nid' : Nat}
+    {exp : List (AllocId × Mutability)}
     {ext : List Allocation} {locals : List LocalSlot}
     (hCM : validCallerMemory cm = true) :
-    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext⟩ locals =
+    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext, exp⟩ locals =
       ⟨cm.allocations ++ calleeLiveAllocations (allocIdsOf cm.allocations)
         (frameLocalAllocIds locals) ext⟩ := by
   unfold extractReturnMemoryV2

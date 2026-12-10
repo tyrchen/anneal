@@ -1051,7 +1051,8 @@ theorem typedSubLens_put_valid_get {α : Type} {n : Nat}
             bytes :=
               a.bytes.take l.offset ++ c.encode v ++
                 a.bytes.drop (l.offset + (c.encode v).length) }
-          mem.allocations }
+          mem.allocations
+      exposedAllocs := mem.exposedAllocs }
   have hPut : typedSubLensPut l c mem v = some mem' := by
     unfold typedSubLensPut byteSubLensPut writeBytesComp
     rw [hBl, hBeq]
@@ -1253,7 +1254,8 @@ theorem typedSubLensPut_prod_forward {α β : Type} {n1 n2 : Nat}
                 a.bytes.drop (l1.offset + (c1.encode v1).length) }
         let m1 : MemoryState :=
           { nextAllocId := mem.nextAllocId
-            allocations := replaceAllocationComp a1 mem.allocations }
+            allocations := replaceAllocationComp a1 mem.allocations
+            exposedAllocs := mem.exposedAllocs }
         have hPut1 : typedSubLensPut l1 c1 mem v1 = some m1 := by
           unfold typedSubLensPut byteSubLensPut writeBytesComp
           rw [hSz1, (br_nat_blt_iff 0 n1).mpr hAdj.pos1,
@@ -1417,7 +1419,8 @@ theorem typedSubLensPut_prod_eq_seq {α β : Type} {n1 n2 : Nat}
                 live := true }
             let target : MemoryState :=
               { nextAllocId := mem.nextAllocId
-                allocations := replaceAllocationComp a12 mem.allocations }
+                allocations := replaceAllocationComp a12 mem.allocations
+                exposedAllocs := mem.exposedAllocs }
             have hPut12 :
                 typedSubLensPut l12 (FixedByteCodec.prod c1 c2) mem (v1, v2) =
                   some target := by
@@ -1452,7 +1455,8 @@ theorem typedSubLensPut_prod_eq_seq {α β : Type} {n1 n2 : Nat}
                 live := true }
             let m1 : MemoryState :=
               { nextAllocId := mem.nextAllocId
-                allocations := replaceAllocationComp a1 mem.allocations }
+                allocations := replaceAllocationComp a1 mem.allocations
+                exposedAllocs := mem.exposedAllocs }
             have hPut1Eq : typedSubLensPut l1 c1 mem v1 = some m1 := by
               unfold typedSubLensPut byteSubLensPut writeBytesComp
               rw [hAdj.size1, (br_nat_blt_iff 0 n1).mpr hAdj.pos1,

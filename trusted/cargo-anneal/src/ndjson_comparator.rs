@@ -3109,7 +3109,7 @@ fn check_inductive_block(
 ///
 /// 1. Require identical export metadata, and require every export to be
 ///    closed and in dependency order with consistent inductive records
-///    ([`check_export_well_formed`]).
+///    (`check_export_well_formed`).
 /// 2. Verify all 39 [`PINNED_INIT_PRIMITIVES`], the 3 standard axioms, and
 ///    [`PINNED_SYSTEM_PLATFORM_DECLS`] exist in `init_primitives`, and run the
 ///    `Quot.{mk,lift,ind}` baseline check.

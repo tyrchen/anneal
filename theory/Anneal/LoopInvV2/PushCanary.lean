@@ -589,7 +589,7 @@ theorem write_seven {cm : CallerMemory} {bs : List AllocByte} {lv : Bool}
         rw [hLen, Nat.ble_eq_true_of_le hi]
         rfl)]
   rw [bufBytes_write hi]
-  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l))
+  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l []))
     (replB (S := stackA cm bs lv) (B := bufA bid cap i) rfl rfl rfl hR hSB)
 
 /-! ## Reading and Validating `v` -/
@@ -792,9 +792,9 @@ theorem ownedValidInMem_vec_byte {m : MemoryState} {p : PtrVal}
 theorem write_S {cm : CallerMemory} {bs E : List AllocByte}
     {L : List Allocation} {nxt : Nat}
     (hbs : bs.length = 24) (hEl : E.length = 24) :
-    writeBytes ⟨nxt, cm.allocations ++ stackA cm bs true :: L⟩
+    writeBytes ⟨nxt, cm.allocations ++ stackA cm bs true :: L, []⟩
         ⟨sid cm, 0⟩ 3 E =
-      .ok ⟨nxt, cm.allocations ++ stackA cm E true :: L⟩ := by
+      .ok ⟨nxt, cm.allocations ++ stackA cm E true :: L, []⟩ := by
   unfold writeBytes
   rw [findS]
   dsimp only
@@ -809,7 +809,7 @@ theorem write_S {cm : CallerMemory} {bs E : List AllocByte}
         rfl)]
   rw [list_take_zero, Nat.zero_add, list_drop_of_length bs 24 hbs,
     list_append_nil']
-  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l)) replS
+  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l [])) replS
 
 /-- Storing a `Vec<u8>` value into the stack allocation of `v`. -/
 theorem store_S {cm : CallerMemory} {bs E : List AllocByte}
@@ -817,9 +817,9 @@ theorem store_S {cm : CallerMemory} {bs E : List AllocByte}
     (hbs : bs.length = 24)
     (hE : encodeValV2 profileV2TargetEndian vecTy val = .ok E)
     (hEl : E.length = 24) :
-    storeIndirectV2 ⟨nxt, cm.allocations ++ stackA cm bs true :: L⟩ vecTy
+    storeIndirectV2 ⟨nxt, cm.allocations ++ stackA cm bs true :: L, []⟩ vecTy
         ⟨sid cm, 0⟩ val =
-      .ok ⟨nxt, cm.allocations ++ stackA cm E true :: L⟩ := by
+      .ok ⟨nxt, cm.allocations ++ stackA cm E true :: L, []⟩ := by
   unfold storeIndirectV2
   rw [layout_vec]
   dsimp only
@@ -991,7 +991,7 @@ theorem evalVecPush_growEmpty {m m3 m4 : MemoryState} {p : PtrVal}
     (hVal : checkValV2 val byteTy = true)
     (hWrBuf : writeBytes
       ⟨m.nextAllocId + 1, m.allocations ++
-        [⟨m.nextAllocId, 0, .mut, List.replicate 8 .uninit, true⟩]⟩
+        [⟨m.nextAllocId, 0, .mut, List.replicate 8 .uninit, true⟩], m.exposedAllocs⟩
       ⟨m.nextAllocId, 0⟩ 0 valBytes = .ok m3)
     (hWrVec : writeVecToRef m3 p
       ⟨byteTy, ⟨some m.nextAllocId, 0, .isize⟩, 8, 1⟩ = .ok m4) :
@@ -1041,7 +1041,7 @@ theorem evalVecPush_growCopy {m m1 m3 m4 m5 : MemoryState}
     (hWrOld : writeBytes
       ⟨m1.nextAllocId + 1, m1.allocations ++
         [⟨m1.nextAllocId, 0, .mut, List.replicate (newCap * 1) .uninit,
-          true⟩]⟩
+          true⟩], m1.exposedAllocs⟩
       ⟨m1.nextAllocId, 0⟩ 0 oldBytes = .ok m3)
     (hWrBuf : writeBytes m3 ⟨m1.nextAllocId, cap.toNat⟩ 0 valBytes = .ok m4)
     (hWrVec : writeVecToRef m4 p
@@ -1168,7 +1168,7 @@ theorem retire_buf {cm : CallerMemory} {bs : List AllocByte} {lv : Bool}
     {R : List Allocation} {bid cap nxt : Nat}
     (hR : ∀ a, a ∈ R → a.allocId < bid) (hSB : sid cm < bid) :
     deallocateStack (heapMem cm bs lv R bid cap cap nxt) ⟨bid, 0⟩ =
-      .ok ⟨nxt, cm.allocations ++ stackA cm bs lv :: (R ++ [retA bid cap])⟩ :=
+      .ok ⟨nxt, cm.allocations ++ stackA cm bs lv :: (R ++ [retA bid cap]), []⟩ :=
   by
   unfold deallocateStack
   rw [iteF (!Nat.beq 0 0) rfl]
@@ -1176,7 +1176,7 @@ theorem retire_buf {cm : CallerMemory} {bs : List AllocByte} {lv : Bool}
   rw [findB (S := stackA cm bs lv) (B := bufA bid cap cap) rfl rfl hR hSB]
   dsimp only
   rw [iteF (!(bufA bid cap cap).live) rfl]
-  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l))
+  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l []))
     (replB (S := stackA cm bs lv) (B := bufA bid cap cap) rfl rfl rfl hR hSB)
 
 theorem bufBytes_block {c k : Nat} :
@@ -1210,7 +1210,7 @@ theorem write_block {cm : CallerMemory} {bs : List AllocByte} {lv : Bool}
         rw [list_length_replicate, Nat.zero_add, Nat.ble_eq_true_of_le hkc]
         rfl)]
   rw [bufBytes_block]
-  exact congrArg (fun l => Except.ok (MemoryState.mk nx l))
+  exact congrArg (fun l => Except.ok (MemoryState.mk nx l []))
     (replB (S := stackA cm bs lv) (B := bufA b c 0) rfl rfl rfl hR hSB)
 
 /-! ## Step Shields -/
@@ -1284,7 +1284,7 @@ theorem promote_imm_ok {bodyLocals : List MirTy}
     (hStore : storeIndirectV2
       ⟨mem.nextAllocId + 1, mem.allocations ++
         [⟨mem.nextAllocId, lay.alignLog2, .mut,
-          List.replicate lay.size .uninit, true⟩]⟩
+          List.replicate lay.size .uninit, true⟩], mem.exposedAllocs⟩
       localTy ⟨mem.nextAllocId, 0⟩ val = .ok mem2)
     (hSet : Trusted.MirSemantics.setElem? locals src
       (.indirect ⟨mem.nextAllocId, 0⟩) = some locals1) :
@@ -1621,7 +1621,7 @@ theorem mem_append_single {a x : Allocation} :
 
 /-- The memory once `&mut v` first moves `v` into memory. -/
 noncomputable abbrev ms0 (cm : CallerMemory) : MemoryState :=
-  ⟨sid cm + 1, cm.allocations ++ stackA cm nilBytes true :: []⟩
+  ⟨sid cm + 1, cm.allocations ++ stackA cm nilBytes true :: [], []⟩
 
 /-- `bb3`: the first `_10 = &mut v` moves `v` into a stack allocation. -/
 theorem fs_b4_first (cm : CallerMemory) (n : Nat) :
@@ -1660,7 +1660,7 @@ theorem push_first (cm : CallerMemory) :
       .ok .unit (heapMem cm (hb (sid cm + 1) 8 1) true [] (sid cm + 1) 8 1
         (sid cm + 2)) := by
   have e : (⟨sid cm + 1 + 1, (cm.allocations ++ [stackA cm nilBytes true]) ++
-      [bufA (sid cm + 1) 8 0]⟩ : MemoryState) =
+      [bufA (sid cm + 1) 8 0], []⟩ : MemoryState) =
       heapMem cm nilBytes true [] (sid cm + 1) 8 0 (sid cm + 2) := by
     rw [List.append_assoc]
     rfl
@@ -1668,7 +1668,7 @@ theorem push_first (cm : CallerMemory) :
     (readVec_v (m := ms0 cm) findS rfl decode_nil trivial owned_nil)
     seven_enc seven_chk ?_ (write_handle (bs := nilBytes) rfl (by decide))
   change writeBytes ⟨sid cm + 1 + 1, (cm.allocations ++
-    [stackA cm nilBytes true]) ++ [bufA (sid cm + 1) 8 0]⟩
+    [stackA cm nilBytes true]) ++ [bufA (sid cm + 1) 8 0], []⟩
     ⟨sid cm + 1, 0⟩ 0 [.init 7 none] = _
   rw [e]
   exact write_seven (fun _ h => nomatch h) (Nat.lt_succ_self _) (by decide)
@@ -1699,7 +1699,7 @@ theorem push_grow {cm : CallerMemory} {R : List Allocation}
   have hLen := bufBytes_length (Nat.le_refl cap)
   have e : (⟨nxt + 1, (cm.allocations ++ stackA cm (hb bid cap cap) true ::
       (R ++ [retA bid cap])) ++
-      [⟨nxt, 0, .mut, List.replicate (grownCap cap * 1) .uninit, true⟩]⟩ :
+      [⟨nxt, 0, .mut, List.replicate (grownCap cap * 1) .uninit, true⟩], []⟩ :
       MemoryState) =
       heapMem cm (hb bid cap cap) true (R ++ [retA bid cap]) nxt
         (grownCap cap) 0 (nxt + 1) := by
@@ -1707,7 +1707,7 @@ theorem push_grow {cm : CallerMemory} {R : List Allocation}
     rfl
   refine evalVecPush_growCopy
     (m1 := ⟨nxt, cm.allocations ++ stackA cm (hb bid cap cap) true ::
-      (R ++ [retA bid cap])⟩)
+      (R ++ [retA bid cap]), []⟩)
     (m3 := heapMem cm (hb bid cap cap) true (R ++ [retA bid cap]) nxt
       (grownCap cap) cap (nxt + 1))
     (m4 := heapMem cm (hb bid cap cap) true (R ++ [retA bid cap]) nxt
@@ -1732,7 +1732,7 @@ theorem push_grow {cm : CallerMemory} {R : List Allocation}
     exact congrArg Except.ok bufBytes_take
   · change writeBytes ⟨nxt + 1, (cm.allocations ++
       stackA cm (hb bid cap cap) true :: (R ++ [retA bid cap])) ++
-      [⟨nxt, 0, .mut, List.replicate (grownCap cap * 1) .uninit, true⟩]⟩
+      [⟨nxt, 0, .mut, List.replicate (grownCap cap * 1) .uninit, true⟩], []⟩
       ⟨nxt, 0⟩ 0 (sev cap) = _
     rw [e]
     exact write_block hIds'.1 hIds'.2.1 hc1 (Nat.le_of_lt hG)
@@ -1804,7 +1804,7 @@ theorem dealloc_S {cm : CallerMemory} {R : List Allocation}
   rw [findS]
   dsimp only
   rw [iteF (!(stackA cm bs true).live) rfl]
-  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l)) replS
+  exact congrArg (fun l => Except.ok (MemoryState.mk nxt l [])) replS
 
 theorem evalStepV2_storageDead_ind {p : Program} {body : Body}
     {bb : BasicBlock} {defId : DefId} {b i : Nat} {l l1 : List LocalSlot}

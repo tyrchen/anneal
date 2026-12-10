@@ -2406,6 +2406,7 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .numOverflowingSub _ _ | .numOverflowingMul _ _
               | .nonZeroGet _ _ | .nonZeroNew _ _ | .nonZeroNewUnchecked _ _
               | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .memZeroed _
+              | .simdSplat _ | .simdFromArray _ | .simdToArray _
               | .manuallyDropNew _ | .manuallyDropIntoInner _
               | .unsafeCellNew _ | .unsafeCellIntoInner _
               | .cellNew _ | .cellIntoInner _

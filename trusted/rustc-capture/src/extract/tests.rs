@@ -47,6 +47,13 @@ fn use_retag_is_admitted_only_for_retag_noop_types() {
 }
 
 #[test]
+fn unsupported_statement_default_deny_fails_closed() {
+    let err = reject_unsupported_statement(&mir::StatementKind::ConstEvalCounter)
+        .expect_err("ConstEvalCounter must fail closed");
+    assert!(err.contains("unsupported statement"), "{err}");
+}
+
+#[test]
 fn enum_ty_constructor_enforces_discriminant_and_tag_invariants() {
     let isize_discr = IntTy {
         width: IntWidth::Isize,
@@ -363,9 +370,9 @@ fn operator_and_cast_extractors_admit_modeled_variants_and_refuse_others() {
         cast_kind(mir::CastKind::PointerWithExposedProvenance).unwrap(),
         ir::CastKind::IntToPtr
     );
+    assert_eq!(cast_kind(mir::CastKind::PointerExposeProvenance).unwrap(), ir::CastKind::PtrToInt);
     assert_eq!(cast_kind(mir::CastKind::Transmute).unwrap(), ir::CastKind::Transmute);
     for refused_cast in [
-        mir::CastKind::PointerExposeProvenance,
         mir::CastKind::FloatToInt,
         mir::CastKind::FloatToFloat,
         mir::CastKind::IntToFloat,
@@ -757,8 +764,10 @@ fn noop_statements_runtime_checks_and_false_edges_extract_cleanly() {
     static EXTRACT_TEST_COMPILER_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_explicit_sysroot() -> PathBuf {
-        if let Some(dir) = std::env::var_os("ANNEAL_RUST_SYSROOT") {
-            return PathBuf::from(dir);
+        for key in ["ANNEAL_SYSROOT", "ANNEAL_TEST_RUST_SYSROOT", "ANNEAL_RUST_SYSROOT"] {
+            if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir);
+            }
         }
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let out = std::process::Command::new(rustc)
@@ -863,7 +872,8 @@ fn noop_statements_runtime_checks_and_false_edges_extract_cleanly() {
                 );
             }
 
-            // SetDiscriminant and Intrinsic statements still fail closed.
+            // SetDiscriminant still fails closed while Intrinsic(Assume) lowers
+            // to Statement::IntrinsicAssume.
             let set_discr = mir::StatementKind::SetDiscriminant {
                 place: Box::new(ret_place),
                 variant_index: VariantIdx::from_u32(0),
@@ -873,8 +883,14 @@ fn noop_statements_runtime_checks_and_false_edges_extract_cleanly() {
             let assume_stmt = mir::StatementKind::Intrinsic(Box::new(
                 mir::NonDivergingIntrinsic::Assume(mir::Operand::Copy(ret_place)),
             ));
-            let err = statement(tcx, typing_env, &mir_body.local_decls, &assume_stmt).unwrap_err();
-            assert!(err.contains("unsupported statement"), "{err}");
+            assert_eq!(
+                statement(tcx, typing_env, &mir_body.local_decls, &assume_stmt).unwrap(),
+                ir::Statement::IntrinsicAssume {
+                    cond: ir::Operand::Copy {
+                        local: ret_place.local.as_u32(),
+                    },
+                },
+            );
 
             // RuntimeChecks operands lower to constant bool `false` (bits = 0).
             for check in [
@@ -1093,5 +1109,376 @@ fn generic_adt_non_scalar_const_arg_is_refused() {
         let err = super::ty(tcx, bad_ty)
             .expect_err("non-scalar const generic argument must fail closed");
         assert!(err.contains("non-scalar const generic argument"), "unexpected error: {err}");
+    });
+}
+
+#[test]
+fn resolve_callee_ref_handles_and_bounds_checks_instance_slots() {
+    use std::collections::BTreeMap;
+
+    let body_indices = BTreeMap::from([(7u32, 3usize)]);
+    let instance_indices = [11usize, 17usize];
+    let local = rustc_span::def_id::LocalDefId {
+        local_def_index: rustc_span::def_id::DefIndex::from_u32(7),
+    };
+    assert_eq!(
+        super::resolve_callee_ref(super::CalleeRef::Local(local), &body_indices, &instance_indices),
+        Ok(3),
+    );
+    assert_eq!(
+        super::resolve_callee_ref(super::CalleeRef::Instance(1), &body_indices, &instance_indices),
+        Ok(17),
+    );
+    let missing_local = rustc_span::def_id::LocalDefId {
+        local_def_index: rustc_span::def_id::DefIndex::from_u32(99),
+    };
+    let err = super::resolve_callee_ref(
+        super::CalleeRef::Local(missing_local),
+        &body_indices,
+        &instance_indices,
+    )
+    .expect_err("missing local callee must fail closed");
+    assert!(err.contains("resolved body index missing for local callee"), "{err}");
+    let err = super::resolve_callee_ref(
+        super::CalleeRef::Instance(2),
+        &body_indices,
+        &instance_indices,
+    )
+    .expect_err("out-of-bounds instance slot must fail closed");
+    assert!(err.contains("resolved body index missing for instance callee 2"), "{err}");
+}
+
+#[test]
+fn generic_call_ne_and_call_via_helpers_resolve_instances_and_refuse_unsatisfied_bounds() {
+    let src = r#"
+extern crate alloc;
+extern crate core;
+use alloc::boxed::Box;
+use core::cmp::Ordering;
+
+pub trait Key { fn key(&self) -> u32; }
+impl Key for u32 { fn key(&self) -> u32 { *self } }
+pub struct NoKey(pub u32);
+pub struct Wrap<T>(pub T);
+
+impl<T: Key> PartialEq for Wrap<T> {
+    fn eq(&self, other: &Self) -> bool { self.0.key() == other.0.key() }
+}
+impl<T: Key> PartialOrd for Wrap<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let (a, b) = (self.0.key(), other.0.key());
+        if a < b { Some(Ordering::Less) }
+        else if a == b { Some(Ordering::Equal) }
+        else { Some(Ordering::Greater) }
+    }
+}
+impl<T: Clone> Clone for Wrap<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+pub fn probe_types(
+    _a: Wrap<u32>,
+    _b: Wrap<NoKey>,
+    _ra: &Wrap<u32>,
+    _ba: Box<Wrap<u32>>,
+    _bb: Box<Wrap<NoKey>>,
+) {}
+"#;
+    crate::family::lower::tests::run_unit_tcx("generic_call_via_helpers", src, |tcx| {
+        use rustc_middle::ty::TypingEnv;
+        let tenv = TypingEnv::fully_monomorphized();
+        let probe_def = tcx
+            .hir_crate_items(())
+            .definitions()
+            .find(|d| tcx.def_path_str(d.to_def_id()) == "probe_types")
+            .expect("find probe_types");
+        let normalized_sig = tcx
+            .try_normalize_erasing_regions(
+                tenv,
+                tcx.fn_sig(probe_def.to_def_id()).instantiate_identity(),
+            )
+            .expect("normalize probe_types sig");
+        let probe_sig = tcx.instantiate_bound_regions_with_erased(normalized_sig);
+        let inputs = probe_sig.inputs();
+        let wrap_u32 = inputs[0];
+        let wrap_no_key = inputs[1];
+        let ref_wrap_u32 = inputs[2];
+        let box_wrap_u32 = inputs[3];
+        let box_wrap_no_key = inputs[4];
+
+        let find_trait_item = |method_name: &str| {
+            tcx.hir_crate_items(())
+                .definitions()
+                .filter(|d| tcx.def_kind(d.to_def_id()) == rustc_hir::def::DefKind::AssocFn)
+                .filter(|d| tcx.item_name(d.to_def_id()).as_str() == method_name)
+                .find_map(|d| tcx.associated_item(d.to_def_id()).trait_item_def_id())
+                .unwrap_or_else(|| panic!("find trait method {method_name}"))
+        };
+        let peq_eq = find_trait_item("eq");
+        let peq_ne = tcx
+            .associated_item_def_ids(tcx.parent(peq_eq))
+            .iter()
+            .copied()
+            .find(|d| tcx.item_name(*d).as_str() == "ne")
+            .expect("find PartialEq::ne");
+        let pord_pcmp = find_trait_item("partial_cmp");
+        let pord_lt = tcx
+            .associated_item_def_ids(tcx.parent(pord_pcmp))
+            .iter()
+            .copied()
+            .find(|d| tcx.item_name(*d).as_str() == "lt")
+            .expect("find PartialOrd::lt");
+        let clone_fn = find_trait_item("clone");
+
+        let eq_args = tcx.mk_args(&[wrap_u32.into(), wrap_u32.into()]);
+        assert!(matches!(
+            default_partial_eq_ne(tcx, tenv, peq_ne, eq_args),
+            Ok(Some(super::generics::LocalCallTarget::Instance(_)))
+        ));
+        let ref_args = tcx.mk_args(&[ref_wrap_u32.into(), ref_wrap_u32.into()]);
+        assert!(matches!(
+            ref_forwarded_local_partial_eq(tcx, tenv, peq_eq, ref_args),
+            Ok(Some(RefForwardedPartialEq::Call(super::generics::LocalCallTarget::Instance(_))))
+        ));
+        assert!(matches!(
+            ref_forwarded_local_partial_eq(tcx, tenv, peq_ne, ref_args),
+            Ok(Some(RefForwardedPartialEq::Ne(super::generics::LocalCallTarget::Instance(_))))
+        ));
+        assert!(matches!(
+            default_partial_ord(tcx, tenv, pord_lt, eq_args),
+            Ok(Some((super::generics::LocalCallTarget::Instance(_), false, false)))
+        ));
+        let box_args = tcx.mk_args(&[box_wrap_u32.into()]);
+        assert!(matches!(
+            local_box_clone(tcx, tenv, clone_fn, box_args),
+            Ok(Some((super::generics::LocalCallTarget::Instance(_), _)))
+        ));
+
+        // Unsatisfied bounds on `Wrap<NoKey>` must fail closed.
+        let bad_eq_args = tcx.mk_args(&[wrap_no_key.into(), wrap_no_key.into()]);
+        assert!(default_partial_eq_ne(tcx, tenv, peq_ne, bad_eq_args).is_err());
+        assert!(default_partial_ord(tcx, tenv, pord_lt, bad_eq_args).is_err());
+        let bad_box_args = tcx.mk_args(&[box_wrap_no_key.into()]);
+        assert!(local_box_clone(tcx, tenv, clone_fn, bad_box_args).is_err());
+    });
+}
+
+#[test]
+fn projection_extractors_refuse_opaque_cast_and_unwrap_unsafe_binder() {
+    crate::family::lower::tests::run_unit_tcx("proj_refuse", "pub fn f() {}", |tcx| {
+        let base = mir::Place::from(mir::Local::from_u32(1));
+        let opaque = base.project_deeper(&[mir::ProjectionElem::OpaqueCast(tcx.types.u32)], tcx);
+        let err = super::places::place(tcx, &opaque)
+            .expect_err("OpaqueCast projection must fail closed");
+        assert!(err.contains("unsupported place projection"), "{err}");
+        assert!(err.contains("OpaqueCast"), "{err}");
+
+        let unwrap = base.project_deeper(
+            &[mir::ProjectionElem::UnwrapUnsafeBinder(tcx.types.u32)],
+            tcx,
+        );
+        let err = super::places::place(tcx, &unwrap)
+            .expect_err("UnwrapUnsafeBinder projection must fail closed");
+        assert!(err.contains("unsupported place projection"), "{err}");
+        assert!(err.contains("UnwrapUnsafeBinder"), "{err}");
+    });
+}
+
+#[test]
+fn rvalue_extractors_handle_reborrow_subtype_and_refuse_copy_for_deref_and_wrap_binder() {
+    let src = r#"
+pub struct MutWrap<'a>(pub &'a mut u32);
+pub struct ShrWrap<'a>(pub &'a u32);
+pub struct BadWrap<'a>(pub &'a u64);
+pub struct PlainA(pub u32);
+pub struct PlainB(pub u32);
+"#;
+    crate::family::lower::tests::run_unit_tcx("rvalue_reborrow_subtype", src, |tcx| {
+        use rustc_index::IndexVec;
+        use rustc_middle::ty::{self, TypingEnv};
+        use rustc_span::DUMMY_SP;
+
+        let find_adt = |name: &str| {
+            let def = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                .unwrap_or_else(|| panic!("find {name}"));
+            tcx.adt_def(def.to_def_id())
+        };
+        let re = tcx.lifetimes.re_erased;
+        let mut_wrap_ty = ty::Ty::new_adt(tcx, find_adt("MutWrap"), tcx.mk_args(&[re.into()]));
+        let shr_wrap_ty = ty::Ty::new_adt(tcx, find_adt("ShrWrap"), tcx.mk_args(&[re.into()]));
+        let bad_wrap_ty = ty::Ty::new_adt(tcx, find_adt("BadWrap"), tcx.mk_args(&[re.into()]));
+        let plain_a_ty = ty::Ty::new_adt(tcx, find_adt("PlainA"), ty::List::empty());
+        let plain_b_ty = ty::Ty::new_adt(tcx, find_adt("PlainB"), ty::List::empty());
+        let ref_u32_ty = ty::Ty::new_imm_ref(tcx, re, tcx.types.u32);
+
+        let mut local_decls: IndexVec<mir::Local, mir::LocalDecl<'_>> = IndexVec::new();
+        let l_ret = local_decls.push(mir::LocalDecl::new(tcx.types.u32, DUMMY_SP));
+        let l_mut_wrap = local_decls.push(mir::LocalDecl::new(mut_wrap_ty, DUMMY_SP));
+        let l_shr_wrap = local_decls.push(mir::LocalDecl::new(shr_wrap_ty, DUMMY_SP));
+        let l_plain_a = local_decls.push(mir::LocalDecl::new(plain_a_ty, DUMMY_SP));
+        let l_ref_u32 = local_decls.push(mir::LocalDecl::new(ref_u32_ty, DUMMY_SP));
+
+        let tenv = TypingEnv::fully_monomorphized();
+
+        // Pre-runtime `CopyForDeref` and incomplete `WrapUnsafeBinder` fail
+        // closed explicitly.
+        let copy_deref = mir::Rvalue::CopyForDeref(mir::Place::from(l_ret));
+        let err = rvalue(tcx, tenv, &local_decls, &copy_deref)
+            .expect_err("CopyForDeref must fail closed");
+        assert!(err.contains("unsupported rvalue") && err.contains("CopyForDeref"), "{err}");
+
+        let wrap_binder = mir::Rvalue::WrapUnsafeBinder(
+            mir::Operand::Copy(mir::Place::from(l_ret)),
+            tcx.types.u32,
+        );
+        let err = rvalue(tcx, tenv, &local_decls, &wrap_binder)
+            .expect_err("WrapUnsafeBinder must fail closed");
+        assert!(
+            err.contains("unsupported rvalue") && err.contains("WrapUnsafeBinder"),
+            "{err}"
+        );
+
+        // Exclusive `Reborrow` lowers to `UseRetag` on ref-bearing structs and
+        // `Use { with_retag: true }` on plain-data structs.
+        let reborrow_mut =
+            mir::Rvalue::Reborrow(mut_wrap_ty, Mutability::Mut, mir::Place::from(l_mut_wrap));
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &reborrow_mut).unwrap(),
+            ir::Rvalue::UseRetag {
+                operand: ir::Operand::Copy { local }
+            } if local == l_mut_wrap.as_u32()
+        ));
+
+        let reborrow_plain =
+            mir::Rvalue::Reborrow(plain_a_ty, Mutability::Mut, mir::Place::from(l_plain_a));
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &reborrow_plain).unwrap(),
+            ir::Rvalue::Use {
+                operand: ir::Operand::Copy { local },
+                with_retag: true,
+            } if local == l_plain_a.as_u32()
+        ));
+
+        // Shared `Reborrow` (`CoerceShared`) lowers `&mut -> &` struct pairs
+        // and equal-size plain-data struct pairs to `CastKind::Transmute`.
+        let coerce_ref =
+            mir::Rvalue::Reborrow(shr_wrap_ty, Mutability::Not, mir::Place::from(l_mut_wrap));
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &coerce_ref).unwrap(),
+            ir::Rvalue::Cast {
+                cast_kind: ir::CastKind::Transmute,
+                operand: ir::Operand::Copy { local },
+                ..
+            } if local == l_mut_wrap.as_u32()
+        ));
+
+        let coerce_plain =
+            mir::Rvalue::Reborrow(plain_b_ty, Mutability::Not, mir::Place::from(l_plain_a));
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &coerce_plain).unwrap(),
+            ir::Rvalue::Cast {
+                cast_kind: ir::CastKind::Transmute,
+                operand: ir::Operand::Copy { local },
+                ..
+            } if local == l_plain_a.as_u32()
+        ));
+
+        // Negative `Reborrow` guards: mutability upgrade, pointee mismatch,
+        // exclusive type mismatch, and non-struct source all fail closed.
+        let bad_upgrade =
+            mir::Rvalue::Reborrow(mut_wrap_ty, Mutability::Not, mir::Place::from(l_shr_wrap));
+        let err = rvalue(tcx, tenv, &local_decls, &bad_upgrade)
+            .expect_err("shared -> mut Reborrow upgrade must fail closed");
+        assert!(err.contains("unsupported shared Reborrow"), "{err}");
+
+        let bad_pointee =
+            mir::Rvalue::Reborrow(bad_wrap_ty, Mutability::Not, mir::Place::from(l_mut_wrap));
+        let err = rvalue(tcx, tenv, &local_decls, &bad_pointee)
+            .expect_err("pointee-mismatched CoerceShared must fail closed");
+        assert!(err.contains("unsupported shared Reborrow"), "{err}");
+
+        let bad_excl_mismatch =
+            mir::Rvalue::Reborrow(shr_wrap_ty, Mutability::Mut, mir::Place::from(l_mut_wrap));
+        let err = rvalue(tcx, tenv, &local_decls, &bad_excl_mismatch)
+            .expect_err("mismatched exclusive Reborrow must fail closed");
+        assert!(err.contains("mismatched types"), "{err}");
+
+        let bad_non_struct =
+            mir::Rvalue::Reborrow(tcx.types.u32, Mutability::Mut, mir::Place::from(l_ret));
+        let err = rvalue(tcx, tenv, &local_decls, &bad_non_struct)
+            .expect_err("non-struct Reborrow must fail closed");
+        assert!(err.contains("non-struct"), "{err}");
+
+        // Same-lowered-type equal-layout `CastKind::Subtype` lowers to
+        // `Use`/`UseRetag`; distinct lowered types fail closed.
+        let sub_u32 = mir::Rvalue::Cast(
+            mir::CastKind::Subtype,
+            mir::Operand::Move(mir::Place::from(l_ret)),
+            tcx.types.u32,
+        );
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &sub_u32).unwrap(),
+            ir::Rvalue::Use {
+                operand: ir::Operand::Move { local },
+                with_retag: true,
+            } if local == l_ret.as_u32()
+        ));
+
+        let sub_ref = mir::Rvalue::Cast(
+            mir::CastKind::Subtype,
+            mir::Operand::Move(mir::Place::from(l_ref_u32)),
+            ref_u32_ty,
+        );
+        assert!(matches!(
+            rvalue(tcx, tenv, &local_decls, &sub_ref).unwrap(),
+            ir::Rvalue::UseRetag {
+                operand: ir::Operand::Move { local },
+            } if local == l_ref_u32.as_u32()
+        ));
+
+        let bad_sub = mir::Rvalue::Cast(
+            mir::CastKind::Subtype,
+            mir::Operand::Move(mir::Place::from(l_ret)),
+            tcx.types.i32,
+        );
+        let err = rvalue(tcx, tenv, &local_decls, &bad_sub)
+            .expect_err("distinct-type CastKind::Subtype must fail closed");
+        assert!(err.contains("distinct lowered types"), "{err}");
+    });
+}
+
+#[test]
+fn closure_ty_refuses_interior_mutable_under_tree_borrows() {
+    let src = r#"
+extern crate core;
+pub fn selected(y: u32) -> u32 {
+    let c = core::cell::Cell::new(y);
+    let f = move || c.get();
+    f()
+}
+"#;
+    crate::family::lower::tests::run_unit_tcx("closure_non_freeze_tb", src, |tcx| {
+        let def = tcx
+            .hir_crate_items(())
+            .definitions()
+            .find(|d| tcx.def_path_str(d.to_def_id()) == "selected")
+            .expect("find selected");
+        let body = tcx.mir_built(def).borrow();
+        let closure_ty = body
+            .local_decls
+            .iter()
+            .map(|d| d.ty)
+            .find(|t| matches!(t.kind(), rustc_middle::ty::Closure(..)))
+            .expect("find closure local type");
+        let err = super::types::with_aliasing_mode(crate::ir::AliasingMode::TreeBorrowsV3, || {
+            super::ty(tcx, closure_ty)
+        })
+        .expect_err("interior-mutable closure must fail closed under TreeBorrowsV3");
+        assert!(
+            err.contains("interior-mutable closures are unsupported"),
+            "unexpected error: {err}"
+        );
     });
 }

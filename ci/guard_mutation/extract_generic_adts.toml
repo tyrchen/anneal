@@ -64,10 +64,12 @@ mode = "capture"
 description = "local_instance_key refuses instantiations whose arguments remain generic"
 anchor = """
     if t.has_non_region_param()
-        || t.has_non_region_infer()"""
+        || t.has_non_region_infer()
+        || t.has_aliases()"""
 replacement = """
     if false
-        || t.has_non_region_infer()"""
+        || t.has_non_region_infer()
+        || t.has_aliases()"""
 negative_source = """
 pub enum G<T> { A(T), N }
 """

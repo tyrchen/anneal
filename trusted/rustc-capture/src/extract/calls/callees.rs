@@ -52,7 +52,24 @@ pub(in crate::extract) fn collect_local_callee_identities<'tcx>(
         && !args.references_error()
         && let Ok(Some(inst)) = ty::Instance::try_resolve(tcx, typing_env, def_id, args)
     {
+        // A `FnOnce` call on a `Fn`/`FnMut` closure resolves to a
+        // `ClosureOnceShim` whose `def_id()` is `core::ops::FnOnce::call_once`
+        // (non-local) while `args[0]` carries the local closure type; record
+        // the closure body's `item_identity` so sharding sees the callee edge.
+        if let ty::InstanceKind::ClosureOnceShim { .. } = inst.def {
+            if let Some(self_ty) = inst.args.first().and_then(|arg| arg.as_type())
+                && let ty::Closure(closure_def, _) = *self_ty.kind()
+                && closure_def.is_local()
+            {
+                out.insert(item_identity(tcx, closure_def));
+            }
+            return;
+        }
         if !inst.def_id().is_local() {
+            return;
+        }
+        if matches!(tcx.def_kind(inst.def_id()), rustc_hir::def::DefKind::Closure) {
+            out.insert(item_identity(tcx, inst.def_id()));
             return;
         }
         let lifetime_only = inst
@@ -126,8 +143,8 @@ pub(in crate::extract) fn collect_block_callees<'tcx>(
     out: &mut BTreeSet<String>,
 ) {
     for stmt in &block.statements {
-        if let mir::StatementKind::Assign(assign) = &stmt.kind {
-            match &assign.1 {
+        match &stmt.kind {
+            mir::StatementKind::Assign(assign) => match &assign.1 {
                 mir::Rvalue::Use(op, _)
                 | mir::Rvalue::Repeat(op, _)
                 | mir::Rvalue::UnaryOp(_, op)
@@ -150,7 +167,18 @@ pub(in crate::extract) fn collect_block_callees<'tcx>(
                 | mir::Rvalue::Discriminant(..)
                 | mir::Rvalue::CopyForDeref(..)
                 | mir::Rvalue::Reborrow(..) => {}
-            }
+            },
+            mir::StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                mir::NonDivergingIntrinsic::Assume(cond) => {
+                    collect_operand_callee(tcx, typing_env, body, cond, out);
+                }
+                mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                    collect_operand_callee(tcx, typing_env, body, &cno.src, out);
+                    collect_operand_callee(tcx, typing_env, body, &cno.dst, out);
+                    collect_operand_callee(tcx, typing_env, body, &cno.count, out);
+                }
+            },
+            _ => {}
         }
     }
     if let Some(term) = &block.terminator {

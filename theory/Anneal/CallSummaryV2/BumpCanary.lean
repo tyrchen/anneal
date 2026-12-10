@@ -252,7 +252,7 @@ abbrev allocA : Allocation :=
   ⟨2, 3, .mut, List.replicate 8 (.init 0 none), true⟩
 
 /-- The memory after `&mut a`. -/
-abbrev memA : MemoryState := ⟨3, [allocA]⟩
+abbrev memA : MemoryState := ⟨3, [allocA], []⟩
 
 /-- The empty caller memory. -/
 abbrev cm0 : CallerMemory := ⟨[]⟩

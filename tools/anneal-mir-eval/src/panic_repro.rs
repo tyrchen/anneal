@@ -477,6 +477,7 @@ fn rust_ty_str(ty: &Ty) -> String {
         Ty::Int(ity) => ity.width.rust_name(ity.signed).into(),
         Ty::NonZero(ity) => format!("core::num::NonZero<{}>", ity.width.rust_name(ity.signed)),
         Ty::Float { width } => width.rust_name().into(),
+        Ty::Simd { elem, lanes, .. } => format!("/* simd<{}, {lanes}> */ _", elem.rust_name()),
         Ty::Enum(ety) => format!("/* enum#{} */ _", ety.id),
         Ty::Struct(st) => format!("/* struct#{} */ _", st.layout.id),
         Ty::AdtEnum(aety) => format!("/* adt_enum#{} */ _", aety.layout.id),

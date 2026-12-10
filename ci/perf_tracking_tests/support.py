@@ -73,7 +73,7 @@ class SyntheticRepoFixture:
         anneal = repo / "anneal"
         (anneal / "trusted/audit").mkdir(parents=True)
         (anneal / "trusted/lean/Trusted").mkdir(parents=True)
-        (anneal / "trusted/anneal-lean-host/src").mkdir(parents=True)
+        (anneal / "trusted/cargo-anneal/src").mkdir(parents=True)
         (anneal / "trusted/cargo-anneal/tests/fixtures/scalar").mkdir(parents=True)
         (anneal / "theory/Anneal").mkdir(parents=True)
         (repo / "zerocopy/src").mkdir(parents=True)
@@ -85,7 +85,7 @@ class SyntheticRepoFixture:
         (anneal / "trusted/lean/Trusted/MirAst.lean").write_text(
             "prelude\nimport Trusted\n"
         )
-        (anneal / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+        (anneal / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
             'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
             '    "trusted/lean/Trusted.lean",\n'
             '    "trusted/lean/Trusted/MirAst.lean",\n'

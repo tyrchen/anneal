@@ -756,7 +756,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
             (a.bytes.take place.offset ++ bs ++
               a.bytes.drop (place.offset + bs.length))
             true)
-          m.allocations)) := by
+          m.allocations) m.exposedAllocs) := by
   dsimp only [writeBytes] at hWrite
   cases hFind : findAllocation place.allocId m.allocations with
   | none => rw [hFind] at hWrite; nomatch hWrite
@@ -792,7 +792,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                 (a.bytes.take place.offset ++ bs ++
                   a.bytes.drop (place.offset + bs.length))
                 a.live)
-              m.allocations) :=
+              m.allocations) m.exposedAllocs :=
         @Mutability.casesOn
           (fun mu =>
             (match mu with
@@ -804,7 +804,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                       (a.bytes.take place.offset ++ bs ++
                         a.bytes.drop (place.offset + bs.length))
                       a.live)
-                    m.allocations))) = Except.ok m' →
+                    m.allocations) m.exposedAllocs)) = Except.ok m' →
             mu = .mut ∧
             m' = MemoryState.mk m.nextAllocId
               (replaceAllocation
@@ -812,7 +812,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                   (a.bytes.take place.offset ++ bs ++
                     a.bytes.drop (place.offset + bs.length))
                   a.live)
-                m.allocations))
+                m.allocations) m.exposedAllocs)
           a.mutability
           (fun hBad => by nomatch hBad)
           (fun hOk => by
@@ -825,7 +825,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
               (a.bytes.take place.offset ++ bs ++
                 a.bytes.drop (place.offset + bs.length))
               true)
-            m.allocations) := by
+            m.allocations) m.exposedAllocs := by
         have hTmp := hMutCase.2
         rw [hMutCase.1, hLive] at hTmp
         exact hTmp
@@ -846,7 +846,7 @@ private theorem writeBytes_ok_of_valid (m : MemoryState) (place : MemPlace)
             (a.bytes.take place.offset ++ bs ++
               a.bytes.drop (place.offset + bs.length))
             true)
-          m.allocations)) := by
+          m.allocations) m.exposedAllocs) := by
   dsimp only [writeBytes]
   rw [hFind]
   dsimp only
@@ -1286,7 +1286,7 @@ private theorem copyRepeatedly_fold_fused (m : MemoryState) (src dst : MemPlace)
             (aDst.bytes.take dst.offset ++ repeatSlice j elemBs ++
               aDst.bytes.drop (dst.offset + j * elemSz))
             true)
-          m.allocations)) := by
+          m.allocations) m.exposedAllocs) := by
   have hAllocId : aDst.allocId = dst.allocId :=
     findAllocation_allocId dst.allocId m.allocations aDst hFindDst
   intro j
@@ -1328,7 +1328,7 @@ private theorem copyRepeatedly_fold_fused (m : MemoryState) (src dst : MemPlace)
       aDst.bytes.take dst.offset ++ repeatSlice j' elemBs ++
         aDst.bytes.drop (dst.offset + j' * elemSz)
     let aJ := Allocation.mk aDst.allocId aDst.alignLog2 .mut bytesJ true
-    let mJ := MemoryState.mk m.nextAllocId (replaceAllocation aJ m.allocations)
+    let mJ := MemoryState.mk m.nextAllocId (replaceAllocation aJ m.allocations) m.exposedAllocs
     have hRepJLen : (repeatSlice j' elemBs).length = j' * elemSz := by
       rw [repeatSlice_length, hElemLen]
     have hJMulLe : Nat.ble (j' * elemSz) (n * elemSz) = true :=
@@ -1538,7 +1538,7 @@ theorem copyRepeatedlyComp_sound (m : MemoryState) (src dst : MemPlace)
         (aDst.bytes.take dst.offset ++ repeatSlice n elemBs ++
           aDst.bytes.drop (dst.offset + n * elemSz))
         true)
-      m.allocations)
+      m.allocations) m.exposedAllocs
   have hExec : copyRepeatedlyComp m src dst elemSz alignLog2 n = .ok mFinal :=
     by
     unfold copyRepeatedlyComp

@@ -829,7 +829,8 @@ noncomputable def toMiriRvalue (types : List MirTy) :
   | .cast .intToInt opnd ty =>
     .Cast .IntToInt (toMiriOperand types opnd) (canonicalTyId types ty)
   | .discriminant rp => .Discriminant (toMiriPlace rp)
-  | .cast .ptrToPtr _ _ | .cast .intToPtr _ _ | .cast .unsize _ _
+  | .cast .ptrToPtr _ _ | .cast .intToPtr _ _ | .cast .ptrToInt _ _
+  | .cast .unsize _ _
   | .cast .boxAsRef _ _ | .cast .transmute _ _
   | .cast .unsupported _ _
   | .useRetag _ | .ref _ _ | .addressOf _ _ | .fakeAddressOf _
@@ -859,7 +860,8 @@ noncomputable def toMiriStatement (types : List MirTy) :
   | .assign dst rvalue =>
     { sourceInfo := ⟨⟨0⟩, 0⟩
       kind := .Assign (toMiriPlace dst) (toMiriRvalue types rvalue) }
-  | .placeMention _ | .unsupported =>
+  | .placeMention _ | .intrinsicAssume _ | .intrinsicCopyNonoverlapping _ _ _ _
+  | .unsupported =>
     { sourceInfo := ⟨⟨0⟩, 0⟩
       kind := .Assign ⟨0, Array.empty⟩ (.CopyForDeref ⟨0, Array.empty⟩) }
 

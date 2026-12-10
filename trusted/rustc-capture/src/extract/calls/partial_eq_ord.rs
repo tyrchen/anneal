@@ -13,8 +13,11 @@ use rustc_ast::Mutability;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir;
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
-use rustc_span::def_id::{DefId, LocalDefId};
+use rustc_span::def_id::DefId;
 
+use crate::extract::generics::{
+    LocalCallTarget, generic_call_instance, is_uninstantiated_callable, item_identity,
+};
 use crate::extract::types::ty;
 use crate::extract::{Result, codegen_attrs_for_def};
 use crate::ir;
@@ -26,12 +29,12 @@ use super::{
 
 /// The crate-local code that `<&A as PartialEq<&A>>::{eq, ne}` runs
 /// ([`ref_forwarded_local_partial_eq`]).
-pub(in crate::extract) enum RefForwardedPartialEq {
+pub(in crate::extract) enum RefForwardedPartialEq<'tcx> {
     /// A crate-local `eq`, or an overriding crate-local `ne`.
-    Call(LocalDefId),
-    /// The provided `ne`, executed as the crate-local `eq` item and negated
-    /// ([`default_partial_eq_ne`]).
-    Ne(LocalDefId),
+    Call(LocalCallTarget<'tcx>),
+    /// The provided `ne`, executed as the crate-local `eq` item or
+    /// monomorphic instance and negated ([`default_partial_eq_ne`]).
+    Ne(LocalCallTarget<'tcx>),
 }
 
 /// Recognize `core::cmp::PartialEq::{eq, ne}` on `&A` against `&A`, where `A`
@@ -51,17 +54,17 @@ pub(in crate::extract) enum RefForwardedPartialEq {
 /// `ir::Terminator::CallVia` with `ir::CallVia::RefPartialEq`, whose model
 /// (`Trusted.MirSemantics.evalCallViaV2`) executes that body: it reads `*a`
 /// and `*b` and calls the crate-local method found here. That method must
-/// resolve like an intra-crate callee ([`local_trait_impl_callee`]: an `eq`
-/// or an overriding `ne` item without generics) or be
-/// the provided `ne` ([`default_partial_eq_ne`]), whose `eq` the model calls
-/// and negates. Any other reference comparison on a crate-local type is
-/// refused.
+/// resolve like an intra-crate callee ([`local_trait_impl_callee`]: an
+/// uninstantiated `eq`/overriding `ne` method or a concrete monomorphic
+/// instance of a generic impl method) or be the provided `ne`
+/// ([`default_partial_eq_ne`]), whose `eq` the model calls and negates. Any
+/// other reference comparison on a crate-local type is refused.
 pub(in crate::extract) fn ref_forwarded_local_partial_eq<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     def_id: DefId,
     fn_args: ty::GenericArgsRef<'tcx>,
-) -> Result<Option<RefForwardedPartialEq>> {
+) -> Result<Option<RefForwardedPartialEq<'tcx>>> {
     let Some(core_crate) = sysroot_core_crate(tcx) else {
         return Ok(None);
     };
@@ -144,16 +147,20 @@ pub(in crate::extract) fn ref_forwarded_local_partial_eq<'tcx>(
     let Some(local) = resolved.as_local() else {
         return Err(format!("{context}: forwarded call is not a crate-local function"));
     };
-    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) || tcx.generics_of(resolved).count() != 0
-    {
-        return Err(format!("{context}: forwarded call is generic or not a method"));
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("{context}: forwarded call is not a method"));
     }
-    Ok(Some(RefForwardedPartialEq::Call(local)))
+    if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        let instance = generic_call_instance(tcx, def_id, inner_args, &path)?;
+        return Ok(Some(RefForwardedPartialEq::Call(LocalCallTarget::Instance(instance))));
+    }
+    Ok(Some(RefForwardedPartialEq::Call(LocalCallTarget::Def(local))))
 }
 
 /// Recognize `core::cmp::PartialEq::ne` on a crate-local admitted enum,
 /// struct, payload enum, or self-recursive type whose `PartialEq` impl does
-/// not override `ne`, returning that impl's `eq` item.
+/// not override `ne`, returning that impl's `eq` item or monomorphic instance.
 ///
 /// The provided method's body is `!self.eq(other)`, so the call executes the
 /// impl's `eq` and negates the result; `Trusted.MirAst.TerminatorKind.callNe`
@@ -161,9 +168,10 @@ pub(in crate::extract) fn ref_forwarded_local_partial_eq<'tcx>(
 /// code that will run for a trait method invocation, if known"; both `ne`
 /// (to its provided body) and `eq` (to a crate-local function item) must
 /// resolve, and `eq` must satisfy the same restrictions as an intra-crate
-/// [`RawTerminator::LocalCall`] callee: no generics. A call that resolves to an
-/// overriding crate-local `ne`
-/// is captured as an ordinary call by [`local_trait_impl_callee`] instead.
+/// callee ([`local_trait_impl_callee`]: either an uninstantiated method or a
+/// concrete monomorphic instance of a generic impl method). A call that
+/// resolves to an overriding crate-local `ne` is captured as an ordinary call
+/// by [`local_trait_impl_callee`] instead.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/cmp.rs#L257-L265
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/instance.rs#L471-L476
 pub(in crate::extract) fn default_partial_eq_ne<'tcx>(
@@ -171,7 +179,7 @@ pub(in crate::extract) fn default_partial_eq_ne<'tcx>(
     typing_env: TypingEnv<'tcx>,
     def_id: DefId,
     fn_args: ty::GenericArgsRef<'tcx>,
-) -> Result<Option<LocalDefId>> {
+) -> Result<Option<LocalCallTarget<'tcx>>> {
     if core_def_path(tcx, def_id).as_deref() != Some("core::cmp::PartialEq::ne") {
         return Ok(None);
     }
@@ -215,18 +223,21 @@ pub(in crate::extract) fn default_partial_eq_ne<'tcx>(
     let Some(local) = resolved.as_local() else {
         return Err(format!("PartialEq::eq on {self_raw:?} is not a crate-local function"));
     };
-    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn)
-        || tcx.generics_of(resolved).count() != 0
-    {
-        return Err(format!("PartialEq::eq on {self_raw:?} is generic or not a method"));
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("PartialEq::eq on {self_raw:?} is not a method"));
     }
-    Ok(Some(local))
+    if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        let instance = generic_call_instance(tcx, eq_did, fn_args, &path)?;
+        return Ok(Some(LocalCallTarget::Instance(instance)));
+    }
+    Ok(Some(LocalCallTarget::Def(local)))
 }
 
 /// Recognize `PartialOrd`'s provided `lt`, `le`, `gt`, or `ge` on a
 /// crate-local admitted enum, struct, payload enum, or self-recursive type
 /// `A` (`Self = Rhs = A`) whose `PartialOrd` impl does not override the
-/// method, returning that impl's `partial_cmp` item and the method's
+/// method, returning that impl's `partial_cmp` target and the method's
 /// `(greater, or_equal)` ([`ir::CallVia::PartialOrd`]).
 ///
 /// The provided bodies are
@@ -235,10 +246,11 @@ pub(in crate::extract) fn default_partial_eq_ne<'tcx>(
 /// `Trusted.MirAst.CallVia.partialOrd` models. As for
 /// [`default_partial_eq_ne`], both the provided method (to its own body) and
 /// `partial_cmp` (to a crate-local function item) must resolve, and
-/// `partial_cmp` must satisfy the restrictions on an intra-crate
-/// [`RawTerminator::LocalCall`] callee: no generics.
-/// A call that resolves to an overriding crate-local method is captured as an
-/// ordinary call by [`local_trait_impl_callee`] instead.
+/// `partial_cmp` must satisfy the restrictions on an intra-crate callee
+/// ([`local_trait_impl_callee`]: either an uninstantiated method or a
+/// concrete monomorphic instance of a generic impl method). A call that
+/// resolves to an overriding crate-local method is captured as an ordinary
+/// call by [`local_trait_impl_callee`] instead.
 /// [`verify_provided_partial_ord_mir`] checks the provided body.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/cmp.rs#L1410-L1466
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/instance.rs#L471-L476
@@ -247,7 +259,7 @@ pub(in crate::extract) fn default_partial_ord<'tcx>(
     typing_env: TypingEnv<'tcx>,
     def_id: DefId,
     fn_args: ty::GenericArgsRef<'tcx>,
-) -> Result<Option<(LocalDefId, bool, bool)>> {
+) -> Result<Option<(LocalCallTarget<'tcx>, bool, bool)>> {
     let (greater, or_equal, cmp_op) = match core_def_path(tcx, def_id).as_deref() {
         Some("core::cmp::PartialOrd::lt") => (false, false, mir::BinOp::Lt),
         Some("core::cmp::PartialOrd::le") => (false, true, mir::BinOp::Le),
@@ -299,11 +311,15 @@ pub(in crate::extract) fn default_partial_ord<'tcx>(
     let Some(local) = resolved.as_local() else {
         return Err(format!("{context}: partial_cmp is not a crate-local function"));
     };
-    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) || tcx.generics_of(resolved).count() != 0
-    {
-        return Err(format!("{context}: partial_cmp is generic or not a method"));
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("{context}: partial_cmp is not a method"));
     }
-    Ok(Some((local, greater, or_equal)))
+    if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        let instance = generic_call_instance(tcx, cmp_did, fn_args, &path)?;
+        return Ok(Some((LocalCallTarget::Instance(instance), greater, or_equal)));
+    }
+    Ok(Some((LocalCallTarget::Def(local), greater, or_equal)))
 }
 
 /// Verify that sysroot `core`'s `instance_mir` of `PartialOrd`'s provided

@@ -93,45 +93,34 @@ expected_baseline_diagnostic = "closures capturing closures are unsupported"
 panic_strategy = "abort"
 
 [[guards]]
+guard_id = "extract_closure_refuse_non_freeze"
+target_file = "trusted/rustc-capture/src/extract/closures.rs"
+mode = "unit"
+description = "closure_ty refuses interior-mutable (!Freeze) closures ahead of upvar lowering"
+anchor = """
+    if !t.is_freeze(tcx, typing_env) {"""
+replacement = """
+    if false && !t.is_freeze(tcx, typing_env) {"""
+unit_test_name = "extract::tests::closure_ty_refuses_interior_mutable_under_tree_borrows"
+
+[[guards]]
 guard_id = "extract_closure_refuse_by_ref_upvar"
 target_file = "trusted/rustc-capture/src/extract/closures.rs"
 mode = "capture"
-description = "closure_ty refuses non-owned-data upvars (by-reference captures) ahead of the synthetic struct field check"
+description = "closure_ty refuses by-reference/raw-pointer upvars for Fn/FnMut closures (which require &C/&mut C to a pointer-bearing struct) ahead of Profile v2 local-type validation"
 anchor = """
-        if !field_ty.is_owned_data() {"""
+    if !struct_ty.is_owned_data() && closure_kind != ty::ClosureKind::FnOnce {"""
 replacement = """
-        if false && !field_ty.is_owned_data() {"""
+    if false && !struct_ty.is_owned_data() && closure_kind != ty::ClosureKind::FnOnce {"""
 negative_source = """
 pub fn selected(y: u32) -> u32 {
     let f = |x: u32| x.wrapping_add(y);
     f(3)
 }
 """
-expected_baseline_diagnostic = "by-reference captures are unsupported"
-expected_fallback_diagnostic = "outside the Profile v2 owned data fragment"
+expected_baseline_diagnostic = "by-reference or raw-pointer upvars are unsupported for Fn closures"
+expected_fallback_diagnostic = "is outside the Profile v2 type fragment"
 allow_downstream_fallback = true
-panic_strategy = "abort"
-
-[[guards]]
-guard_id = "extract_closure_refuse_kind_mismatch"
-target_file = "trusted/rustc-capture/src/extract/closures.rs"
-mode = "capture"
-description = "closure_call refuses a Fn* call whose trait kind differs from the closure's own kind (a Fn closure called through FnMut)"
-anchor = """
-    if closure_kind != trait_kind {"""
-replacement = """
-    if false && closure_kind != trait_kind {"""
-negative_source = """
-#![feature(fn_traits, unboxed_closures)]
-pub fn selected(y: u32) -> u32 {
-    let mut f = move |x: u32| x.wrapping_add(y);
-    core::ops::FnMut::call_mut(&mut f, (3,))
-}
-"""
-expected_baseline_diagnostic = "through FnMut is unsupported"
-expected_fallback_diagnostic = "environment operand has type"
-allow_downstream_fallback = true
-allow_unstable_features = ["fn_traits", "unboxed_closures"]
 panic_strategy = "abort"
 
 [[guards]]
@@ -140,14 +129,16 @@ target_file = "trusted/rustc-capture/src/extract/closures.rs"
 mode = "capture"
 description = "check_closure_escapes refuses locals that hold a closure inside another type (a tuple, array, Option, or pointer)"
 anchor = """
-            _ => {
-                return Err(format!(
-                    "local {local:?} of type {:?} holds a closure inside another type",
-                    decl.ty
-                ));
-            }"""
+        let Some(closure_def) = plain_closure_def(decl.ty) else {
+            return Err(format!(
+                "local {local:?} of type {:?} holds a closure inside another type",
+                decl.ty
+            ));
+        };"""
 replacement = """
-            _ => continue,"""
+        let Some(closure_def) = plain_closure_def(decl.ty) else {
+            continue;
+        };"""
 negative_source = """
 pub fn selected(y: u32) -> u32 {
     let p = (move || y, 1u8);
@@ -182,9 +173,13 @@ target_file = "trusted/rustc-capture/src/extract/closures.rs"
 mode = "capture"
 description = "check_closure_escapes refuses rvalues other than Use, Ref, and the closure's own aggregate that read a closure value (here a ClosureFnPointer cast) ahead of cast lowering"
 anchor = """
-            if escapes {"""
+                    if escapes {
+                        return Err(format!("{bb:?}: closure value escapes through {:?}", assign.1));
+                    }"""
 replacement = """
-            if false && escapes {"""
+                    if false && escapes {
+                        return Err(format!("{bb:?}: closure value escapes through {:?}", assign.1));
+                    }"""
 negative_source = """
 pub fn selected() -> u32 {
     let f: fn(u32) -> u32 = |x| x.wrapping_add(1);
@@ -200,21 +195,57 @@ panic_strategy = "abort"
 guard_id = "extract_closure_refuse_call_escape"
 target_file = "trusted/rustc-capture/src/extract/closures.rs"
 mode = "capture"
-description = "check_closure_escapes refuses passing a closure to any call other than a Fn* call on that closure (here a generic crate-local function)"
+description = "check_closure_escapes refuses passing a closure to an unmodeled or diverging call (here a diverging crate-local generic function that calls.rs would otherwise lower to Terminator::Unsupported)"
 anchor = """
-        if mentions_closure(func_ty) || args.iter().any(|arg| operand_mentions(&arg.node)) {"""
+                if dest_mentions
+                    || mentions_closure(func_ty)
+                    || args.iter().any(|arg| operand_mentions(&arg.node))
+                {"""
 replacement = """
-        if false && (mentions_closure(func_ty) || args.iter().any(|arg| operand_mentions(&arg.node))) {"""
+                if false
+                    && (dest_mentions
+                        || mentions_closure(func_ty)
+                        || args.iter().any(|arg| operand_mentions(&arg.node)))
+                {"""
 negative_source = """
-fn apply<F: Fn() -> u32>(f: F) -> u32 {
-    f()
+fn diverge<F: FnOnce()>(f: F) -> ! {
+    let _ = f;
+    loop {}
 }
-pub fn selected(y: u32) -> u32 {
-    apply(move || y)
+pub fn selected(y: u32) -> ! {
+    diverge(move || {
+        let _ = y;
+    })
 }
 """
 expected_baseline_diagnostic = "closure value escapes into a call"
-expected_fallback_diagnostic = "passing a closure"
+panic_strategy = "abort"
+
+[[guards]]
+guard_id = "extract_closure_refuse_call_dest_return"
+target_file = "trusted/rustc-capture/src/extract/closures.rs"
+mode = "capture"
+description = "check_closure_escapes refuses any call whose destination mentions a closure (here a crate-local generic identity function returning the closure) ahead of instantiated callee return-local validation"
+anchor = """
+                if target.is_some()
+                    && !dest_mentions
+                    && is_admitted_generic_closure_call(tcx, local_decls, func, args)
+                {"""
+replacement = """
+                if target.is_some()
+                    && is_admitted_generic_closure_call(tcx, local_decls, func, args)
+                {"""
+negative_source = """
+fn id<F>(f: F) -> F {
+    f
+}
+pub fn selected(y: u32) -> u32 {
+    let g = id(move || y);
+    g()
+}
+"""
+expected_baseline_diagnostic = "closure value escapes into a call"
+expected_fallback_diagnostic = "returning a closure"
 allow_downstream_fallback = true
 panic_strategy = "abort"
 

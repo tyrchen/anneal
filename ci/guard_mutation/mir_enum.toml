@@ -80,8 +80,8 @@ theorem_name = "refute_enum_v2_nested_slice_elem_admitted"
 guard_id = "enum_v2_nested_str_shared_only"
 target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
 target_module = "Trusted/MirSemantics/Enum"
-description = "two-level string references admit only shared `&&str`, refusing `& &mut str` and `&mut &str`"
-anchor = "    | .ref .shared (.ref .shared .str) => true"
+description = "two-level string references `&&str` and `& &mut str` require a shared outer reference"
+anchor = "    | .ref .shared (.ref _ .str) => true"
 replacement = "    | .ref _ (.ref _ .str) => true"
 fixture_module = "EnumRefutations"
 theorem_name = "refute_enum_v2_nested_str_shared_only"
@@ -326,6 +326,7 @@ description = "isSupportedV2DataTy rejects overflow pairs as pointees or array e
 anchor = '''
   noncomputable def isSupportedV2DataTy : MirTy → Bool
     | .nonZero _ _ | .float _ => true
+    | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
     | .array elem _ => isSupportedV2DataTy elem
     | .struct_ _ fs => isSupportedV2DataTyList fs
     | .adtEnum _ vs => isSupportedV2DataTyList vs
@@ -333,6 +334,7 @@ anchor = '''
 replacement = '''
   noncomputable def isSupportedV2DataTy : MirTy → Bool
     | .nonZero _ _ | .float _ => true
+    | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
     | .array elem _ => isSupportedV2DataTy elem
     | .struct_ _ fs => isSupportedV2DataTyList fs
     | .adtEnum _ vs => isSupportedV2DataTyList vs
@@ -390,7 +392,7 @@ guard_id = "enum_v2_overflow_pair_raw_slice_elem"
 target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
 target_module = "Trusted/MirSemantics/Enum"
 description = "isSupportedV2LocalTy rejects raw-pointer slices of overflow pairs"
-anchor = "    | .rawPtr _ (.slice elem) => isSizedNoRefV2Ty elem"
+anchor = "    | .rawPtr _ (.slice elem) => isSupportedV2PointeeTy elem"
 replacement = "    | .rawPtr _ (.slice elem) => true"
 fixture_module = "EnumRefutations"
 theorem_name = "refute_enum_v2_overflow_pair_slice_elem"
@@ -863,4 +865,80 @@ replacement = """
       !isUnsizedTy pt && IntWidth.beq p.width .isize"""
 fixture_module = "EnumRefutations"
 theorem_name = "refute_enum_fmt_formatter_guards"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "enum_v2_check_val_str_ref_width"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "checkValV2 requires a pointer-width address in a shared or mutable str reference"
+anchor = "    | .slicePtr p _, .ref _ .str => IntWidth.beq p.width .isize"
+replacement = "    | .slicePtr p _, .ref _ .str => true"
+fixture_module = "EnumRefutations"
+theorem_name = "refute_enum_v2_check_val_str_ref_width"
+
+[[guards]]
+guard_id = "enum_simd_admitted_lanes_pos"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "simdAdmitted requires at least one lane (0 < lanes)"
+anchor = """
+  let size := lanes * elem.byteSize
+  Nat.blt 0 lanes &&
+    Nat.ble lanes 32768 &&"""
+replacement = """
+  let size := lanes * elem.byteSize
+  true &&
+    Nat.ble lanes 32768 &&"""
+fixture_module = "EnumRefutations"
+theorem_name = "refute_enum_simd_guards"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "enum_simd_admitted_lanes_max"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "simdAdmitted enforces rustc's MAX_SIMD_LANES = 32768 upper bound"
+anchor = """
+  Nat.blt 0 lanes &&
+    Nat.ble lanes 32768 &&
+    Nat.blt size (Nat.pow 2 61) &&"""
+replacement = """
+  Nat.blt 0 lanes &&
+    true &&
+    Nat.blt size (Nat.pow 2 61) &&"""
+fixture_module = "EnumRefutations"
+theorem_name = "refute_enum_simd_guards"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "enum_simd_admitted_size_mod_align"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "simdAdmitted requires byte size to be a multiple of alignment (zero trailing padding)"
+anchor = """
+    Nat.ble alignLog2 29 &&
+    Nat.beq (Nat.mod size (Nat.pow 2 alignLog2)) 0"""
+replacement = """
+    Nat.ble alignLog2 29 &&
+    true"""
+fixture_module = "EnumRefutations"
+theorem_name = "refute_enum_simd_guards"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "enum_simd_check_val_len"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "checkValV2 enforces exact SIMD lane count matching MirTy.simd"
+anchor = """
+    | .array vs, .simd elem lanes alignLog2 =>
+      simdAdmitted elem lanes alignLog2 && Nat.beq vs.length lanes &&
+        checkValUniformV2 (checkSimdLaneVal elem) vs"""
+replacement = """
+    | .array vs, .simd elem lanes alignLog2 =>
+      simdAdmitted elem lanes alignLog2 && true &&
+        checkValUniformV2 (checkSimdLaneVal elem) vs"""
+fixture_module = "EnumRefutations"
+theorem_name = "refute_enum_simd_guards"
 needs_wf_helper = false

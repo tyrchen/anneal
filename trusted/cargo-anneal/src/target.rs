@@ -5662,7 +5662,7 @@ mod tests {
     }
 
     impl EmbeddedBundle {
-        /// Materialize `anneal-lean-host`'s embedded trusted and theory bundles
+        /// Materialize `cargo-anneal`'s embedded trusted and theory bundles
         /// into `root` just as `verify.rs` does, so `target::tests` runs
         /// without reaching outside the package (including from an unpacked
         /// `cargo package` tarball).

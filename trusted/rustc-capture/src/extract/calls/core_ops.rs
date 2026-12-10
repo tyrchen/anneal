@@ -49,7 +49,7 @@ fn verify_v2_layout_matches<'tcx>(
 
 /// Translate `raw_ty` as a sized Profile v2 pointee type and verify that its
 /// modeled Profile v2 size and alignment agree with `rustc`'s `layout_of`.
-fn verify_pointee_v2_layout<'tcx>(
+pub(in crate::extract) fn verify_pointee_v2_layout<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     raw_ty: ty::Ty<'tcx>,
@@ -631,6 +631,89 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             }
         }
         "core::str::<impl str>::as_bytes" => Ok(ir::CoreCallOp::StrAsBytes),
+        "core::intrinsics::simd::simd_splat"
+        | "core::core_simd::vector::Simd::<T, N>::splat"
+        | "core::simd::Simd::<T, N>::splat" => {
+            let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+            let sig = tcx
+                .try_normalize_erasing_regions(typing_env, bound_sig)
+                .map_err(|_| format!("failed to normalize `{path}` signature"))?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [lane_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let simd_raw = sig.output();
+            let simd_ir = ty(tcx, simd_raw)?;
+            let lane_ir = ty(tcx, *lane_raw)?;
+            let ir::Ty::Simd { elem, lanes, align_log2 } = &simd_ir else {
+                return Err(format!("unsupported SIMD return type {simd_ir:?} in {path}"));
+            };
+            if !ir::simd_admitted(*elem, *lanes, *align_log2) || lane_ir != elem.to_ty() {
+                return Err(format!(
+                    "mismatched lane type {lane_ir:?} for {simd_ir:?} in {path}"
+                ));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, simd_raw, &simd_ir, "simd")?;
+            Ok(ir::CoreCallOp::SimdSplat { ty: simd_ir })
+        }
+        "core::core_simd::vector::Simd::<T, N>::from_array"
+        | "core::simd::Simd::<T, N>::from_array" => {
+            let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+            let sig = tcx
+                .try_normalize_erasing_regions(typing_env, bound_sig)
+                .map_err(|_| format!("failed to normalize `{path}` signature"))?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [arr_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let simd_raw = sig.output();
+            let simd_ir = ty(tcx, simd_raw)?;
+            let arr_ir = ty(tcx, *arr_raw)?;
+            let ir::Ty::Simd { elem, lanes, align_log2 } = &simd_ir else {
+                return Err(format!("unsupported SIMD return type {simd_ir:?} in {path}"));
+            };
+            let expected_arr = ir::Ty::Array {
+                elem: Box::new(elem.to_ty()),
+                len: *lanes,
+            };
+            if !ir::simd_admitted(*elem, *lanes, *align_log2) || arr_ir != expected_arr {
+                return Err(format!(
+                    "mismatched array type {arr_ir:?} for {simd_ir:?} in {path}"
+                ));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, simd_raw, &simd_ir, "simd")?;
+            verify_v2_layout_matches(tcx, typing_env, &path, *arr_raw, &arr_ir, "array")?;
+            Ok(ir::CoreCallOp::SimdFromArray { ty: simd_ir })
+        }
+        "core::core_simd::vector::Simd::<T, N>::to_array"
+        | "core::simd::Simd::<T, N>::to_array" => {
+            let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+            let sig = tcx
+                .try_normalize_erasing_regions(typing_env, bound_sig)
+                .map_err(|_| format!("failed to normalize `{path}` signature"))?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [simd_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let arr_raw = sig.output();
+            let simd_ir = ty(tcx, *simd_raw)?;
+            let arr_ir = ty(tcx, arr_raw)?;
+            let ir::Ty::Simd { elem, lanes, align_log2 } = &simd_ir else {
+                return Err(format!("unsupported SIMD input type {simd_ir:?} in {path}"));
+            };
+            let expected_arr = ir::Ty::Array {
+                elem: Box::new(elem.to_ty()),
+                len: *lanes,
+            };
+            if !ir::simd_admitted(*elem, *lanes, *align_log2) || arr_ir != expected_arr {
+                return Err(format!(
+                    "mismatched array type {arr_ir:?} for {simd_ir:?} in {path}"
+                ));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, *simd_raw, &simd_ir, "simd")?;
+            verify_v2_layout_matches(tcx, typing_env, &path, arr_raw, &arr_ir, "array")?;
+            Ok(ir::CoreCallOp::SimdToArray { ty: simd_ir })
+        }
         "core::ptr::const_ptr::<impl *const T>::cast" => Ok(ir::CoreCallOp::PtrCast {
             mutability: ir::Mutability::Shared,
         }),

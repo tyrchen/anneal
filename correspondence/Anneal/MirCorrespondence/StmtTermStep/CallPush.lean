@@ -490,6 +490,25 @@ private theorem stmtHasStorageMarker_toMiriStatement (types : List MirTy)
     cases h_p : decodePlace types rp' with
     | none => rw [h_p] at h_dec; cases h_dec
     | some _ => rw [h_p] at h_dec; cases h_dec; rfl
+  | intrinsicAssume rop' =>
+    dsimp only [decodeStmt] at h_dec
+    cases h_o : decodeOperand types rop' with
+    | none => rw [h_o] at h_dec; cases h_dec
+    | some _ => rw [h_o] at h_dec; cases h_dec; rfl
+  | intrinsicCopyNonoverlapping rty rsrc rdst rcnt =>
+    dsimp only [decodeStmt] at h_dec
+    cases h_t : MirSemantics.getElem? types rty with
+    | none => rw [h_t] at h_dec; cases h_dec
+    | some _ =>
+      cases h_s : decodeOperand types rsrc with
+      | none => rw [h_t, h_s] at h_dec; cases h_dec
+      | some _ =>
+        cases h_d : decodeOperand types rdst with
+        | none => rw [h_t, h_s, h_d] at h_dec; cases h_dec
+        | some _ =>
+          cases h_c : decodeOperand types rcnt with
+          | none => rw [h_t, h_s, h_d, h_c] at h_dec; cases h_dec
+          | some _ => rw [h_t, h_s, h_d, h_c] at h_dec; cases h_dec; rfl
   | unsupported => cases h_dec; rfl
 
 private theorem alwaysLive_stmts_loop (types : List MirTy) (n : Nat) :

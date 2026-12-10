@@ -72,6 +72,7 @@ pub(super) fn place_mentions_local_v2(place: &Place, lid: u32) -> bool {
             PlaceElem::Deref
             | PlaceElem::Field { .. }
             | PlaceElem::ConstantIndex { .. }
+            | PlaceElem::Subslice { .. }
             | PlaceElem::Downcast { .. } => false,
         })
 }
@@ -261,6 +262,21 @@ pub(super) fn is_fake_ptr_metadata_local_v2(
                 // `stmtRespectsFakePtrMetadataLocalV2`.
                 Statement::PlaceMentionPlace { place } => {
                     if place_mentions_local_v2(place, lid_u32) {
+                        return false;
+                    }
+                }
+                Statement::IntrinsicAssume { cond } => {
+                    if operand_mentions_local_v2(cond, lid_u32) {
+                        return false;
+                    }
+                }
+                Statement::IntrinsicCopyNonoverlapping {
+                    src, dst, count, ..
+                } => {
+                    if operand_mentions_local_v2(src, lid_u32)
+                        || operand_mentions_local_v2(dst, lid_u32)
+                        || operand_mentions_local_v2(count, lid_u32)
+                    {
                         return false;
                     }
                 }
@@ -905,13 +921,16 @@ impl Body {
                                     return Err("cannot write through shared pointer/reference".into());
                                 }
                                 // An unsized slice pointee is admitted only
-                                // as the base of a following `Index`
-                                // projection, which yields a sized element
-                                // place.
-                                let indexed = matches!(
-                                    place.projection.get(step + 1),
-                                    Some(PlaceElem::Index { .. })
-                                );
+                                // as the base of optional `Subslice`
+                                // projections followed by an `Index`
+                                // projection (yielding a sized element place),
+                                // or when `allow_unsized_deref` permits
+                                // borrowing/reborrowing the slice itself.
+                                let after_subslice = place.projection[step + 1..]
+                                    .iter()
+                                    .find(|e| !matches!(e, PlaceElem::Subslice { .. }));
+                                let indexed =
+                                    matches!(after_subslice, Some(PlaceElem::Index { .. }));
                                 if !allow_unsized_deref && !indexed && !pointee.is_sized() {
                                     return Err(format!(
                                         "unsized deref of {pointee:?} is unsupported here"
@@ -1098,6 +1117,65 @@ impl Body {
                             ));
                         }
                         cur = (**elem).clone();
+                    }
+                    PlaceElem::Subslice { from, to, from_end } => {
+                        if downcast_variant.is_some() {
+                            return Err(
+                                "downcast projection must be followed by field projection".into(),
+                            );
+                        }
+                        match &cur {
+                            Ty::Array { elem, len } => {
+                                let sub_len = if *from_end {
+                                    let Some(sum) = from.checked_add(*to) else {
+                                        return Err(format!(
+                                            "Subslice [{from}..-{to}] overflows usize for array length {len}"
+                                        ));
+                                    };
+                                    if sum > *len {
+                                        return Err(format!(
+                                            "Subslice [{from}..-{to}] out of bounds for array length {len}"
+                                        ));
+                                    }
+                                    *len - sum
+                                } else {
+                                    if *from > *to || *to > *len {
+                                        return Err(format!(
+                                            "Subslice [{from}..{to}] out of bounds for array length {len}"
+                                        ));
+                                    }
+                                    *to - *from
+                                };
+                                cur = Ty::Array {
+                                    elem: elem.clone(),
+                                    len: sub_len,
+                                };
+                            }
+                            Ty::Slice { .. } => {
+                                if !saw_deref {
+                                    return Err(
+                                        "Subslice projection on an unsized slice requires a deref"
+                                            .into(),
+                                    );
+                                }
+                                if *from_end {
+                                    if from.checked_add(*to).is_none() {
+                                        return Err(format!(
+                                            "Subslice [{from}..-{to}] overflows usize"
+                                        ));
+                                    }
+                                } else if *from > *to {
+                                    return Err(format!(
+                                        "Subslice [{from}..{to}] has from > to"
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "Subslice projection requires an array or dereferenced slice, got {cur:?}"
+                                ));
+                            }
+                        }
                     }
                     PlaceElem::Index { local } => {
                         if downcast_variant.is_some() {
@@ -1783,6 +1861,51 @@ impl Body {
                             false,
                             promoted_locals.contains(&place.local),
                         )?;
+                    }
+                    Statement::IntrinsicAssume { cond } => {
+                        let cond_ty = check_operand(&local_tys, cond)?;
+                        if cond_ty != Ty::Bool {
+                            return Err(format!(
+                                "IntrinsicAssume condition must be bool, got {cond_ty:?}"
+                            ));
+                        }
+                    }
+                    Statement::IntrinsicCopyNonoverlapping {
+                        elem,
+                        src,
+                        dst,
+                        count,
+                    } => {
+                        let src_ty = check_operand(&local_tys, src)?;
+                        let dst_ty = check_operand(&local_tys, dst)?;
+                        let count_ty = check_operand(&local_tys, count)?;
+                        let usize_ty = Ty::Int(IntTy {
+                            width: IntWidth::Isize,
+                            signed: false,
+                        });
+                        match (&src_ty, &dst_ty) {
+                            (
+                                Ty::RawPtr {
+                                    mutability: Mutability::Shared,
+                                    pointee: s_pt,
+                                },
+                                Ty::RawPtr {
+                                    mutability: Mutability::Mut,
+                                    pointee: d_pt,
+                                },
+                            ) if **s_pt == *elem
+                                && **d_pt == *elem
+                                && elem.is_sized()
+                                && elem.is_supported_v2_pointee()
+                                && count_ty == usize_ty => {}
+                            _ => {
+                                return Err(format!(
+                                    "invalid IntrinsicCopyNonoverlapping operand types: \
+                                     elem={elem:?}, src={src_ty:?}, dst={dst_ty:?}, \
+                                     count={count_ty:?}"
+                                ));
+                            }
+                        }
                     }
                     Statement::Nop => {}
                 }
@@ -2639,6 +2762,35 @@ impl Body {
                                                 && sty.layout().align_log2() == 0
                                     )
                             }) => {}
+                        (CoreCallOp::SimdSplat { ty }, [arg_ty])
+                            if matches!(
+                                ty,
+                                Ty::Simd { elem, lanes, align_log2 }
+                                    if super::simd_admitted(*elem, *lanes, *align_log2)
+                                        && *arg_ty == elem.to_ty()
+                            ) && dst_ty == *ty => {}
+                        (
+                            CoreCallOp::SimdFromArray { ty },
+                            [Ty::Array { elem: arg_elem, len: arg_len }],
+                        ) if matches!(
+                            ty,
+                            Ty::Simd { elem, lanes, align_log2 }
+                                if super::simd_admitted(*elem, *lanes, *align_log2)
+                                    && **arg_elem == elem.to_ty()
+                                    && *arg_len == *lanes
+                        ) && dst_ty == *ty => {}
+                        (CoreCallOp::SimdToArray { ty }, [arg_ty])
+                            if matches!(
+                                ty,
+                                Ty::Simd { elem, lanes, align_log2 }
+                                    if super::simd_admitted(*elem, *lanes, *align_log2)
+                                        && *arg_ty == *ty
+                                        && dst_ty
+                                            == Ty::Array {
+                                                elem: Box::new(elem.to_ty()),
+                                                len: *lanes,
+                                            }
+                            ) => {}
                         (
                             CoreCallOp::PtrCast { mutability },
                             [Ty::RawPtr {
@@ -3586,6 +3738,13 @@ impl Body {
                     Statement::PlaceMentionPlace { .. } => {
                         return Some(format!("bb{bb}[{idx}]: projected `PlaceMention`"));
                     }
+                    // Profile v1 faults on statement intrinsics.
+                    Statement::IntrinsicAssume { .. } => {
+                        return Some(format!("bb{bb}[{idx}]: `Intrinsic::Assume`"));
+                    }
+                    Statement::IntrinsicCopyNonoverlapping { .. } => {
+                        return Some(format!("bb{bb}[{idx}]: `Intrinsic::CopyNonOverlapping`"));
+                    }
                     Statement::Assign { value, .. } => match value {
                         Rvalue::Use { operand, .. } => {
                             if operand.is_profile_v2() {
@@ -3794,6 +3953,22 @@ impl Body {
                     Statement::Assign { value, .. } => (None, Some(value)),
                     Statement::AssignPlace { place, value } => (Some(place), Some(value)),
                     Statement::PlaceMentionPlace { place } => (Some(place), None),
+                    Statement::IntrinsicAssume { cond } => {
+                        cond.for_each_ty(f);
+                        (None, None)
+                    }
+                    Statement::IntrinsicCopyNonoverlapping {
+                        elem,
+                        src,
+                        dst,
+                        count,
+                    } => {
+                        f(elem);
+                        src.for_each_ty(f);
+                        dst.for_each_ty(f);
+                        count.for_each_ty(f);
+                        (None, None)
+                    }
                     Statement::StorageLive { .. }
                     | Statement::StorageDead { .. }
                     | Statement::PlaceMention { .. }
@@ -3902,6 +4077,9 @@ impl Body {
                         | CoreCallOp::DefaultVal { ty }
                         | CoreCallOp::MemSizeOf { ty }
                         | CoreCallOp::MemZeroed { ty }
+                        | CoreCallOp::SimdSplat { ty }
+                        | CoreCallOp::SimdFromArray { ty }
+                        | CoreCallOp::SimdToArray { ty }
                         | CoreCallOp::MemSizeOfVal { pointee: ty }
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }

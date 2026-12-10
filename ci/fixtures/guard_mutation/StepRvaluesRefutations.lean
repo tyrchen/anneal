@@ -1225,4 +1225,215 @@ theorem refute_step_v2_unsize_raw_dyn_to_dyn_vtable :
       [vtRvaluesDesc 1 false] = .error .undefined :=
   ⟨rfl, rfl⟩
 
+/-- Guard `step_v2_ptr_to_int_exposes_live_only`: `evalPtrToIntCastV2` does not
+record a dead allocation in `MemoryState.exposedAllocs`. -/
+theorem refute_step_v2_ptr_to_int_exposes_live_only :
+    let deadAlloc : Allocation := {
+      allocId := 2
+      alignLog2 := 0
+      mutability := .mut
+      bytes := [.init 7 none]
+      live := false
+    }
+    let mem : MemoryState := { nextAllocId := 3, allocations := [deadAlloc] }
+    (match evalPtrToIntCastV2 mem (.rawPtr .shared (.int .i8 false))
+        (.ptr ⟨some 2, 0, .isize⟩) (.int .isize false) with
+     | .ok (_, mem') =>
+       match mem'.exposedAllocs with
+       | [] => True
+       | _ :: _ => False
+     | .error _ => False) :=
+  trivial
+
+/-- Guard `step_v2_int_to_ptr_no_const_to_mut_upgrade`: `.cast .intToPtr` in
+Profile v2 fails closed with `.error .unsupported` when reconstituting a `*mut`
+pointer from an allocation exposed only as `*const`. -/
+theorem refute_step_v2_int_to_ptr_no_const_to_mut_upgrade :
+    let liveAlloc : Allocation := {
+      allocId := 2
+      alignLog2 := 0
+      mutability := .mut
+      bytes := [.init 7 none]
+      live := true
+    }
+    let mem : MemoryState := {
+      nextAllocId := 3
+      allocations := [liveAlloc]
+      exposedAllocs := [(2, .shared)]
+    }
+    let addrSv : ScalarVal := ⟨.isize, false, BitVec.ofNat 128 (allocBaseAddr 2)⟩
+    (match evalRvalueV2 [.rawPtr .mut (.int .i8 false), .int .isize false]
+        [.immediate none, .immediate (some (.scalar addrSv))] mem
+        (.rawPtr .mut (.int .i8 false))
+        (.cast .intToPtr (.copy ⟨1, []⟩) (.rawPtr .mut (.int .i8 false))) with
+     | .error .unsupported => True
+     | _ => False) :=
+  trivial
+
+/-- Guard `tb_ptr_expose_restores_tag`: `evalRvalueTb` `.cast .intToPtr`
+restores the exposed Tree Borrows tag recorded in `StateTb.exposedTags`. -/
+theorem refute_tb_ptr_expose_restores_tag :
+    let liveAlloc : Allocation := {
+      allocId := 2
+      alignLog2 := 0
+      mutability := .mut
+      bytes := [.init 7 none]
+      live := true
+    }
+    let st : StateTb := {
+      frames := []
+      nextFrameId := 1
+      nextTag := 8
+      tbState := { frames := [], allocTrees := [] }
+      memTags := []
+      allocRootTags := [(2, 7)]
+      callerMem := ⟨[]⟩
+      mem := {
+        nextAllocId := 3
+        allocations := [liveAlloc]
+        exposedAllocs := [(2, .shared)]
+      }
+      exposedTags := [(2, 7)]
+    }
+    let addrSv : ScalarVal := ⟨.isize, false, BitVec.ofNat 128 (allocBaseAddr 2)⟩
+    (match evalRvalueTb { localFacts := [] } Option.none
+        [.rawPtr .shared (.int .i8 false), .int .isize false]
+        [.immediate none, .immediate (some (.scalar addrSv))]
+        [.none, .none] st (.rawPtr .shared (.int .i8 false))
+        (.cast .intToPtr (.copy ⟨1, []⟩) (.rawPtr .shared (.int .i8 false))) with
+     | .ok (.ptr ⟨Option.some 2, _, _⟩, .ptrTag (Option.some 7), _, _, _) => True
+     | _ => False) :=
+  trivial
+
+/-- Guard `step_v2_ref_packed_underaligned`: `evalRefRvalueV2` refuses
+borrowing an under-aligned field of a `#[repr(packed)]` struct (both at a
+misaligned offset and at offset 0 inside a 4-byte aligned allocation). -/
+theorem refute_step_v2_ref_packed_underaligned :
+    let packedTy : MirTy :=
+      .struct_ ⟨91, 5, 0, [0, 1]⟩ [rvU8Ty, rvU32Ty]
+    let unalignU32Ty : MirTy :=
+      .struct_ ⟨92, 4, 0, [0]⟩ [rvU32Ty]
+    let pVal : Val :=
+      .tuple [.scalar ⟨.i8, false, BitVec.ofNat 128 7⟩,
+        .scalar ⟨.i32, false, BitVec.ofNat 128 42⟩]
+    evalRefRvalueV2 [.ref .shared rvU32Ty, packedTy]
+      [.immediate none, .immediate (some pVal)] emptyMemory
+      (.ref .shared rvU32Ty) .shared
+      { localId := 1, projection := [.field 1 rvU32Ty] } =
+      .error .unsupported ∧
+    evalRefRvalueV2 [.ref .shared rvU32Ty, unalignU32Ty]
+      [.immediate none, .indirect ⟨1, 0⟩] (v2MemOf v2MutInit4Alloc)
+      (.ref .shared rvU32Ty) .shared
+      { localId := 1, projection := [.field 0 rvU32Ty] } =
+      .error .unsupported :=
+  ⟨rfl, rfl⟩
+
+/-- Guard `step_v2_coerce_shared_struct_pointee_eq`:
+`isCoerceSharedStructPairV2` refuses pointee-mismatched `&mut u8 -> &u32`
+struct coercions and refuses `&u8 -> &mut u8` mutability upgrades. -/
+theorem refute_step_v2_coerce_shared_struct_pointee_eq :
+    let mutU8Wrap : MirTy := .struct_ ⟨101, 8, 3, [0]⟩ [.ref .mut rvU8Ty]
+    let shrU8Wrap : MirTy := .struct_ ⟨102, 8, 3, [0]⟩ [.ref .shared rvU8Ty]
+    let shrU32Wrap : MirTy := .struct_ ⟨103, 8, 3, [0]⟩ [.ref .shared rvU32Ty]
+    isCoerceSharedStructPairV2 mutU8Wrap shrU32Wrap = false ∧
+    isCoerceSharedStructPairV2 shrU8Wrap mutU8Wrap = false :=
+  ⟨rfl, rfl⟩
+
+/-- Guard `step_v2_coerce_shared_src_ref_valid`: `evalTransmuteV2` validates
+the source `&mut T` wrapper struct against memory before coercing to `&T`,
+faulting `.undefined` when the source points at a read-only allocation even
+though the target `&T` would otherwise be valid. -/
+theorem refute_step_v2_coerce_shared_src_ref_valid :
+    let mutU8Wrap : MirTy := .struct_ ⟨101, 8, 3, [0]⟩ [.ref .mut rvU8Ty]
+    let shrU8Wrap : MirTy := .struct_ ⟨102, 8, 3, [0]⟩ [.ref .shared rvU8Ty]
+    let roAlloc : Allocation := { rvBuf [rvB 7] with mutability := .shared }
+    evalTransmuteV2 (rvMem [roAlloc]) mutU8Wrap (.tuple [.ptr rvBufPtr])
+        shrU8Wrap = .error .undefined :=
+  rfl
+
+/-- Guard `step_v2_float_neg_dst_ty`: `evalFloatUnOpRvalueV2` rejects negating
+an `f32` operand into a `u32` destination with `.unsupported`. -/
+theorem refute_step_v2_float_neg_dst_ty :
+    (match evalRvalueV2
+        [.int .i32 false, .float .f32]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩))]
+        { allocations := [], nextAllocId := 1 }
+        (.int .i32 false)
+        (.unaryOp .neg (.copy { localId := 1, projection := [] })) with
+     | .error .unsupported => True
+     | _ => False) :=
+  trivial
+
+/-- Guard `step_v2_float_cmp_width_mismatch`: `evalFloatBinOpRvalueV2` rejects
+comparing an `f32` operand against an `f64` operand with `.unsupported` before
+reading the RHS value. -/
+theorem refute_step_v2_float_cmp_width_mismatch :
+    (match evalRvalueV2
+        [.bool, .float .f32, .float .f64]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩)),
+          .immediate none]
+        { allocations := [], nextAllocId := 1 }
+        .bool
+        (.binaryOp .eq (.copy { localId := 1, projection := [] })
+          (.copy { localId := 2, projection := [] })) with
+     | .error .unsupported => True
+     | _ => False) :=
+  trivial
+
+/-- Guard `step_v2_float_cmp_dst_bool`: `evalFloatBinOpRvalueV2` rejects a
+float comparison whose destination type is not `.bool`. -/
+theorem refute_step_v2_float_cmp_dst_bool :
+    (match evalRvalueV2
+        [.int .i8 false, .float .f32]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩))]
+        { allocations := [], nextAllocId := 1 }
+        (.int .i8 false)
+        (.binaryOp .eq (.copy { localId := 1, projection := [] })
+          (.copy { localId := 1, projection := [] })) with
+     | .error .unsupported => True
+     | _ => False) :=
+  trivial
+
+/-- Guard `tb_float_neg_dst_ty`: `evalFloatUnOpRvalueTb` rejects negating an
+`f32` operand into a `u32` destination with `.unsupported`, while valid `f32`
+negation and `f32` `-0.0 == +0.0` comparison succeed under Tree Borrows. -/
+theorem refute_tb_float_neg_dst_ty :
+    (match evalRvalueTb { localFacts := [] } none
+        [.int .i32 false, .float .f32]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩))]
+        [.none, .none]
+        tbDanglingRefState
+        (.int .i32 false)
+        (.unaryOp .neg (.copy { localId := 1, projection := [] })) with
+     | .error .unsupported => True
+     | _ => False) ∧
+    (match evalRvalueTb { localFacts := [] } none
+        [.float .f32, .float .f32]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩))]
+        [.none, .none]
+        tbDanglingRefState
+        (.float .f32)
+        (.unaryOp .neg (.copy { localId := 1, projection := [] })) with
+     | .ok (.scalar sv, _, _, _, _) =>
+       IntWidth.beq sv.width .i32 = true ∧ sv.signed = false ∧
+         sv.bits = BitVec.ofNat 128 2147483648
+     | _ => False) ∧
+    (match evalRvalueTb { localFacts := [] } none
+        [.bool, .float .f32, .float .f32]
+        [.immediate none,
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩)),
+          .immediate (some (.scalar ⟨.i32, false, BitVec.ofNat 128 2147483648⟩))]
+        [.none, .none, .none]
+        tbDanglingRefState
+        .bool
+        (.binaryOp .eq (.copy { localId := 1, projection := [] })
+          (.copy { localId := 2, projection := [] })) with
+     | .ok (.bool true, _, _, _, _) => True
+     | _ => False) :=
+  ⟨trivial, ⟨rfl, rfl, rfl⟩, trivial⟩
 end GuardMutation

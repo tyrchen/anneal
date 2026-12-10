@@ -928,7 +928,7 @@ fn refuses_unsupported_core_scalar_ops() {
             "pub unsafe fn selected<'a>(s: &'a [u16], start: usize, end: usize) -> &'a [u16] {\n\
                  unsafe { s.get_unchecked(start..=end) }\n\
              }\n",
-            "unsupported type: std::ops::RangeInclusive<usize>",
+            "unsupported core/alloc call",
         ),
         (
             "get-unchecked-mut-index",
@@ -1688,4 +1688,128 @@ fn profile_v2_refuses_unmodeled_fmt_formatter_uses() {
         assert_eq!(failure["status"], "unsupported", "{name}: {failure}");
         fixture.assert_no_capture_artifacts();
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn profile_v2_captures_zerocopy_x86_64_simd_known_layout_bodies() {
+    let fixture = Capture::new(
+        br#"
+use core::arch::x86_64::{
+    __m128, __m128d, __m128i, __m256, __m256d, __m256i, __m512, __m512bh, __m512d, __m512i,
+};
+use core::ptr::NonNull;
+
+macro_rules! simd_kl_pair {
+    ($meta_fn:ident, $raw_fn:ident, $ty:ty) => {
+        pub fn $meta_fn(_ptr: *mut $ty) -> () {}
+        pub fn $raw_fn(bytes: NonNull<u8>, _meta: ()) -> NonNull<$ty> {
+            bytes.cast::<$ty>()
+        }
+    };
+}
+
+simd_kl_pair!(m128_meta, m128_raw, __m128);
+simd_kl_pair!(m128d_meta, m128d_raw, __m128d);
+simd_kl_pair!(m128i_meta, m128i_raw, __m128i);
+simd_kl_pair!(m256_meta, m256_raw, __m256);
+simd_kl_pair!(m256d_meta, m256d_raw, __m256d);
+simd_kl_pair!(m256i_meta, m256i_raw, __m256i);
+simd_kl_pair!(m512_meta, m512_raw, __m512);
+simd_kl_pair!(m512d_meta, m512d_raw, __m512d);
+simd_kl_pair!(m512i_meta, m512i_raw, __m512i);
+simd_kl_pair!(m512bh_meta, m512bh_raw, __m512bh);
+"#,
+    );
+    let output = fixture.command().arg("--scope=crate").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = fixture.manifest();
+    let bodies = json["program"]["bodies"].as_array().expect("bodies");
+    assert_eq!(bodies.len(), 20, "expected 20 x86_64 SIMD KnownLayout bodies: {json}");
+    for body in bodies {
+        let has_simd = body["local_tys"].to_string().contains("\"kind\":\"simd\"");
+        assert!(has_simd, "expected Ty::Simd in body local_tys: {body}");
+    }
+}
+
+#[test]
+fn profile_v2_captures_portable_simd_splat_and_array_conversions() {
+    let fixture = Capture::new(
+        br#"
+#![feature(portable_simd)]
+use core::simd::Simd;
+
+pub fn splat_u32x4(x: u32) -> Simd<u32, 4> {
+    Simd::splat(x)
+}
+
+pub fn roundtrip_u32x3_packed(a: [u32; 3]) -> [u32; 3] {
+    Simd::from_array(a).to_array()
+}
+"#,
+    );
+    let output = fixture
+        .command()
+        .args(["--scope=crate", "--allow-unstable-feature=portable_simd"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = fixture.manifest();
+    let text = json.to_string();
+    assert!(text.contains("\"kind\":\"simd_splat\""), "missing simd_splat: {json}");
+    assert!(text.contains("\"kind\":\"simd_from_array\""), "missing simd_from_array: {json}");
+    assert!(text.contains("\"kind\":\"simd_to_array\""), "missing simd_to_array: {json}");
+}
+
+#[test]
+fn profile_v2_refuses_unmodeled_simd_types_and_ops() {
+    let pointer_lanes = Capture::new(
+        br#"
+#![feature(portable_simd)]
+use core::simd::Simd;
+
+pub fn selected(x: Simd<*const u8, 4>) -> Simd<*const u8, 4> {
+    x
+}
+"#,
+    );
+    let out_ptr = pointer_lanes
+        .selected_command()
+        .arg("--allow-unstable-feature=portable_simd")
+        .output()
+        .unwrap();
+    assert_eq!(out_ptr.status.code(), Some(1), "{out_ptr:?}");
+    let failure = status(&out_ptr);
+    assert_eq!(failure["status"], "unsupported", "{failure}");
+    let ptr_reason = failure["unsupported"][0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        ptr_reason.contains("unsupported SIMD lane type"),
+        "expected SIMD lane refusal reason, got: {failure}"
+    );
+    pointer_lanes.assert_no_capture_artifacts();
+
+    let simd_add = Capture::new(
+        br#"
+#![feature(portable_simd)]
+use core::simd::Simd;
+
+pub fn selected(a: Simd<u32, 4>, b: Simd<u32, 4>) -> Simd<u32, 4> {
+    a + b
+}
+"#,
+    );
+    let out_add = simd_add
+        .selected_command()
+        .arg("--allow-unstable-feature=portable_simd")
+        .output()
+        .unwrap();
+    assert_eq!(out_add.status.code(), Some(1), "{out_add:?}");
+    let failure = status(&out_add);
+    assert_eq!(failure["status"], "unsupported", "{failure}");
+    let add_reason = failure["unsupported"][0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        add_reason.contains("unsupported core/alloc call"),
+        "expected unmodeled SIMD call refusal reason, got: {failure}"
+    );
+    simd_add.assert_no_capture_artifacts();
 }

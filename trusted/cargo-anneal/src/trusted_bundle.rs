@@ -368,15 +368,15 @@ struct CorrespondenceProvenance {
 
 /// Names the legacy checked-in Rust bundle path, which must stay absent from
 /// clean repository checkouts now that `build.rs` emits into `$OUT_DIR`.
-pub const LEGACY_BUNDLE_DESTINATION: &str = "trusted/anneal-lean-host/src/bundled_resources.rs";
+pub const LEGACY_BUNDLE_DESTINATION: &str = "trusted/cargo-anneal/src/bundled_resources.rs";
 
 /// Names the repository-relative path used strictly for transient standalone
 /// `.crate` packaging snapshots (`regenerate_bundle --stage-package`).
 pub const PACKAGED_BUNDLE_DESTINATION: &str =
-    "trusted/anneal-lean-host/packaged/bundled_resources.rs";
+    "trusted/cargo-anneal/packaged/bundled_resources.rs";
 
 /// Names the crate-relative path of the standalone `.crate` packaging snapshot
-/// inside `anneal-lean-host`.
+/// inside `cargo-anneal`.
 pub const PACKAGED_BUNDLE_CRATE_REL: &str = "packaged/bundled_resources.rs";
 
 /// Names the generated header emitted at the top of `bundled_resources.rs`.
@@ -516,7 +516,7 @@ pub fn validate_destination_path(
 ///
 /// Validates that every existing parent component of
 /// [`PACKAGED_BUNDLE_DESTINATION`] under `root` is a regular directory (not a
-/// symlink), creates `trusted/anneal-lean-host/packaged` if it does not yet
+/// symlink), creates `trusted/cargo-anneal/packaged` if it does not yet
 /// exist, and validates that [`PACKAGED_BUNDLE_DESTINATION`] itself, if
 /// present, is a regular file.
 pub fn prepare_packaged_bundle_destination(
@@ -1206,19 +1206,19 @@ pub struct BuildScriptPlan {
     pub rendered_source: String,
 }
 
-/// Returns `true` when building `anneal-lean-host` in its canonical repository
-/// workspace (`../../trusted/anneal-lean-host`) rather than from an unpacked
+/// Returns `true` when building `cargo-anneal` in its canonical repository
+/// workspace (`../../trusted/cargo-anneal`) rather than from an unpacked
 /// standalone crate archive.
 ///
 /// Checking both canonical path equality against `workspace_root` and the
 /// presence of at least one canonical TCB Lean root (`TrustedBoundary.lean` or
 /// `Trusted.lean`) prevents a standalone unpacked archive whose temporary
-/// parent happens to end in `trusted/anneal-lean-host` from entering workspace
+/// parent happens to end in `trusted/cargo-anneal` from entering workspace
 /// mode, while ensuring workspace builds still run (and fail closed inside
 /// `render_bundled_resources`) when other canonical source files are missing.
 #[allow(dead_code)]
 pub fn is_anneal_workspace(manifest_dir: &Path, workspace_root: &Path) -> bool {
-    let canonical_member = fs::canonicalize(workspace_root.join("trusted/anneal-lean-host"));
+    let canonical_member = fs::canonicalize(workspace_root.join("trusted/cargo-anneal"));
     let canonical_manifest = fs::canonicalize(manifest_dir);
     let matches_workspace_member = match (canonical_member, canonical_manifest) {
         (Ok(member), Ok(manifest)) => member == manifest,
@@ -1230,7 +1230,7 @@ pub fn is_anneal_workspace(manifest_dir: &Path, workspace_root: &Path) -> bool {
 }
 
 /// Resolve workspace-vs-standalone mode, fail-closed bundle checks, and Cargo
-/// `rerun-if-changed` paths for `trusted/anneal-lean-host/build.rs`.
+/// `rerun-if-changed` paths for `trusted/cargo-anneal/build.rs`.
 #[allow(dead_code)]
 pub fn resolve_build_script_bundle(manifest_dir: &Path) -> Result<BuildScriptPlan, BundleError> {
     if fs::symlink_metadata(manifest_dir.join("src/bundled_resources.rs")).is_ok() {
@@ -1255,7 +1255,7 @@ pub fn resolve_build_script_bundle(manifest_dir: &Path) -> Result<BuildScriptPla
     // Cargo walks directory watches recursively, so emitting `.` in standalone
     // builds where `target/` sits inside the package root would force a dirty
     // rebuild on every invocation. In workspace mode `target/` lives at
-    // `anneal/target/` (outside `trusted/anneal-lean-host/`), so watching `.`
+    // `anneal/target/` (outside `trusted/cargo-anneal/`), so watching `.`
     // catches a newly created `packaged/` directory while keeping clean builds
     // fresh. Once `packaged/` exists (or in standalone mode where it is
     // mandatory), watching `packaged` and `packaged/bundled_resources.rs`
@@ -1286,15 +1286,15 @@ pub fn resolve_build_script_bundle(manifest_dir: &Path) -> Result<BuildScriptPla
             if perms.is_none() {
                 return Err(BundleError::Policy(format!(
                     "packaged/ directory exists without {PACKAGED_BUNDLE_CRATE_REL}; remove \
-                     trusted/anneal-lean-host/packaged first (for example: \
-                     rm -rf trusted/anneal-lean-host/packaged)"
+                     trusted/cargo-anneal/packaged first (for example: \
+                     rm -rf trusted/cargo-anneal/packaged)"
                 )));
             }
             let staged = fs::read(&pkg_path).map_err(BundleError::Io)?;
             if staged != rendered_source.as_bytes() {
                 return Err(BundleError::Policy(format!(
                     "{} is stale relative to canonical workspace sources; \
-                     remove trusted/anneal-lean-host/packaged first \
+                     remove trusted/cargo-anneal/packaged first \
                      (cargo run -p cargo-anneal --example regenerate_bundle \
                      cannot run while stale packaged/ exists), then re-stage \
                      with --stage-package if publishing",
@@ -1308,7 +1308,7 @@ pub fn resolve_build_script_bundle(manifest_dir: &Path) -> Result<BuildScriptPla
         let (pkg_path, perms) = validate_destination_path(manifest_dir, PACKAGED_BUNDLE_CRATE_REL)?;
         if perms.is_none() {
             return Err(BundleError::Policy(format!(
-                "missing {} for standalone anneal-lean-host crate build",
+                "missing {} for standalone cargo-anneal crate build",
                 pkg_path.display()
             )));
         }
@@ -1329,7 +1329,7 @@ mod tests {
     use super::*;
 
     fn seed_synthetic_workspace_fixture(dest: &Path) -> PathBuf {
-        let manifest_dir = dest.join("trusted/anneal-lean-host");
+        let manifest_dir = dest.join("trusted/cargo-anneal");
         fs::create_dir_all(manifest_dir.join("src")).unwrap();
         for rel in TRUSTED_BUNDLE_SOURCES.iter().copied().chain(PROVENANCE_SOURCES.iter().copied())
         {
@@ -1483,7 +1483,7 @@ mod tests {
         let err = resolve_build_script_bundle(&manifest_dir).unwrap_err();
         assert!(
             err.to_string().contains("packaged/ directory exists without")
-                && err.to_string().contains("rm -rf trusted/anneal-lean-host/packaged"),
+                && err.to_string().contains("rm -rf trusted/cargo-anneal/packaged"),
             "{err}"
         );
 
@@ -1493,7 +1493,7 @@ mod tests {
         let err = resolve_build_script_bundle(&manifest_dir).unwrap_err();
         assert!(
             err.to_string().contains("is stale relative to canonical workspace sources")
-                && err.to_string().contains("remove trusted/anneal-lean-host/packaged first"),
+                && err.to_string().contains("remove trusted/cargo-anneal/packaged first"),
             "{err}"
         );
 
@@ -1510,9 +1510,9 @@ mod tests {
     fn build_script_standalone_mode_omits_dot_watch_and_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         // Even if the unpacked directory happens to end in
-        // `trusted/anneal-lean-host`, the absence of canonical TCB Lean roots
+        // `trusted/cargo-anneal`, the absence of canonical TCB Lean roots
         // keeps it in standalone mode.
-        let manifest_dir = tmp.path().join("unpacked/trusted/anneal-lean-host");
+        let manifest_dir = tmp.path().join("unpacked/trusted/cargo-anneal");
         fs::create_dir_all(manifest_dir.join("src")).unwrap();
         assert!(!is_anneal_workspace(&manifest_dir, &manifest_dir.join("../..")));
 

@@ -759,7 +759,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
         "trusted/lean/lean-toolchain",
     ]
     .into_iter()
-    .chain(anneal_lean_host::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
+    .chain(cargo_anneal::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
     {
         fs::create_dir_all(target_dir.join(rel).parent().unwrap()).unwrap();
         fs::copy(checkout.join(rel), target_dir.join(rel)).unwrap();
@@ -830,7 +830,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
     let checker_env = helper_fix.inner.checker_env().unwrap();
     let test_prebuilt = anneal_testkit::default_prebuilt_dir();
     let mut tgt_chk =
-        anneal_lean_host::Checker::new_with_env(&target_dir, None, checker_env.clone()).unwrap();
+        cargo_anneal::Checker::new_with_env(&target_dir, None, checker_env.clone()).unwrap();
     tgt_chk.set_use_olean_cache(true);
     if let Some(pb) = test_prebuilt.clone() {
         tgt_chk.set_prebuilt_olean_dir(Some(pb));
@@ -1125,7 +1125,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
     {
         let req = build_req(spec_body);
         let mut chk =
-            anneal_lean_host::Checker::new_with_env(&target_dir, None, checker_env.clone()).unwrap();
+            cargo_anneal::Checker::new_with_env(&target_dir, None, checker_env.clone()).unwrap();
         chk.set_use_olean_cache(true);
         if let Some(pb) = test_prebuilt.clone() {
             chk.set_prebuilt_olean_dir(Some(pb));
@@ -1188,7 +1188,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
             .unwrap();
     };
 
-    let swap_spec_artifact = |chk: &mut anneal_lean_host::Checker, src_olean: &Path| {
+    let swap_spec_artifact = |chk: &mut cargo_anneal::Checker, src_olean: &Path| {
         #[cfg(unix)]
         if spec_olean.exists() {
             let _ = fs::set_permissions(&spec_olean, fs::Permissions::from_mode(0o600));
@@ -1511,7 +1511,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
     let proof_olean = tstage.join("lib/Proof.olean");
     let clean_proof = tstage.join("CleanProof.olean");
     fs::copy(&proof_olean, &clean_proof).unwrap();
-    let swap_proof_artifact = |chk: &mut anneal_lean_host::Checker, src_olean: &Path| {
+    let swap_proof_artifact = |chk: &mut cargo_anneal::Checker, src_olean: &Path| {
         #[cfg(unix)]
         if proof_olean.exists() {
             let _ = fs::set_permissions(&proof_olean, fs::Permissions::from_mode(0o600));
@@ -1694,10 +1694,10 @@ fn pinned_admission_rejects_uncatalogued_lean_binary_before_exec() {
     fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
 
     for sandbox_mode in [
-        anneal_lean_host::SandboxMode::Unsandboxed,
-        anneal_lean_host::SandboxMode::PreferBwrapOrLandlock,
+        cargo_anneal::SandboxMode::Unsandboxed,
+        cargo_anneal::SandboxMode::PreferBwrapOrLandlock,
     ] {
-        let mut checker = anneal_lean_host::Checker::new(&fix.root, Some(&fake_lean)).unwrap();
+        let mut checker = cargo_anneal::Checker::new(&fix.root, Some(&fake_lean)).unwrap();
         checker.set_sandbox_mode(sandbox_mode);
         let err = checker.tool_admission().unwrap_err();
         assert_eq!(

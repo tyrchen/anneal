@@ -157,9 +157,15 @@ body types (`0` `._unsafe_rec`, `0` `_sparseCasesOn`). -/
                             (appendObs rvObs [writeOb])))
           | none | some .dead | some (.uninit _) | some (.partialTuple _) =>
             .error (.unsupportedStmt stmt)
-      | .field _ _ | .constantIndex _ _ _ | .downcast _ | .index _
+      | .field _ _ => .error (.unsupportedStmt stmt)
+      | .constantIndex _ _ _ => .error (.unsupportedStmt stmt)
+      | .subslice _ _ _ => .error (.unsupportedStmt stmt)
+      | .downcast _ => .error (.unsupportedStmt stmt)
+      | .index _ => .error (.unsupportedStmt stmt)
       | .unsupported => .error (.unsupportedStmt stmt)
   | .placeMention _ => .error (.unsupportedStmt stmt)
+  | .intrinsicAssume _ => .error (.unsupportedStmt stmt)
+  | .intrinsicCopyNonoverlapping _ _ _ _ => .error (.unsupportedStmt stmt)
   | .unsupported => .error (.unsupportedStmt stmt)
 
 /-- Validate statically that every branch case constant in an integer

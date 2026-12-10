@@ -728,7 +728,7 @@ class MockCollectionCases:
             (anneal / "trusted/audit/TrustedBoundary.lean").write_text(
                 "import TrustedBoundary.Types\n"
             )
-            (anneal / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+            (anneal / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
                 'pub const TRUSTED_BOUNDARY_SUBMODULES: &[&str] = &[\n'
                 '    "trusted/audit/TrustedBoundary/Types.lean",\n'
                 '];\n'

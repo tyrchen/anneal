@@ -182,6 +182,13 @@ Every other external `Call` remains `.unsupported`.
   > big-endian (network) byte order."
   > "Returns the memory representation of this integer as a byte array in
   > native byte order."
+- `.simdSplat ty`, `.simdFromArray ty`, and `.simdToArray ty` are the pure
+  value-level portable SIMD constructors and conversions for an admitted
+  `MirTy.simd` vector `ty`: `core::intrinsics::simd::simd_splat` /
+  `core::simd::Simd::<T, N>::splat` (`library/core/src/intrinsics/simd/mod.rs`
+  and `library/portable-simd/crates/core_simd/src/vector.rs`, `rust-lang/rust`
+  `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), `Simd::<T, N>::from_array`, and
+  `Simd::<T, N>::to_array`.
 - `.memSizeOf ty` is `core::mem::size_of::<T>()` for sized Profile v2 types
   (`library/core/src/mem/mod.rs:373-375`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`).
@@ -462,6 +469,9 @@ inductive CoreCallOp where
   | cellReplace (inner : MirTy)
   | cellGetMut (inner : MirTy)
   | cellIntoInner (inner : MirTy)
+  | simdSplat (ty : MirTy)
+  | simdFromArray (ty : MirTy)
+  | simdToArray (ty : MirTy)
 
 /-- Closed set of `core::num` primitive arithmetic operations supported via
 pinned sysroot-body lowering (verified at capture time against `core`'s

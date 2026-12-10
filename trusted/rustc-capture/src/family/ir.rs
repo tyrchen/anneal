@@ -213,7 +213,14 @@ pub struct FamilySchema {
     pub dropped_tys: Vec<FamilyTy>,
     pub size_of_tys: Vec<FamilyTy>,
     pub slice_is_empty_elems: Vec<FamilyTy>,
+    pub slice_split_at_elems: Vec<FamilyTy>,
     pub mem_replace_tys: Vec<FamilyTy>,
+    pub mem_zeroed_tys: Vec<FamilyTy>,
+    pub size_of_val_tys: Vec<FamilyTy>,
+    pub pointee_layout_tys: Vec<FamilyTy>,
+    pub raw_ptr_pointee_tys: Vec<FamilyTy>,
+    pub ptr_cast_src_tys: Vec<FamilyTy>,
+    pub ptr_cast_dst_tys: Vec<FamilyTy>,
     pub address_of_base_tys: Vec<FamilyTy>,
 }
 
@@ -616,10 +623,21 @@ fn projected_place_ty(
 pub enum FamilyCoreCallOp {
     PanicAbort,
     MemSizeOf(FamilyTy),
+    MemZeroed(FamilyTy),
+    MemSizeOfVal(FamilyTy),
     MemReplace(FamilyTy),
     PtrAdd { mutability: ir::Mutability, pointee: FamilyTy },
+    PtrCast { mutability: ir::Mutability },
+    PtrIsNull { mutability: ir::Mutability, pointee: FamilyTy },
+    PtrIsAligned { mutability: ir::Mutability, pointee: FamilyTy },
+    PtrReadUnaligned { mutability: ir::Mutability, ty: FamilyTy },
+    PtrWriteUnaligned { ty: FamilyTy },
+    PtrCopyNonoverlapping { src_mutability: ir::Mutability, elem: FamilyTy },
+    PtrCopyFromNonoverlapping { elem: FamilyTy },
+    NonNullNewUnchecked(FamilyTy),
     SliceLen,
     SliceIsEmpty(FamilyTy),
+    SliceSplitAt { mutability: ir::Mutability, elem: FamilyTy },
 }
 
 impl FamilyCoreCallOp {
@@ -627,15 +645,51 @@ impl FamilyCoreCallOp {
         Ok(match self {
             Self::PanicAbort => ir::CoreCallOp::PanicAbort,
             Self::MemSizeOf(ty) => ir::CoreCallOp::MemSizeOf { ty: ty.instantiate(args)? },
+            Self::MemZeroed(ty) => ir::CoreCallOp::MemZeroed { ty: ty.instantiate(args)? },
+            Self::MemSizeOfVal(pointee) => {
+                ir::CoreCallOp::MemSizeOfVal { pointee: pointee.instantiate(args)? }
+            }
             Self::MemReplace(ty) => ir::CoreCallOp::MemReplace { ty: ty.instantiate(args)? },
             Self::PtrAdd { mutability, pointee } => ir::CoreCallOp::PtrAdd {
                 mutability: *mutability,
                 pointee: pointee.instantiate(args)?,
             },
+            Self::PtrCast { mutability } => ir::CoreCallOp::PtrCast { mutability: *mutability },
+            Self::PtrIsNull { mutability, pointee } => ir::CoreCallOp::PtrIsNull {
+                mutability: *mutability,
+                pointee: pointee.instantiate(args)?,
+            },
+            Self::PtrIsAligned { mutability, pointee } => ir::CoreCallOp::PtrIsAligned {
+                mutability: *mutability,
+                pointee: pointee.instantiate(args)?,
+            },
+            Self::PtrReadUnaligned { mutability, ty } => ir::CoreCallOp::PtrReadUnaligned {
+                mutability: *mutability,
+                ty: ty.instantiate(args)?,
+            },
+            Self::PtrWriteUnaligned { ty } => {
+                ir::CoreCallOp::PtrWriteUnaligned { ty: ty.instantiate(args)? }
+            }
+            Self::PtrCopyNonoverlapping { src_mutability, elem } => {
+                ir::CoreCallOp::PtrCopyNonoverlapping {
+                    src_mutability: *src_mutability,
+                    elem: elem.instantiate(args)?,
+                }
+            }
+            Self::PtrCopyFromNonoverlapping { elem } => {
+                ir::CoreCallOp::PtrCopyFromNonoverlapping { elem: elem.instantiate(args)? }
+            }
+            Self::NonNullNewUnchecked(pointee) => {
+                ir::CoreCallOp::NonNullNewUnchecked { pointee: pointee.instantiate(args)? }
+            }
             Self::SliceLen => ir::CoreCallOp::SliceLen,
             Self::SliceIsEmpty(elem) => {
                 ir::CoreCallOp::SliceIsEmpty { elem: elem.instantiate(args)? }
             }
+            Self::SliceSplitAt { mutability, elem } => ir::CoreCallOp::SliceSplitAt {
+                mutability: *mutability,
+                elem: elem.instantiate(args)?,
+            },
         })
     }
 }

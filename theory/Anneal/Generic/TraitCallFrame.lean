@@ -400,7 +400,7 @@ noncomputable def mergeTraitCallMem (mem1 : MemoryState)
         let nextId :=
           nextAllocIdAfterAllocs mem1.nextAllocId (muts ++ newAllocs')
         let mem2 : MemoryState :=
-          { nextAllocId := nextId, allocations := allocs2 }
+          { nextAllocId := nextId, allocations := allocs2, exposedAllocs := mem1.exposedAllocs }
         let cmRemapped : CallerMemory :=
           match tbl with
           | [] => cm'
@@ -2339,7 +2339,8 @@ theorem mergeTraitCallMem_mut_head_splice {mem1 : MemoryState}
     let nextId := nextAllocIdAfterAllocs mem1.nextAllocId [aUpd]
     let mem2 : MemoryState :=
       { nextAllocId := nextId
-      , allocations := replaceAllocation aUpd mem1.allocations }
+      , allocations := replaceAllocation aUpd mem1.allocations
+      , exposedAllocs := mem1.exposedAllocs }
     have hNextLe : mem1.nextAllocId ≤ nextId :=
       nextAllocIdAfterAllocs_ge mem1.nextAllocId [aUpd]
     have hValidM2 : allocIdsValid [] mem2.allocations = true := by

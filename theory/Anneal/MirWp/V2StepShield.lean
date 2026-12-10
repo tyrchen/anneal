@@ -1230,13 +1230,12 @@ theorem evalStepV2_coreCall_panicAbort_rodata_entry_ok {p : Program} {body : Bod
   have hRefOk : refValidInMem m1 .shared .str (.slicePtr ptr len64) = .ok () := by
     unfold refValidInMem sliceFromRawPartsCheck sliceRefRawCheck
     dsimp only [ptr, len64]
-    rw [ite_bool_false (b := Mutability.beq .shared .mut) rfl]
     rw [ite_bool_false (by rw [hTot]; rfl), hFindRo]
     dsimp only
     have hInB' : isInBounds roAlloc (UInt64.ofNat off).toNat
         (len64.toNat * 1) = true := hInB
     rw [ite_bool_false (by rw [hInB', hAlign0]; rfl)]
-    rw [ite_bool_false (b := false && Nat.blt 0 (len64.toNat * 1) &&
+    rw [ite_bool_false (b := Mutability.beq .shared .mut && Nat.blt 0 (len64.toNat * 1) &&
       !Mutability.beq roAlloc.mutability .mut) rfl]
     dsimp only
     rw [ite_bool_false (by rw [hInit]; rfl)]

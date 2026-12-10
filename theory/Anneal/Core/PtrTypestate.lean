@@ -1592,7 +1592,8 @@ theorem ptrAsMut_access_sound {α : Type} {n : Nat} (sub : ByteSubLens)
       bytes := bytes', live := a.live }
   let mem' : MemoryState :=
     { nextAllocId := mem.nextAllocId
-      allocations := replaceAllocationComp a' mem.allocations }
+      allocations := replaceAllocationComp a' mem.allocations
+      exposedAllocs := mem.exposedAllocs }
   have hPutLen : (c.encode y).length = sub.size := by
     rw [c.encode_length y, hSz]
   have hPosEnc : 0 < (c.encode y).length := by
@@ -2093,7 +2094,8 @@ theorem ptrWrite_sound {α : Type} {n : Nat} (sub : ByteSubLens)
       bytes := bytes', live := a.live }
   let mem' : MemoryState :=
     { nextAllocId := mem.nextAllocId
-      allocations := replaceAllocationComp a' mem.allocations }
+      allocations := replaceAllocationComp a' mem.allocations
+      exposedAllocs := mem.exposedAllocs }
   have hPosEnc : 0 < (c.encode x).length := by
     rw [c.encode_length x]; exact hPos
   have hBoundsEnc : isInBounds a sub.offset (c.encode x).length = true := by

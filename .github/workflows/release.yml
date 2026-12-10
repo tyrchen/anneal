@@ -558,22 +558,14 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/anneal-package"
           (
             cd "$target_src"
-            trap 'rm -rf "$target_src/trusted/anneal-lean-host/packaged"' EXIT
+            trap 'rm -rf "$target_src/trusted/cargo-anneal/packaged"' EXIT
             cargo run --locked -p cargo-anneal --example regenerate_bundle -- --root . --stage-package
             staged_status="$(git status --porcelain --untracked-files=all | LC_ALL=C sort)"
-            expected_status="$(printf ' M Cargo.lock\n M trusted/anneal-lean-host/Cargo.toml\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/anneal-lean-host/packaged/bundled_resources.rs\n?? trusted/anneal-lean-host/packaged/bundled_theory.json')"
+            expected_status="$(printf ' M Cargo.lock\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/cargo-anneal/packaged/bundled_resources.rs\n?? trusted/cargo-anneal/packaged/bundled_theory.json')"
             test "$staged_status" = "$expected_status"
-            cargo package --locked --allow-dirty -p anneal-lean-host -p cargo-anneal
+            cargo package --locked --allow-dirty -p cargo-anneal
           )
-          host_crate_path="$CARGO_TARGET_DIR/package/anneal-lean-host-$VERSION.crate"
           crate_path="$CARGO_TARGET_DIR/package/cargo-anneal-$VERSION.crate"
-          python3 -I -B "$GITHUB_WORKSPACE/ci/alpha_release.py" verify-crate \
-            --crate "$host_crate_path" \
-            --crate-name anneal-lean-host \
-            --repo-slug "$GITHUB_REPOSITORY" \
-            --version "$VERSION" \
-            --commit "$COMMIT" \
-            > /dev/null
           verify_args=(
             --crate "$crate_path"
             --repo-slug "$GITHUB_REPOSITORY"
@@ -593,9 +585,8 @@ jobs:
           test "$source_sha256" != "0000000000000000000000000000000000000000000000000000000000000000"
           scratch="$(mktemp -d "$RUNNER_TEMP/anneal-qualify.XXXXXX")"
           trap 'rm -rf "$scratch"' EXIT
-          tar -xf "$host_crate_path" -C "$scratch"
           tar -xf "$crate_path" -C "$scratch"
-          (cd "$scratch" && cargo install --locked --path "cargo-anneal-$VERSION" --config "patch.crates-io.anneal-lean-host.path=\"$scratch/anneal-lean-host-$VERSION\"" --root "$scratch")
+          (cd "$scratch" && cargo install --locked --path "cargo-anneal-$VERSION" --root "$scratch")
           if [ -e "$scratch/bin/anneal-rustc-capture" ] || [ -L "$scratch/bin/anneal-rustc-capture" ]; then
             echo "unexpected capture binary installed by cargo-anneal" >&2
             exit 1
@@ -747,20 +738,13 @@ jobs:
             --version "$VERSION" --commit "$COMMIT" --sha256 "$ARCHIVE_SHA256"
           (
             cd "$target_src"
-            trap 'rm -rf "$target_src/trusted/anneal-lean-host/packaged"' EXIT
+            trap 'rm -rf "$target_src/trusted/cargo-anneal/packaged"' EXIT
             cargo run --locked -p cargo-anneal --example regenerate_bundle -- --root . --stage-package
             staged_status="$(git status --porcelain --untracked-files=all | LC_ALL=C sort)"
-            expected_status="$(printf ' M Cargo.lock\n M trusted/anneal-lean-host/Cargo.toml\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/anneal-lean-host/packaged/bundled_resources.rs\n?? trusted/anneal-lean-host/packaged/bundled_theory.json')"
+            expected_status="$(printf ' M Cargo.lock\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/cargo-anneal/packaged/bundled_resources.rs\n?? trusted/cargo-anneal/packaged/bundled_theory.json')"
             test "$staged_status" = "$expected_status"
-            cargo package --locked --allow-dirty -p anneal-lean-host -p cargo-anneal
+            cargo package --locked --allow-dirty -p cargo-anneal
           )
-          python3 -I -B "$GITHUB_WORKSPACE/ci/alpha_release.py" verify-crate \
-            --crate "$CARGO_TARGET_DIR/package/anneal-lean-host-$VERSION.crate" \
-            --crate-name anneal-lean-host \
-            --repo-slug "$GITHUB_REPOSITORY" \
-            --version "$VERSION" \
-            --commit "$COMMIT" \
-            > /dev/null
           python3 -I -B "$GITHUB_WORKSPACE/ci/alpha_release.py" verify-crate \
             --crate "$CARGO_TARGET_DIR/package/cargo-anneal-$VERSION.crate" \
             --repo-slug "$GITHUB_REPOSITORY" \
@@ -769,8 +753,7 @@ jobs:
             --sha256 "$ARCHIVE_SHA256" \
             --expected-source-sha256 "$QUALIFIED_SOURCE_SHA256" \
             > /dev/null
-          rm -rf "$CARGO_TARGET_DIR/package/anneal-lean-host-$VERSION.crate" \
-            "$CARGO_TARGET_DIR/package/cargo-anneal-$VERSION.crate" "$target_src"
+          rm -rf "$CARGO_TARGET_DIR/package/cargo-anneal-$VERSION.crate" "$target_src"
           if [ "$already_published" = "false" ]; then
             publish_src="$RUNNER_TEMP/publish-src"
             rm -rf "$publish_src"
@@ -790,19 +773,12 @@ jobs:
               cd "$publish_src"
               publish_target="$RUNNER_TEMP/publish-target"
               rm -rf "$publish_target"
-              trap 'rm -rf "$publish_src/trusted/anneal-lean-host/packaged" "$publish_target"' ERR
+              trap 'rm -rf "$publish_src/trusted/cargo-anneal/packaged" "$publish_target"' ERR
               CARGO_TARGET_DIR="$publish_target" cargo run --locked -p cargo-anneal --example regenerate_bundle -- --root . --stage-package
               staged_status="$(git status --porcelain --untracked-files=all | LC_ALL=C sort)"
-              expected_status="$(printf ' M Cargo.lock\n M trusted/anneal-lean-host/Cargo.toml\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/anneal-lean-host/packaged/bundled_resources.rs\n?? trusted/anneal-lean-host/packaged/bundled_theory.json')"
+              expected_status="$(printf ' M Cargo.lock\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/cargo-anneal/packaged/bundled_resources.rs\n?? trusted/cargo-anneal/packaged/bundled_theory.json')"
               test "$staged_status" = "$expected_status"
-              CARGO_TARGET_DIR="$publish_target" cargo package --locked --no-verify --allow-dirty -p anneal-lean-host -p cargo-anneal
-              python3 -I -B "$GITHUB_WORKSPACE/ci/alpha_release.py" verify-crate \
-                --crate "$publish_target/package/anneal-lean-host-$VERSION.crate" \
-                --crate-name anneal-lean-host \
-                --repo-slug "$GITHUB_REPOSITORY" \
-                --version "$VERSION" \
-                --commit "$COMMIT" \
-                > /dev/null
+              CARGO_TARGET_DIR="$publish_target" cargo package --locked --no-verify --allow-dirty -p cargo-anneal
               python3 -I -B "$GITHUB_WORKSPACE/ci/alpha_release.py" verify-crate \
                 --crate "$publish_target/package/cargo-anneal-$VERSION.crate" \
                 --repo-slug "$GITHUB_REPOSITORY" \
@@ -835,11 +811,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/publish-src"
-          trap 'rm -rf "$RUNNER_TEMP/publish-src/trusted/anneal-lean-host/packaged"' EXIT
+          trap 'rm -rf "$RUNNER_TEMP/publish-src/trusted/cargo-anneal/packaged"' EXIT
           staged_status="$(git status --porcelain --untracked-files=all | LC_ALL=C sort)"
-          expected_status="$(printf ' M Cargo.lock\n M trusted/anneal-lean-host/Cargo.toml\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/anneal-lean-host/packaged/bundled_resources.rs\n?? trusted/anneal-lean-host/packaged/bundled_theory.json')"
+          expected_status="$(printf ' M Cargo.lock\n M trusted/cargo-anneal/Cargo.toml\n?? trusted/cargo-anneal/packaged/bundled_resources.rs\n?? trusted/cargo-anneal/packaged/bundled_theory.json')"
           test "$staged_status" = "$expected_status"
-          cargo publish --locked --no-verify --allow-dirty -p anneal-lean-host --registry crates-io
           cargo publish --locked --no-verify --allow-dirty -p cargo-anneal --registry crates-io
 
       - name: Verify published crate parity and crates.io checksum

@@ -2190,7 +2190,8 @@ theorem evalStep_sim_core (exact : Bool) (p : Program) (s : State) (m : Machine)
               dsimp only [translateBlock]
               rw [listGet?_map, hstList]; rfl
             cases stmt with
-            | placeMention _ | unsupported => cases hstmtAdm
+            | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+            | unsupported => cases hstmtAdm
             | nop =>
               dsimp only [evalStatement]
               rw [hmrStepEq]
@@ -2958,7 +2959,8 @@ theorem fullStep_sim (exact : Bool) (p : Program) (s : State) (m : Machine)
                                     | mk _ _ =>
                                       injection hev with hse; subst hse
                                       dsimp only at hsF; injection hsF with hfe; subst hfe; exact ⟨rfl, rfl, rfl⟩
-                        | placeMention _ | unsupported => cases hev
+                        | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+                        | unsupported => cases hev
                       rw [hframeEq.1, hdef0, hbody0] at hbody; injection hbody with hbe; subst hbe
                       rw [hframeEq.2.1, hbb0] at hbb; injection hbb with hbbe; subst hbbe
                       rw [hframeEq.2.2]; exact hlt0

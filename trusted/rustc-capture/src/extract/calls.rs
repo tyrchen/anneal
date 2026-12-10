@@ -39,7 +39,7 @@ use super::generics::{
 use super::places::{local, place};
 use super::rvalues::{bin_op, operand};
 use super::types::ty;
-use super::{RawTerminator, Result};
+use super::{CalleeRef, RawTerminator, Result};
 
 pub(super) use self::box_clone::*;
 pub(super) use self::callees::*;
@@ -361,7 +361,7 @@ pub(super) fn terminator<'tcx>(
                 default_partial_eq_ne(tcx, typing_env, callee_did, generic_args)?
             {
                 RawTerminator::LocalCallNe {
-                    eq_callee,
+                    eq_callee: callee_ref(instances, eq_callee),
                     args,
                     dst: local(destination)?,
                     target: Some(target_bb.as_u32()),
@@ -372,7 +372,7 @@ pub(super) fn terminator<'tcx>(
             {
                 RawTerminator::LocalCallVia {
                     via: ir::CallVia::PartialOrd { greater, or_equal },
-                    callee,
+                    callee: callee_ref(instances, callee),
                     args,
                     dst: local(destination)?,
                     target: Some(target_bb.as_u32()),
@@ -387,7 +387,7 @@ pub(super) fn terminator<'tcx>(
                 };
                 RawTerminator::LocalCallVia {
                     via: ir::CallVia::RefPartialEq { negate },
-                    callee,
+                    callee: callee_ref(instances, callee),
                     args,
                     dst: local(destination)?,
                     target: Some(target_bb.as_u32()),
@@ -398,7 +398,7 @@ pub(super) fn terminator<'tcx>(
             {
                 RawTerminator::LocalCallVia {
                     via: ir::CallVia::BoxClone { pointee },
-                    callee,
+                    callee: callee_ref(instances, callee),
                     args,
                     dst: local(destination)?,
                     target: Some(target_bb.as_u32()),
@@ -576,17 +576,28 @@ pub(super) fn terminator<'tcx>(
     })
 }
 
+fn callee_ref<'tcx>(
+    instances: &mut Vec<ty::Instance<'tcx>>,
+    target: LocalCallTarget<'tcx>,
+) -> CalleeRef {
+    match target {
+        LocalCallTarget::Def(callee) => CalleeRef::Local(callee),
+        LocalCallTarget::Instance(instance) => {
+            CalleeRef::Instance(instance_slot(instances, instance))
+        }
+    }
+}
+
 /// Resolve a trait method call that dispatches to a crate-local impl item,
 /// such as `<Pair as PartialEq>::eq` for `a == b`, or return `None` when the
 /// call does not resolve to a different crate-local item.
 ///
 /// `Instance::try_resolve` "is used to find the precise code that will run
 /// for a trait method invocation, if known". The resolved item must satisfy
-/// the same restrictions as a direct intra-crate
-/// [`RawTerminator::LocalCall`] callee (a non-generic method; `#[track_caller]`
-/// is admitted because the callee body is itself captured and cannot observe
-/// `caller_location`), so its captured uninstantiated body is exactly the
-/// code the call executes.
+/// the same restrictions as a direct intra-crate callee (either an
+/// uninstantiated method or a concrete monomorphic instance of a generic
+/// impl method; `#[track_caller]` is admitted because the callee body is
+/// itself captured and cannot observe `caller_location`).
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/instance.rs#L471-L476
 pub(super) fn local_trait_impl_callee<'tcx>(
     tcx: TyCtxt<'tcx>,

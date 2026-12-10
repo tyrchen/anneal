@@ -12,7 +12,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "anneal-audit"
 version = "0.1.0"
 dependencies = [
- "anneal-lean-host",
+ "cargo-anneal",
  "clap",
  "serde",
  "serde_json",
@@ -26,8 +26,8 @@ name = "anneal-audit-tests"
 version = "0.1.0"
 dependencies = [
  "anneal-audit",
- "anneal-lean-host",
  "anneal-testkit",
+ "cargo-anneal",
  "serde",
  "serde_json",
  "tempfile",
@@ -64,19 +64,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
-]
-
-[[package]]
-name = "anneal-lean-host"
-version = "0.0.0-dev"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "walkdir",
 ]
 
 [[package]]
@@ -206,7 +193,6 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 name = "cargo-anneal"
 version = "0.0.0-dev"
 dependencies = [
- "anneal-lean-host",
  "clap",
  "exocrate",
  "libc",
@@ -214,9 +200,11 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
  "tar",
  "tempfile",
+ "thiserror",
  "walkdir",
  "zstd",
 ]

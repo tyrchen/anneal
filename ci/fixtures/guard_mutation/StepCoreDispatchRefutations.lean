@@ -628,4 +628,42 @@ theorem refute_step_v2_manually_drop_guards :
       .error .undefined :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Guard `tb_ptr_arith_preserves_tag`: pure provenance-preserving pointer
+arithmetic (`ptrOffset`, `ptrByteAdd`, etc.) preserves the input pointer's
+Tree Borrows provenance tag in `execCoreCallTb`. -/
+theorem refute_tb_ptr_arith_preserves_tag :
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        tbTwoAllocState (.ptrByteAdd .mut (.int .i8 false))
+        [(.rawPtr .mut (.int .i8 false), .ptr ⟨some 1, 0, .isize⟩),
+         (.int .isize false, .scalar ⟨.isize, false, BitVec.ofNat 128 1⟩)]
+        [.ptrTag (some 1), .none] (.rawPtr .mut (.int .i8 false)) with
+     | (.ok (.ptr p) _, .ptrTag (some 1), _) => Nat.beq p.offsetBytes.toNat 1
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        tbTwoAllocState (.ptrOffset .mut (.int .i8 false))
+        [(.rawPtr .mut (.int .i8 false), .ptr ⟨some 1, 0, .isize⟩),
+         (.int .isize true, .scalar ⟨.isize, true, BitVec.ofNat 128 1⟩)]
+        [.ptrTag (some 1), .none] (.rawPtr .mut (.int .i8 false)) with
+     | (.ok (.ptr p) _, .ptrTag (some 1), _) => Nat.beq p.offsetBytes.toNat 1
+     | _ => false) = true :=
+  ⟨rfl, rfl⟩
+
+/-- Guards `step_v2_core_call_simd_splat_arg_ty`,
+`step_v2_core_call_simd_from_array_len`, and
+`step_v2_core_call_simd_to_array_dst`: each portable SIMD `CoreCallOp` fails
+closed with `.error .unsupported` on lane type, array length, or destination
+type mismatches. -/
+theorem refute_step_v2_simd_core_call_guards :
+    let u32Ty : MirTy := .int .i32 false
+    let i32Ty : MirTy := .int .i32 true
+    let simdTy : MirTy := .simd (.int .i32 false) 4 4
+    let v7 : Val := .scalar ⟨.i32, false, BitVec.ofNat 128 7⟩
+    let v4 : Val := .array [v7, v7, v7, v7]
+    execCoreCallOp MemoryState.empty (.simdSplat simdTy)
+      [(i32Ty, v7)] simdTy = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.simdFromArray simdTy)
+      [(.array u32Ty 3, v4)] simdTy = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.simdToArray simdTy)
+      [(simdTy, v4)] (.array u32Ty 3) = .error .unsupported :=
+  ⟨rfl, rfl, rfl⟩
 end GuardMutation

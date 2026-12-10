@@ -365,7 +365,7 @@ pub fn verify_prelude_live() -> Result<String, String> {
     if prelude_has_forbidden_code_token(ANNEAL_PRELUDE_LEAN) {
         return Err("AnnealPrelude.lean contains forbidden `sorry` or `axiom`".to_owned());
     }
-    let lean_bin = anneal_lean_host::default_lean_path();
+    let lean_bin = crate::default_lean_path();
     if !lean_bin.exists() {
         return Err(format!(
             "Anneal Lean 4 toolchain not found at {}; run `cargo anneal setup` first",
@@ -492,7 +492,7 @@ mod tests {
             );
         }
         // If the pinned Lean 4 toolchain is installed on this host, run real kernel check!
-        if anneal_lean_host::default_lean_path().exists() {
+        if crate::default_lean_path().exists() {
             let msg = verify_prelude_live().expect("AnnealPrelude.lean must pass Lean 4 kernel");
             assert!(msg.contains("[VERIFIED]"));
         }

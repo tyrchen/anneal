@@ -14,7 +14,7 @@ use anneal_audit::ModuleArtifacts;
 
 use super::*;
 
-pub(super) fn check_is_module_expectations(mod_f: &Fixture, checker: &mut anneal_lean_host::Checker) {
+pub(super) fn check_is_module_expectations(mod_f: &Fixture, checker: &mut cargo_anneal::Checker) {
     // 6. Forged `isModule = false` `.olean` when `"isModule": true` is expected
     //    fails pre-import `"target-audit"` with
     //    `"non-module artifact mismatch"`.
@@ -32,7 +32,7 @@ pub(super) fn check_is_module_expectations(mod_f: &Fixture, checker: &mut anneal
     fs::write(&nonmod_spec_path, nonmod_spec_src).unwrap();
     let hdr_json =
         forged_checker.inspect_headers(&[("Spec".into(), nonmod_spec_path.clone())]).unwrap();
-    let hdrs: anneal_lean_host::PreflightResult = serde_json::from_value(hdr_json).unwrap();
+    let hdrs: cargo_anneal::PreflightResult = serde_json::from_value(hdr_json).unwrap();
     forged_checker
         .compile_lean_module(
             "Spec",
@@ -137,7 +137,7 @@ fn pre_import_olean_header_layout_and_companion_part_checks() {
     let modes: BTreeMap<String, bool> =
         f.request.modules.iter().map(|m| (m.module.clone(), true)).collect();
 
-    let assert_mod_err = |c: &mut anneal_lean_host::Checker,
+    let assert_mod_err = |c: &mut cargo_anneal::Checker,
                           tgt: &str,
                           arts: ModuleArtifacts,
                           m: &BTreeMap<String, bool>,
@@ -348,7 +348,7 @@ fn pre_import_olean_header_layout_and_companion_part_checks() {
         "prelude\nimport Model\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n";
     fs::write(&nm_src, nm_body).unwrap();
     let hdr_json = checker.inspect_headers(&[("Spec".into(), nm_src.clone())]).unwrap();
-    let hdrs: anneal_lean_host::PreflightResult = serde_json::from_value(hdr_json).unwrap();
+    let hdrs: cargo_anneal::PreflightResult = serde_json::from_value(hdr_json).unwrap();
     let imps = hdrs.headers[0].imports.clone();
     checker.compile_lean_module("Spec", &nm_src, imps, false, "lib", false, true).unwrap();
     let nm_olean = stage.join("lib/Spec.olean").to_string_lossy().into_owned();

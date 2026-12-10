@@ -83,7 +83,7 @@ fn rejects_authored_export_init_and_builtin_init_metadata() {
     assert_eq!(report["replay"], true);
     assert_eq!(report["exactType"], true);
 
-    let recompile_and_inspect = |chk: &mut anneal_lean_host::Checker,
+    let recompile_and_inspect = |chk: &mut cargo_anneal::Checker,
                                  f: &mut Fixture,
                                  role: TargetRole,
                                  mod_name: &str,
@@ -99,7 +99,7 @@ fn rejects_authored_export_init_and_builtin_init_metadata() {
         }
         fs::copy(&m.source, &staged_src).unwrap();
         let hdr_json = chk.inspect_headers(&[(mod_name.to_string(), staged_src.clone())]).unwrap();
-        let hdrs: anneal_lean_host::PreflightResult = serde_json::from_value(hdr_json).unwrap();
+        let hdrs: cargo_anneal::PreflightResult = serde_json::from_value(hdr_json).unwrap();
         let header = hdrs.headers.into_iter().next().unwrap();
         let dest_olean = chk.stage().join("lib").join(format!("{mod_name}.olean"));
         if dest_olean.exists() {

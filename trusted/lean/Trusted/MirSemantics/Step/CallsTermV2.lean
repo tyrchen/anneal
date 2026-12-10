@@ -214,13 +214,13 @@ noncomputable def dropDerefPlaceV2 (mem : MemoryState) (pt : MirTy)
           .error .undefined
         else
           let leaf : MemPlace := ⟨aid, pv.offsetBytes.toNat + subOff⟩
-          match loadIndirectV2 mem leafTy leaf with
+          match loadPlaceLeafAtV2 mem pt rest leafTy leaf with
           | .error k => .error k
           | .ok none => .error .unsupported
           | .ok (some v) =>
             match dropGlueV2 mem leafTy v with
             | .error k => .error k
-            | .ok mem1 => deinitIndirectV2 mem1 leafTy leaf
+            | .ok mem1 => deinitPlaceLeafAtV2 mem1 pt rest leafTy leaf
 
 /-- The `Drop` of a projected place `l.rest` rooted at the local `l`, with no
 dereference: the drop half of an assignment into a field or element of a
@@ -260,7 +260,8 @@ noncomputable def dropLocalPlaceV2 (bodyLocals : List MirTy)
           if !isSupportedV2LocalTy leafTy || !tyNeedsDropV2 leafTy then
             .error .unsupported
           else
-            match loadIndirectV2 mem1 leafTy ⟨mp.allocId, off⟩ with
+            match loadPlaceLeafAtV2 mem1 lt resolved leafTy
+                ⟨mp.allocId, off⟩ with
             | .error k => .error k
             | .ok none => .error .unsupported
             | .ok (some v) =>

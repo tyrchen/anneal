@@ -9,6 +9,10 @@
 //! Tampered or spoofed files in `.anneal` and proof `.olean` directories,
 //! and the retained-artifact digests that show verification ignores them.
 
+use std::path::PathBuf;
+
+use anneal_testkit::StagedWorkspace;
+
 use super::*;
 
 fn copy_compiled_module_artifacts(src_dir: &Path, dst_dir: &Path, stems: &[&str]) -> Vec<String> {
@@ -77,19 +81,30 @@ fn retained_capture_sha256(artifacts_dir: &Path) -> String {
     req["bindings"]["captureSha256"].as_str().unwrap().to_owned()
 }
 
-#[test]
-fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean() {
-    let staged = new_workspace("anneal-spoof-").stage().unwrap();
+const MODULE_STEMS: [&str; 4] = ["Captured", "Spec", "Expected", "Proof"];
+
+struct SpoofBaseline {
+    good_rs: Vec<u8>,
+    spec_lean: Vec<u8>,
+    proof_lean: Vec<u8>,
+    lean_base: PathBuf,
+    good_cap_sha: String,
+    good_capture_json: Vec<u8>,
+    good_captured_lean: Vec<u8>,
+    good_expected_lean: Vec<u8>,
+    good_mod_sha: String,
+    good_fingerprint: Value,
+    good_lean_lib: PathBuf,
+}
+
+fn run_good_baseline(staged: &StagedWorkspace) -> SpoofBaseline {
     let work = staged.work_dir();
     let good_dir = corpus_path("scalar_specs/annotated_id");
-    let bad_dir = corpus_path("scalar_specs/wrong_id_returns_zero");
 
     let good_rs = fs::read(good_dir.join("lib.rs")).unwrap();
     let spec_lean = fs::read(good_dir.join("Spec.lean")).unwrap();
     let proof_lean = fs::read(good_dir.join("Proof.lean")).unwrap();
-    let bad_rs = fs::read(bad_dir.join("lib.rs")).unwrap();
 
-    // 1. Unspoofed verifying baseline.
     let rust_base = work.join("rust-base");
     let lean_base = work.join("lean-base");
     fs::create_dir_all(&rust_base).unwrap();
@@ -97,11 +112,12 @@ fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean() {
     fs::write(rust_base.join("lib.rs"), &good_rs).unwrap();
     fs::write(lean_base.join("Spec.lean"), &spec_lean).unwrap();
     fs::write(lean_base.join("Proof.lean"), &proof_lean).unwrap();
+
     let base_req = subcrate_request_json(&rust_base, "lib.rs", "annotated_id", &lean_base);
     let base_req_path = write_json_file(&work.join("base-req.json"), &base_req);
     let base_art = work.join("art-good-baseline");
     let base_run = run_verify_strs(
-        &staged,
+        staged,
         &[
             "--request",
             base_req_path.to_str().unwrap(),
@@ -125,44 +141,37 @@ fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean() {
     let good_fingerprint = capture_json_semantic_fingerprint(&base_art);
     let good_lean_lib = base_art.join("lean-lib");
 
-    // 2. Unspoofed failing baseline establishes distinct capture digests.
-    let rust_bad_base = work.join("rust-bad-base");
-    fs::create_dir_all(&rust_bad_base).unwrap();
-    fs::write(rust_bad_base.join("lib.rs"), &bad_rs).unwrap();
-    let bad_base_req =
-        subcrate_request_json(&rust_bad_base, "lib.rs", "annotated_id", &lean_base);
-    let bad_base_req_path = write_json_file(&work.join("bad-base-req.json"), &bad_base_req);
-    let bad_base_art = work.join("art-bad-baseline");
-    let bad_base_run = run_verify_strs(
-        &staged,
-        &[
-            "--request",
-            bad_base_req_path.to_str().unwrap(),
-            "--artifacts",
-            bad_base_art.to_str().unwrap(),
-        ],
-    );
-    expect_failed(&bad_base_run, 1, "proof_failed", Some("audit"), "Proof.lean");
-    let bad_cap_sha = retained_capture_sha256(&bad_base_art);
-    let bad_mod_sha = retained_module_sha256(&bad_base_art, "Captured");
-    let bad_fingerprint = capture_json_semantic_fingerprint(&bad_base_art);
-    let bad_captured_lean = fs::read(bad_base_art.join("capture/Captured.lean")).unwrap();
-    assert_ne!(bad_cap_sha, good_cap_sha);
-    assert_ne!(bad_mod_sha, good_mod_sha);
-    assert_ne!(bad_fingerprint, good_fingerprint);
-    assert_ne!(bad_captured_lean, good_captured_lean);
+    SpoofBaseline {
+        good_rs,
+        spec_lean,
+        proof_lean,
+        lean_base,
+        good_cap_sha,
+        good_capture_json,
+        good_captured_lean,
+        good_expected_lean,
+        good_mod_sha,
+        good_fingerprint,
+        good_lean_lib,
+    }
+}
 
-    // 3. Direction (a): good crate with breaking spoofs and corrupt `.olean`s.
+#[test]
+fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean_breaking_spoofs() {
+    let staged = new_workspace("anneal-spoof-breaking-").stage().unwrap();
+    let work = staged.work_dir();
+    let base = run_good_baseline(&staged);
+
+    // Direction (a): good crate with breaking spoofs and corrupt `.olean`s.
     let rust_a = work.join("rust-good-spoofed");
     let lean_a = work.join("lean-good-spoofed");
     fs::create_dir_all(&rust_a).unwrap();
     fs::create_dir_all(&lean_a).unwrap();
-    fs::write(rust_a.join("lib.rs"), &good_rs).unwrap();
-    fs::write(lean_a.join("Spec.lean"), &spec_lean).unwrap();
-    fs::write(lean_a.join("Proof.lean"), &proof_lean).unwrap();
+    fs::write(rust_a.join("lib.rs"), &base.good_rs).unwrap();
+    fs::write(lean_a.join("Spec.lean"), &base.spec_lean).unwrap();
+    fs::write(lean_a.join("Proof.lean"), &base.proof_lean).unwrap();
 
-    let stems = ["Captured", "Spec", "Expected", "Proof"];
-    let copied_names = copy_compiled_module_artifacts(&good_lean_lib, &lean_a, &stems);
+    let copied_names = copy_compiled_module_artifacts(&base.good_lean_lib, &lean_a, &MODULE_STEMS);
     fs::create_dir_all(lean_a.join(".anneal")).unwrap();
     for name in &copied_names {
         fs::write(lean_a.join(name), b"corrupt olean bytes").unwrap();
@@ -195,33 +204,69 @@ fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean() {
     assert_ne!(ok_a.capture_sha256, sha256_hex(b"{not json"));
     assert_eq!(
         ok_a.audit["moduleIdentities"]["Captured"]["sourceSha256"].as_str(),
-        Some(good_mod_sha.as_str())
+        Some(base.good_mod_sha.as_str())
     );
-    assert_eq!(retained_module_sha256(&art_a, "Captured"), good_mod_sha);
-    assert_eq!(capture_json_semantic_fingerprint(&art_a), good_fingerprint);
-    assert_eq!(fs::read(art_a.join("capture/Captured.lean")).unwrap(), good_captured_lean);
+    assert_eq!(retained_module_sha256(&art_a, "Captured"), base.good_mod_sha);
+    assert_eq!(capture_json_semantic_fingerprint(&art_a), base.good_fingerprint);
+    assert_eq!(fs::read(art_a.join("capture/Captured.lean")).unwrap(), base.good_captured_lean);
+}
 
-    // 4. Direction (b): failing program with GENUINE enabling spoofs and
-    //    precompiled `.olean` artifacts copied from `base_art`.
+#[test]
+fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean_enabling_spoofs() {
+    let staged = new_workspace("anneal-spoof-enabling-").stage().unwrap();
+    let work = staged.work_dir();
+    let bad_rs =
+        fs::read(corpus_path("scalar_specs/wrong_id_returns_zero").join("lib.rs")).unwrap();
+    let base = run_good_baseline(&staged);
+
+    // Unspoofed failing baseline establishes distinct capture digests.
+    let rust_bad_base = work.join("rust-bad-base");
+    fs::create_dir_all(&rust_bad_base).unwrap();
+    fs::write(rust_bad_base.join("lib.rs"), &bad_rs).unwrap();
+    let bad_base_req =
+        subcrate_request_json(&rust_bad_base, "lib.rs", "annotated_id", &base.lean_base);
+    let bad_base_req_path = write_json_file(&work.join("bad-base-req.json"), &bad_base_req);
+    let bad_base_art = work.join("art-bad-baseline");
+    let bad_base_run = run_verify_strs(
+        &staged,
+        &[
+            "--request",
+            bad_base_req_path.to_str().unwrap(),
+            "--artifacts",
+            bad_base_art.to_str().unwrap(),
+        ],
+    );
+    expect_failed(&bad_base_run, 1, "proof_failed", Some("audit"), "Proof.lean");
+    let bad_cap_sha = retained_capture_sha256(&bad_base_art);
+    let bad_mod_sha = retained_module_sha256(&bad_base_art, "Captured");
+    let bad_fingerprint = capture_json_semantic_fingerprint(&bad_base_art);
+    let bad_captured_lean = fs::read(bad_base_art.join("capture/Captured.lean")).unwrap();
+    assert_ne!(bad_cap_sha, base.good_cap_sha);
+    assert_ne!(bad_mod_sha, base.good_mod_sha);
+    assert_ne!(bad_fingerprint, base.good_fingerprint);
+    assert_ne!(bad_captured_lean, base.good_captured_lean);
+
+    // Direction (b): failing program with GENUINE enabling spoofs and
+    // precompiled `.olean` artifacts copied from `base.good_lean_lib`.
     let rust_b = work.join("rust-bad-spoofed");
     let lean_b = work.join("lean-bad-spoofed");
     fs::create_dir_all(&rust_b).unwrap();
     fs::create_dir_all(&lean_b).unwrap();
     fs::write(rust_b.join("lib.rs"), &bad_rs).unwrap();
-    fs::write(lean_b.join("Spec.lean"), &spec_lean).unwrap();
-    fs::write(lean_b.join("Proof.lean"), &proof_lean).unwrap();
+    fs::write(lean_b.join("Spec.lean"), &base.spec_lean).unwrap();
+    fs::write(lean_b.join("Proof.lean"), &base.proof_lean).unwrap();
 
-    copy_compiled_module_artifacts(&good_lean_lib, &lean_b, &stems);
-    copy_compiled_module_artifacts(&good_lean_lib, &lean_b.join(".anneal"), &stems);
-    copy_compiled_module_artifacts(&good_lean_lib, &rust_b.join(".anneal"), &stems);
+    copy_compiled_module_artifacts(&base.good_lean_lib, &lean_b, &MODULE_STEMS);
+    copy_compiled_module_artifacts(&base.good_lean_lib, &lean_b.join(".anneal"), &MODULE_STEMS);
+    copy_compiled_module_artifacts(&base.good_lean_lib, &rust_b.join(".anneal"), &MODULE_STEMS);
     for dot_anneal in [lean_b.join(".anneal"), rust_b.join(".anneal")] {
-        fs::write(dot_anneal.join("Captured.lean"), &good_captured_lean).unwrap();
-        fs::write(dot_anneal.join("capture.json"), &good_capture_json).unwrap();
-        fs::write(dot_anneal.join("Spec.lean"), &spec_lean).unwrap();
-        fs::write(dot_anneal.join("Proof.lean"), &proof_lean).unwrap();
-        fs::write(dot_anneal.join("Expected.lean"), &good_expected_lean).unwrap();
+        fs::write(dot_anneal.join("Captured.lean"), &base.good_captured_lean).unwrap();
+        fs::write(dot_anneal.join("capture.json"), &base.good_capture_json).unwrap();
+        fs::write(dot_anneal.join("Spec.lean"), &base.spec_lean).unwrap();
+        fs::write(dot_anneal.join("Proof.lean"), &base.proof_lean).unwrap();
+        fs::write(dot_anneal.join("Expected.lean"), &base.good_expected_lean).unwrap();
     }
-    fs::write(rust_b.join(".anneal/lib.rs"), &good_rs).unwrap();
+    fs::write(rust_b.join(".anneal/lib.rs"), &base.good_rs).unwrap();
 
     let req_b = subcrate_request_json(&rust_b, "lib.rs", "annotated_id", &lean_b);
     let req_b_path = write_json_file(&work.join("req-b.json"), &req_b);
@@ -231,7 +276,7 @@ fn ignores_tampered_or_spoofed_files_in_dot_anneal_and_proof_olean() {
         &["--request", req_b_path.to_str().unwrap(), "--artifacts", art_b.to_str().unwrap()],
     );
     expect_failed(&run_b, 1, "proof_failed", Some("audit"), "Proof.lean");
-    assert_ne!(retained_capture_sha256(&art_b), good_cap_sha);
+    assert_ne!(retained_capture_sha256(&art_b), base.good_cap_sha);
     assert_eq!(retained_module_sha256(&art_b, "Captured"), bad_mod_sha);
     assert_eq!(capture_json_semantic_fingerprint(&art_b), bad_fingerprint);
     assert_eq!(fs::read(art_b.join("capture/Captured.lean")).unwrap(), bad_captured_lean);

@@ -500,15 +500,39 @@ noncomputable def isIntLikeTy : MirTy → Bool
 /- Profile v2 static local and pointee type admission and runtime value checks.
 -/
 
+/-- Return `true` when `MirTy.simd elem lanes alignLog2` has a valid packed
+fixed-width SIMD layout with zero trailing padding: `1 ≤ lanes ≤ 32768`
+(`rustc` `MAX_SIMD_LANES`), byte size below `2^61`
+(`TargetDataLayout::obj_size_bound`), alignment at least the lane's natural
+alignment and at most `2^29` (`rustc_abi::Align::MAX`), and byte size a
+multiple of alignment. -/
+noncomputable def simdAdmitted (elem : SimdElemTy)
+    (lanes alignLog2 : Nat) : Bool :=
+  let size := lanes * elem.byteSize
+  Nat.blt 0 lanes &&
+    Nat.ble lanes 32768 &&
+    Nat.blt size (Nat.pow 2 61) &&
+    Nat.ble elem.alignLog2 alignLog2 &&
+    Nat.ble alignLog2 29 &&
+    Nat.beq (Nat.mod size (Nat.pow 2 alignLog2)) 0
+
+/-- Validate a single SIMD lane value `v` against `elem : SimdElemTy`. -/
+noncomputable def checkSimdLaneVal : SimdElemTy → Val → Bool
+  | .int w s, .scalar sv => checkVal (.scalar sv) (.int w s)
+  | .float w, .scalar sv => checkVal (.scalar sv) (.int w.bitsWidth false)
+  | _, _ => false
+
 mutual
   /-- Return `true` when `ty` is a fixed-size data type (without nested
   references or raw pointers) whose memory layout and byte representation are
   modeled in Profile v2: Profile v1 scalar types other than overflow pairs,
-  admitted fieldless enums, fixed-size arrays, structs, and payload enums whose
-  fields/variants are all data types. (A struct or payload enum must also have a
-  valid layout, `layoutOfTyV2`, before any memory access at its type.) -/
+  admitted fieldless enums, admitted packed SIMD vectors, fixed-size arrays,
+  structs, and payload enums whose fields/variants are all data types. (A
+  struct or payload enum must also have a valid layout, `layoutOfTyV2`, before
+  any memory access at its type.) -/
   noncomputable def isSupportedV2DataTy : MirTy → Bool
     | .nonZero _ _ | .float _ => true
+    | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
     | .array elem _ => isSupportedV2DataTy elem
     | .struct_ _ fs => isSupportedV2DataTyList fs
     | .adtEnum _ vs => isSupportedV2DataTyList vs
@@ -609,6 +633,7 @@ layout comes from `rustc` (`Trusted.MirAst.StructLayout`), and
 noncomputable def isSizedNoRefV2Ty : MirTy → Bool
   | .bool | .int _ _ | .nonZero _ _ | .float _ | .char | .ordering | .unit
   | .never => true
+  | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
   | .enum ety => enumAdmitted ety
   | .option inner => isSizedNoRefV2Ty inner && isOptionPayloadSupportedV2 inner
   | .tuple _ | .array _ _ | .vec _ | .box _ | .ref _ _ | .rawPtr _ _ | .slice _
@@ -642,6 +667,7 @@ mutual
   noncomputable def isInhabitedV2Ty : MirTy → Bool
     | .bool | .int _ _ | .nonZero _ _ | .float _ | .char | .ordering | .unit
     | .dynMetadata _ => true
+    | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
     | .never | .slice _ | .str | .fmtFormatter | .dynTrait _ | .unsupported => false
     | .enum ety => enumAdmitted ety
     | .array elem n => Nat.beq n 0 || isInhabitedV2Ty elem
@@ -825,8 +851,8 @@ mutual
   /-- Return `true` when `ty` may be a field of a non-recursive `Freeze`
   struct carrying borrowed references or raw pointers
   (`isPtrOrRefStructTyV2`):
-  - 1-level shared/mutable thin or slice references (or shared `&str`),
-    excluding two-level `&&T` / `& &mut T` and `&*const T`;
+  - 1-level shared/mutable thin, slice, or `str` references (`&str`,
+    `&mut str`), excluding two-level `&&T` / `& &mut T` and `&*const T`;
   - 1-level `*const`/`*mut` raw pointers to `isSupportedV2PointeeTy`,
     sized-no-ref slices `[T]`, or `str`;
   - nested non-recursive `isPtrOrRefStructTyV2` structs (or fixed-size
@@ -835,7 +861,7 @@ mutual
     (`isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty`). -/
   noncomputable def isPtrOrRefStructFieldTyV2 : MirTy → Bool
     | .ref _ (.slice elemTy) => isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy
-    | .ref .shared .str => true
+    | .ref _ .str => true
     | .ref _ .fmtFormatter => false
     | .ref _ pointee => isNestedRefInnerPointeeV2 pointee
     | .rawPtr _ (.slice elemTy) => isSizedNoRefV2Ty elemTy
@@ -891,18 +917,18 @@ mutual
   reference or raw-pointer fields (`isPtrOrRefStructTyV2`), fixed-size arrays
   `[T; N]` of data types, owned-data types, or `isPtrOrRefStructTyV2` structs,
   tuples, supported `Option`, `Range`/`RangeTo`/`RangeFrom` over `usize`,
-  shared `&str`, flat non-nested pointers or references to ref-free sized,
-  fixed-array, or slice pointees, and bounded two-level shared `&&T`,
-  `& &mut T`, `&&[T]`, `& &mut [T]`, and `&&str` intra-body references whose
-  inner 1-level reference is itself an admitted local, as `<&T as PartialEq>`
-  temporaries, slice/byteorder loops, and match-guard bindings create).
-  Structs matching `isPtrOrRefStructTyV2` are admitted only as
-  locals, arguments, returns, fixed-array elements, and tuple elements — never
-  behind a reference or raw pointer, inside `Option`, or inside `Vec`/`Box` —
-  and any body (or struct) mixing references and raw pointers remains refused
-  by `bodyMixesRefsAndRawPtrsV2`. All other nested references/pointers (`&&&T`,
-  `&mut &T`, `&mut &mut T`, `& &mut str`, `&mut &[T]`, `&mut &str`,
-  `&&[&T]`, `*mut &T`, `&[&T]`, `[&T; N]`,
+  shared and mutable `&str`/`&mut str`, flat non-nested pointers or references
+  to ref-free sized, fixed-array, or slice pointees, and bounded two-level
+  shared `&&T`, `& &mut T`, `&&[T]`, `& &mut [T]`, `&&str`, and `& &mut str`
+  intra-body references whose inner 1-level reference is itself an admitted
+  local, as `<&T as PartialEq>` temporaries, slice/byteorder loops, and
+  match-guard bindings create). Structs matching `isPtrOrRefStructTyV2` are
+  admitted only as locals, arguments, returns, fixed-array elements, and tuple
+  elements — never behind a reference or raw pointer, inside `Option`, or
+  inside `Vec`/`Box` — and any body (or struct) mixing references and raw
+  pointers remains refused by `bodyMixesRefsAndRawPtrsV2`. All other nested
+  references/pointers (`&&&T`, `&mut &T`, `&mut &mut T`, `&mut &[T]`,
+  `&mut &str`, `&mut &mut str`, `&&[&T]`, `*mut &T`, `&[&T]`, `[&T; N]`,
   `Option<&&T>`, `&StructWithRef`, `&[StructWithRef]`) are rejected
   fail-closed, and `BodyStaticAdmittedV2` rejects all two-level references in
   function signatures so entry/return reference checks stay complete at
@@ -930,6 +956,7 @@ mutual
   noncomputable def isSupportedV2LocalTy : MirTy → Bool
     | .bool | .int _ _ | .nonZero _ _ | .float _ | .char | .ordering | .unit
     | .never => true
+    | .simd elem lanes alignLog2 => simdAdmitted elem lanes alignLog2
     | .enum ety => enumAdmitted ety
     | .array elem _ =>
       isSupportedV2DataTy elem || isOwnedDataTyV2 elem ||
@@ -939,8 +966,8 @@ mutual
     | .box (.slice elem) => isOwnedDataTyV2 elem
     | .box pt => isOwnedDataTyV2 pt
     | .ref _ (.slice elem) => isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
-    | .rawPtr _ (.slice elem) => isSizedNoRefV2Ty elem
-    | .ref .shared .str => true
+    | .rawPtr _ (.slice elem) => isSupportedV2PointeeTy elem
+    | .ref _ .str => true
     | .ref _ (.dynTrait _) => true
     | .rawPtr _ (.dynTrait _) => true
     | .dynMetadata _ => true
@@ -949,19 +976,20 @@ mutual
     | .ref _ (.box (.slice elem)) => isOwnedDataTyV2 elem
     | .ref _ (.box pt) => isOwnedDataTyV2 pt
     -- The outer shared reference points at a slot holding the inner one,
-    -- which must be an admitted 1-level reference (thin, slice, or shared
-    -- `&str`). A `& &mut T` or `& &mut [T]` is the view a match guard on
-    -- `&mut self` has of a mutable reference binding; capture admits only
-    -- reads through it and through the `&mut` reference copied out of it.
+    -- which must be an admitted 1-level reference (thin, slice, or `&str` /
+    -- `&mut str`). A `& &mut T`, `& &mut [T]`, or `& &mut str` is the view a
+    -- match guard on `&mut self` has of a mutable reference binding; capture
+    -- admits only reads through it and through the `&mut` reference copied
+    -- out of it.
     | .ref .shared (.ref _ (.slice elem)) =>
       isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
-    | .ref .shared (.ref .shared .str) => true
+    | .ref .shared (.ref _ .str) => true
     | .ref .shared (.ref _ pt) => isNestedRefInnerPointeeV2 pt
     | .ref _ pt => isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt
     -- A raw `*const str` / `*mut str` is a wide `(ptr, byte_len)` pointer
-    -- with no validity invariant on its target: unlike `&str`, neither
-    -- dereferenceability nor UTF-8 is required, so both mutabilities are
-    -- admitted. `&mut str` stays refused above.
+    -- with no validity invariant on its target: unlike `&str` / `&mut str`,
+    -- neither dereferenceability nor initialization is required, so both
+    -- mutabilities are admitted.
     | .rawPtr _ .str => true
     | .rawPtr _ pt => isSupportedV2PointeeTy pt
     | .rangeTo (.int .isize false) | .rangeFrom (.int .isize false) => true
@@ -1071,9 +1099,9 @@ mutual
     | .adtEnum _ vs => recTyWfListV2 scope vs
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p => recTyWfV2 scope p
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .unit | .never | .char
-    | .str | .fmtFormatter | .ordering | .enum _ | .dynTrait _ | .dynMetadata _
-    | .unsupported => true
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .unit | .never
+    | .char | .str | .fmtFormatter | .ordering | .enum _ | .dynTrait _
+    | .dynMetadata _ | .unsupported => true
 
   noncomputable def recTyWfListV2 (scope : Option Nat) : List MirTy → Bool
     | [] => true
@@ -1200,9 +1228,10 @@ mutual
     | .ref _ p, st | .rawPtr _ p, st | .slice p, st | .array p _, st
     | .vec p, st | .box p, st | .rangeTo p, st | .rangeFrom p, st
     | .range p, st | .option p, st => recAdmitWalkV2 scope p st
-    | .bool, st | .int _ _, st | .nonZero _ _, st | .float _, st | .unit, st
-    | .never, st | .char, st | .str, st | .fmtFormatter, st | .ordering, st | .enum _, st
-    | .dynTrait _, st | .dynMetadata _, st | .unsupported, st => some st
+    | .bool, st | .int _ _, st | .nonZero _ _, st | .float _, st
+    | .simd _ _ _, st | .unit, st | .never, st | .char, st | .str, st
+    | .fmtFormatter, st | .ordering, st | .enum _, st | .dynTrait _, st
+    | .dynMetadata _, st | .unsupported, st => some st
 
   noncomputable def recAdmitWalkListV2 (scope : Option Nat) :
       List MirTy → NatTrieV2 MirTy × NatTrieV2 Unit →
@@ -1280,7 +1309,7 @@ mutual
     | .slicePtr p _, .rawPtr _ (.slice _) => IntWidth.beq p.width .isize
     | .slicePtr p _, .rawPtr _ .str => IntWidth.beq p.width .isize
     | .slicePtr p _, .ref _ (.slice _) => IntWidth.beq p.width .isize
-    | .slicePtr p _, .ref .shared .str => IntWidth.beq p.width .isize
+    | .slicePtr p _, .ref _ .str => IntWidth.beq p.width .isize
     -- A `Vec`'s capacity is `alloc`'s `Cap`, `UsizeNoHighBit`, whose
     -- values are "usize is 0..=HALF_USIZE", that is, at most `isize::MAX`
     -- (`library/alloc/src/raw_vec/mod.rs:39`,
@@ -1299,6 +1328,9 @@ mutual
     | .rangeFrom _, .rangeFrom (.int .isize false) => true
     | .array vs, .array elem len =>
       Nat.beq vs.length len && checkValUniformV2 (fun v => checkValV2 v elem) vs
+    | .array vs, .simd elem lanes alignLog2 =>
+      simdAdmitted elem lanes alignLog2 && Nat.beq vs.length lanes &&
+        checkValUniformV2 (checkSimdLaneVal elem) vs
     | .range _ _, .range (.int .isize false) => true
     | .optionVal none, .option _ => true
     | .optionVal (some v), .option inner => checkValV2 v inner
@@ -1336,8 +1368,9 @@ mutual
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p => tyHasDynV2 p
     | .recAdt _ defn => tyHasDynV2 defn
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .unit | .never | .char | .str
-    | .fmtFormatter | .ordering | .enum _ | .recSelf _ | .unsupported => false
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .unit | .never
+    | .char | .str | .fmtFormatter | .ordering | .enum _ | .recSelf _
+    | .unsupported => false
 
   /-- Elementwise `tyHasDynV2`. -/
   noncomputable def tyListHasDynV2 : List MirTy → Bool

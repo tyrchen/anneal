@@ -438,6 +438,8 @@ def render_llms_txt(
         ),
         (f"- [Acknowledgments]({base}/acknowledgments/): External papers, "
          "tools, and libraries that shaped Anneal."),
+        (f"- [Blog]({base}/blog/): Technical notes and updates "
+         f"(Atom: `{base}/blog/atom.xml`, RSS: `{base}/blog/rss.xml`)."),
         f"- [Benchmarks]({base}/bench/): Verification performance dashboards.",
         (f"- [Full Concise User Bundle]({base}/llms-full.txt): Single-file "
          "Markdown bundle combining README, the `cargo-anneal` skill, and "

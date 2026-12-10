@@ -2176,21 +2176,27 @@ private noncomputable def nestedWideRefMem : MemoryState := {
 }
 
 /-- Guards `bytes_v2_ref_valid_nested_str_shared_only`,
-`bytes_v2_ref_valid_nested_str_slot_bounds`, and
-`bytes_v2_ref_valid_nested_str_inner`: `&&str` admits only a shared outer
-reference to a live 16-byte slot holding an in-bounds initialized `&str`. -/
+`bytes_v2_ref_valid_nested_str_slot_bounds`,
+`bytes_v2_ref_valid_nested_str_inner`, and
+`bytes_v2_ref_valid_nested_str_inner_mut`: `&&str` and `& &mut str` admit only
+a shared outer reference to a live 16-byte slot holding a valid inner `str`
+reference whose mutability matches the inner backing allocation. -/
 theorem refute_bytes_v2_ref_valid_nested_str :
     refValidInMem nestedWideRefMem .mut (.ref .shared .str)
         (.ptr ⟨some 4, 0, .isize⟩) = .error .unsupported ∧
-    refValidInMem nestedWideRefMem .shared (.ref .mut .str)
+    refValidInMem nestedWideRefMem .mut (.ref .mut .str)
         (.ptr ⟨some 3, 0, .isize⟩) = .error .unsupported ∧
     refValidInMem nestedWideRefMem .shared (.ref .shared .str)
         (.ptr ⟨some 6, 0, .isize⟩) = .error .undefined ∧
     refValidInMem nestedWideRefMem .shared (.ref .shared .str)
         (.ptr ⟨some 5, 0, .isize⟩) = .error .undefined ∧
+    refValidInMem nestedWideRefMem .shared (.ref .mut .str)
+        (.ptr ⟨some 4, 0, .isize⟩) = .error .undefined ∧
+    refValidInMem nestedWideRefMem .shared (.ref .mut .str)
+        (.ptr ⟨some 3, 0, .isize⟩) = .ok () ∧
     refValidInMem nestedWideRefMem .shared (.ref .shared .str)
         (.ptr ⟨some 4, 0, .isize⟩) = .ok () :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Guards `bytes_v2_ref_valid_nested_slice_shared_only`,
 `bytes_v2_ref_valid_nested_slice_slot_bounds`,
@@ -2407,4 +2413,54 @@ theorem refute_bytes_ref_valid_fmt_formatter :
       .ok () :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Guard `bytes_v2_ref_valid_mut_str_mut_alloc`: non-empty `&mut str` requires
+a mutable backing allocation, while `&str` accepts a shared allocation. -/
+theorem refute_bytes_v2_ref_valid_mut_str_mut_alloc :
+    refValidInMem nestedWideRefMem .mut .str
+        (.slicePtr ⟨some 2, 0, .isize⟩ 2) = .error .undefined ∧
+    refValidInMem nestedWideRefMem .mut .str
+        (.slicePtr ⟨some 1, 0, .isize⟩ 2) = .ok () ∧
+    refValidInMem nestedWideRefMem .shared .str
+        (.slicePtr ⟨some 2, 0, .isize⟩ 2) = .ok () :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Guard `bytes_adt_empty_decode_none`: `adtDecodeVariantV2` returns `.ok none`
+(faulting `.undefined` in callers) for `.empty`-encoded uninhabited enums. -/
+theorem refute_bytes_adt_empty_decode_none :
+    adtDecodeVariantV2 profileV2TargetEndian
+      ⟨76, 0, 4, .isize, true, [], 0, .i8, false, 0, 0, .empty⟩ [] =
+      .ok none :=
+  rfl
+
+/-- Guard `bytes_adt_uninhabited_variant_decode_none`: decoding an uninhabited
+variant carrying an oversized `FieldsShape::Union` payload (`B(u64, Empty)`
+inside a 4-byte `Direct` enum) returns `.ok none` (UB) rather than failing
+`.unsupported`, while inhabited variant `A(u8)` decodes normally. -/
+theorem refute_bytes_adt_uninhabited_variant_decode_none :
+    let ty : MirTy :=
+      .adtEnum ⟨77, 4, 1, .isize, true, [0, 1, 2], 0, .i8, false, 0, 2,
+          .direct⟩
+        [.struct_ ⟨771, 4, 1, [1]⟩ [.int .i8 false],
+         .struct_ ⟨772, 4, 1, [0, 0]⟩ [.int .i64 false, .never],
+         .struct_ ⟨773, 4, 1, [2]⟩ [.int .i16 false]]
+    decodeValV2 profileV2TargetEndian ty
+      [.init 1 none, .init 0 none, .init 0 none, .init 0 none] =
+      .ok none ∧
+    decodeValV2 profileV2TargetEndian ty
+      [.init 0 none, .init 7 none, .init 0 none, .init 0 none] =
+      .ok (some (.adtVal 0 (.tuple [.scalar ⟨.i8, false, BitVec.ofNat 128 7⟩]))) :=
+  ⟨rfl, rfl⟩
+
+/-- Guards `bytes_decode_simd_admitted_guard` and
+`bytes_encode_simd_lane_check`: `decodeValV2` rejects non-admitted SIMD
+descriptors (`size = 12` not divisible by `align = 16`) and `encodeSimdLaneV2`
+rejects signedness-mismatched integer lanes. -/
+theorem refute_bytes_simd_guards :
+    let badSimdTy : MirTy := .simd (.int .i32 false) 3 4
+    let bytes12 : List AllocByte := List.replicate 12 (AllocByte.init 0 none)
+    let signedLane : Val := .scalar ⟨.i32, true, BitVec.ofNat 128 1⟩
+    decodeValV2 .little badSimdTy bytes12 = .error .unsupported ∧
+    encodeSimdLaneV2 .little (.int .i32 false) signedLane =
+      .error .unsupported :=
+  ⟨rfl, rfl⟩
 end GuardMutation

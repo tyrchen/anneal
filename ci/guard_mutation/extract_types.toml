@@ -98,3 +98,48 @@ pub fn selected(x: (u8, Empty)) -> u8 {
 }
 """
 expected_baseline_diagnostic = "uninhabited tuples are unsupported"
+
+[[guards]]
+guard_id = "extract_overaligned_enum_reject_drop"
+target_file = "trusted/rustc-capture/src/extract/types.rs"
+mode = "capture"
+description = "adt_enum_ty refuses overaligned enums implementing Drop"
+anchor = """
+pub(super) fn adt_enum_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    id: u32,
+    local: bool,
+    visiting: &mut Vec<RecVisit>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if adt.has_dtor(tcx) {
+        return Err(format!("enums with a Drop impl are unsupported: {t:?}"));
+    }"""
+replacement = """
+pub(super) fn adt_enum_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    id: u32,
+    local: bool,
+    visiting: &mut Vec<RecVisit>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if false && adt.has_dtor(tcx) {
+        return Err(format!("enums with a Drop impl are unsupported: {t:?}"));
+    }"""
+negative_source = """
+#[repr(u8, align(4))]
+pub enum DropOver { A = 0, B = 1 }
+impl Drop for DropOver {
+    fn drop(&mut self) {}
+}
+pub fn selected(x: DropOver) -> u8 {
+    match x { DropOver::A => 0, DropOver::B => 1 }
+}
+"""
+expected_baseline_diagnostic = "enums with a Drop impl are unsupported"

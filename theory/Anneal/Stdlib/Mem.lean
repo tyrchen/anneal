@@ -253,6 +253,19 @@ private theorem layoutOfPtrOrRangeV2_aligned {ty : MirTy} {lay : LayoutData}
     unfold layoutOfPtrOrRangeV2 at h
     injection h with hEq; subst hEq
     cases w <;> (unfold FloatWidth.bitsWidth intLayout specAlignOf; rfl)
+  | simd elem lanes alignLog2 =>
+    unfold layoutOfPtrOrRangeV2 at h
+    dsimp only at h
+    cases hAdm : simdAdmitted elem lanes alignLog2 with
+    | false => rw [hAdm] at h; cases h
+    | true =>
+      rw [hAdm] at h
+      injection h with hEq; subst hEq
+      unfold simdAdmitted at hAdm
+      unfold specAlignOf
+      dsimp only at hAdm
+      dsimp only
+      exact (nat_beq_iff _ 0).mp (bool_and_right hAdm)
   | dynMetadata _ =>
     unfold layoutOfPtrOrRangeV2 at h
     injection h with hEq; subst hEq; unfold specAlignOf; rfl

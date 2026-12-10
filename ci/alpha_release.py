@@ -37,7 +37,6 @@ import zlib
 
 REPO = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("trusted/cargo-anneal/Cargo.toml")
-HOST_MANIFEST_REL = Path("trusted/anneal-lean-host/Cargo.toml")
 LOCK_REL = Path("Cargo.lock")
 NON_STABLE_CHECK_REL = Path("ci/check_non_stable_version.sh")
 
@@ -45,7 +44,6 @@ ASSET_NAME = "anneal-toolchain-linux-x86_64.tar.zst"
 DEV_VERSION = "0.0.0-dev"
 UNPINNED = "0" * 64
 LOCK_ENTRY_PREFIX = '[[package]]\nname = "cargo-anneal"\nversion = '
-HOST_LOCK_ENTRY_PREFIX = '[[package]]\nname = "anneal-lean-host"\nversion = '
 
 CRATES_API_URL = "https://crates.io/api/v1/crates/cargo-anneal"
 STATIC_CRATES_PREFIX = "https://static.crates.io/crates/cargo-anneal"
@@ -223,40 +221,15 @@ def _canonical_json_sha256(obj: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _normalize_dep_table(
-    table: object,
-    *,
-    strip_companion_host_path: bool = False,
-    expected_version: str | None = None,
-) -> dict[str, object]:
+def _normalize_dep_table(table: object) -> dict[str, object]:
     if table is None:
         return {}
     if not isinstance(table, dict):
         raise ValueError("dependency table must be a TOML table")
-    out: dict[str, object] = {}
-    for name, spec in table.items():
-        if isinstance(spec, str):
-            out[name] = {"version": spec}
-        elif isinstance(spec, dict):
-            norm = dict(spec)
-            if (
-                strip_companion_host_path
-                and name == "anneal-lean-host"
-                and norm.get("path") == "../anneal-lean-host"
-            ):
-                if (
-                    expected_version is not None
-                    and norm.get("version") != f"={expected_version}"
-                ):
-                    raise ValueError(
-                        "anneal-lean-host dependency version must be pinned to "
-                        f"={expected_version}, got {norm.get('version')!r}"
-                    )
-                norm.pop("path")
-            out[name] = norm
-        else:
-            out[name] = spec
-    return out
+    return {
+        name: ({"version": spec} if isinstance(spec, str) else spec)
+        for name, spec in table.items()
+    }
 
 
 def _canonicalize_manifest(
@@ -266,7 +239,6 @@ def _canonicalize_manifest(
     version: str,
     files: dict[str, tuple[int, bytes]],
     is_generated: bool,
-    crate_name: str = "cargo-anneal",
 ) -> dict[str, object]:
     """Project `Cargo.toml.orig` or Cargo-generated `Cargo.toml` to one normal
     form so any unapproved field or target drift fails closed."""
@@ -280,7 +252,7 @@ def _canonicalize_manifest(
     if not isinstance(raw_pkg, dict):
         raise ValueError(f"{label} missing [package] table")
     pkg = dict(raw_pkg)
-    if pkg.get("name") != crate_name or pkg.get("version") != version:
+    if pkg.get("name") != "cargo-anneal" or pkg.get("version") != version:
         raise ValueError(f"{label} package name or version mismatch")
     if pkg.get("links") is not None:
         raise ValueError(f"{label} must not configure package.links")
@@ -324,17 +296,15 @@ def _canonicalize_manifest(
         ):
             pkg["readme"] = "README.md"
 
-    default_lib_name = crate_name.replace("-", "_")
-    if crate_name == "cargo-anneal":
-        exo = pkg.get("metadata", {}).get("exocrate") if isinstance(
-            pkg.get("metadata"), dict
-        ) else None
-        if (
-            not isinstance(exo, list)
-            or len(exo) != 1
-            or not isinstance(exo[0], dict)
-        ):
-            raise ValueError(f"{label} invalid [[package.metadata.exocrate]]")
+    exo = pkg.get("metadata", {}).get("exocrate") if isinstance(
+        pkg.get("metadata"), dict
+    ) else None
+    if (
+        not isinstance(exo, list)
+        or len(exo) != 1
+        or not isinstance(exo[0], dict)
+    ):
+        raise ValueError(f"{label} invalid [[package.metadata.exocrate]]")
 
     if "lib" in ast:
         raw_lib = ast["lib"]
@@ -344,36 +314,30 @@ def _canonicalize_manifest(
             raise ValueError(f"{label} must not declare a proc-macro target")
         lib_norm: dict[str, object] | None = {
             **raw_lib,
-            "name": raw_lib.get("name", default_lib_name),
+            "name": raw_lib.get("name", "cargo_anneal"),
             "path": raw_lib.get("path", "src/lib.rs"),
         }
     elif "src/lib.rs" in files:
-        lib_norm = {"name": default_lib_name, "path": "src/lib.rs"}
+        lib_norm = {"name": "cargo_anneal", "path": "src/lib.rs"}
     else:
         lib_norm = None
 
     raw_bins = ast.get("bin")
-    if crate_name == "cargo-anneal":
-        if (
-            not isinstance(raw_bins, list)
-            or len(raw_bins) != 1
-            or not isinstance(raw_bins[0], dict)
-            or raw_bins[0].get("name") != "cargo-anneal"
-        ):
-            raise ValueError(f"{label} must declare only the cargo-anneal bin")
-        bin_entry = {
-            **raw_bins[0],
-            "path": raw_bins[0].get("path", "src/main.rs"),
-        }
-        if bin_entry["path"] not in files:
-            raise ValueError(
-                f"{label} bin path {bin_entry['path']!r} missing from .crate"
-            )
-        bins_norm: list[dict[str, object]] = [bin_entry]
-    else:
-        if raw_bins not in (None, []):
-            raise ValueError(f"{label} must not declare [[bin]] targets")
-        bins_norm = []
+    if (
+        not isinstance(raw_bins, list)
+        or len(raw_bins) != 1
+        or not isinstance(raw_bins[0], dict)
+        or raw_bins[0].get("name") != "cargo-anneal"
+    ):
+        raise ValueError(f"{label} must declare only the cargo-anneal bin")
+    bin_entry = {
+        **raw_bins[0],
+        "path": raw_bins[0].get("path", "src/main.rs"),
+    }
+    if bin_entry["path"] not in files:
+        raise ValueError(
+            f"{label} bin path {bin_entry['path']!r} missing from .crate"
+        )
 
     examples_norm: list[dict[str, object]] = []
     if "example" in ast:
@@ -418,18 +382,12 @@ def _canonicalize_manifest(
     return {
         "package": pkg,
         "lib": lib_norm,
-        "bin": bins_norm,
+        "bin": [bin_entry],
         "example": examples_norm,
         "test": ast.get("test", []),
         "bench": ast.get("bench", []),
         "features": ast.get("features", {}),
-        "dependencies": _normalize_dep_table(
-            ast.get("dependencies"),
-            strip_companion_host_path=(
-                crate_name == "cargo-anneal" and not is_generated
-            ),
-            expected_version=version,
-        ),
+        "dependencies": _normalize_dep_table(ast.get("dependencies")),
         "dev-dependencies": _normalize_dep_table(ast.get("dev-dependencies")),
         "build-dependencies": _normalize_dep_table(
             ast.get("build-dependencies")
@@ -467,11 +425,8 @@ def inspect_crate_archive(
     expected_commit: str | None = None,
     expected_sha256: str | None = None,
     repo_slug: str = DEFAULT_REPO_SLUG,
-    crate_name: str = "cargo-anneal",
 ) -> CrateInspection:
-    """Validate a `cargo-anneal` or `anneal-lean-host` `.crate` archive in memory."""
-    if crate_name not in ("cargo-anneal", "anneal-lean-host"):
-        raise ValueError(f"unsupported crate_name: {crate_name!r}")
+    """Validate a `cargo-anneal-<version>.crate` archive purely in memory."""
     parse_anneal_prerelease_version(version)
     safe_slug = validate_repo_slug(repo_slug)
     if expected_commit is not None:
@@ -481,12 +436,7 @@ def inspect_crate_archive(
     if len(raw_bytes) > MAX_COMPRESSED_CRATE_BYTES:
         raise ValueError("compressed .crate exceeds 16 MiB limit")
 
-    prefix = f"{crate_name}-{version}/"
-    expected_path_in_vcs = (
-        "trusted/cargo-anneal"
-        if crate_name == "cargo-anneal"
-        else "trusted/anneal-lean-host"
-    )
+    prefix = f"cargo-anneal-{version}/"
     seen: set[str] = set()
     files: dict[str, tuple[int, bytes]] = {}
     member_count = 0
@@ -582,19 +532,16 @@ def inspect_crate_archive(
     except (OSError, EOFError, zlib.error, tarfile.TarError) as err:
         raise ValueError(f"corrupt .crate archive: {err}") from err
 
-    base_required = (
-        ("Cargo.toml", "Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json")
-        if crate_name == "cargo-anneal"
-        else (
-            "Cargo.toml",
-            "Cargo.toml.orig",
-            ".cargo_vcs_info.json",
-            "build.rs",
-            "packaged/bundled_resources.rs",
-            "packaged/bundled_theory.json",
-        )
+    required_members = (
+        "Cargo.toml",
+        "Cargo.toml.orig",
+        "Cargo.lock",
+        ".cargo_vcs_info.json",
+        "build.rs",
+        "packaged/bundled_resources.rs",
+        "packaged/bundled_theory.json",
     )
-    for req in base_required:
+    for req in required_members:
         if req not in files:
             raise ValueError(f"missing required .crate member: {req}")
         if files[req][0] != 0:
@@ -606,7 +553,7 @@ def inspect_crate_archive(
         raise ValueError(f"invalid .cargo_vcs_info.json: {err}") from err
     if (
         not isinstance(vcs, dict)
-        or vcs.get("path_in_vcs") != expected_path_in_vcs
+        or vcs.get("path_in_vcs") != "trusted/cargo-anneal"
     ):
         raise ValueError("unexpected .cargo_vcs_info.json path_in_vcs")
     git_obj = vcs.get("git")
@@ -625,34 +572,9 @@ def inspect_crate_archive(
     try:
         orig_ast = tomllib.loads(files["Cargo.toml.orig"][1].decode("utf-8"))
         gen_ast = tomllib.loads(files["Cargo.toml"][1].decode("utf-8"))
-        lock_ast = (
-            tomllib.loads(files["Cargo.lock"][1].decode("utf-8"))
-            if "Cargo.lock" in files
-            else None
-        )
+        lock_ast = tomllib.loads(files["Cargo.lock"][1].decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
         raise ValueError(f"invalid TOML in .crate: {err}") from err
-
-    if crate_name == "cargo-anneal":
-        orig_deps = orig_ast.get("dependencies")
-        has_host_dep = (
-            isinstance(orig_deps, dict) and "anneal-lean-host" in orig_deps
-        )
-        if has_host_dep:
-            if "build.rs" in files:
-                raise ValueError(
-                    "unexpected build.rs in cargo-anneal .crate (moved to anneal-lean-host)"
-                )
-        else:
-            for req in (
-                "build.rs",
-                "packaged/bundled_resources.rs",
-                "packaged/bundled_theory.json",
-            ):
-                if req not in files:
-                    raise ValueError(f"missing required .crate member: {req}")
-                if files[req][0] != 0:
-                    raise ValueError(f"unexpected executable mode on {req}")
 
     canonical_orig = _canonicalize_manifest(
         orig_ast,
@@ -660,7 +582,6 @@ def inspect_crate_archive(
         version=version,
         files=files,
         is_generated=False,
-        crate_name=crate_name,
     )
     canonical_gen = _canonicalize_manifest(
         gen_ast,
@@ -668,53 +589,34 @@ def inspect_crate_archive(
         version=version,
         files=files,
         is_generated=True,
-        crate_name=crate_name,
     )
     if canonical_orig != canonical_gen:
         raise ValueError("Cargo.toml diverged from Cargo.toml.orig")
 
-    if crate_name == "cargo-anneal":
-        exo_entry = orig_ast["package"]["metadata"]["exocrate"][0]
-        sha256 = exo_entry.get("sha256", "")
-        tag, expected_url = toolchain_tag_and_url(
-            commit, sha256, repo_slug=safe_slug
+    exo_entry = orig_ast["package"]["metadata"]["exocrate"][0]
+    sha256 = exo_entry.get("sha256", "")
+    tag, expected_url = toolchain_tag_and_url(
+        commit, sha256, repo_slug=safe_slug
+    )
+    if exo_entry != {
+        "os": "linux",
+        "arch": "x86_64",
+        "sha256": sha256,
+        "url": expected_url,
+    }:
+        raise ValueError(f"unexpected exocrate entry: {exo_entry!r}")
+    if expected_sha256 is not None and sha256 != expected_sha256:
+        raise ValueError(
+            f".crate archive sha256 {sha256} != expected {expected_sha256}"
         )
-        if exo_entry != {
-            "os": "linux",
-            "arch": "x86_64",
-            "sha256": sha256,
-            "url": expected_url,
-        }:
-            raise ValueError(f"unexpected exocrate entry: {exo_entry!r}")
-        if expected_sha256 is not None and sha256 != expected_sha256:
-            raise ValueError(
-                f".crate archive sha256 {sha256} != expected {expected_sha256}"
-            )
 
-        assert lock_ast is not None
-        lock_pkgs = [
-            pkg
-            for pkg in lock_ast.get("package", [])
-            if isinstance(pkg, dict) and pkg.get("name") == "cargo-anneal"
-        ]
-        if len(lock_pkgs) != 1 or lock_pkgs[0].get("version") != version:
-            raise ValueError("packaged Cargo.lock cargo-anneal version mismatch")
-        if has_host_dep:
-            host_lock_pkgs = [
-                pkg
-                for pkg in lock_ast.get("package", [])
-                if isinstance(pkg, dict) and pkg.get("name") == "anneal-lean-host"
-            ]
-            if (
-                len(host_lock_pkgs) != 1
-                or host_lock_pkgs[0].get("version") != version
-            ):
-                raise ValueError(
-                    "packaged Cargo.lock anneal-lean-host version mismatch"
-                )
-    else:
-        sha256 = expected_sha256 or ""
-        tag = ""
+    lock_pkgs = [
+        pkg
+        for pkg in lock_ast.get("package", [])
+        if isinstance(pkg, dict) and pkg.get("name") == "cargo-anneal"
+    ]
+    if len(lock_pkgs) != 1 or lock_pkgs[0].get("version") != version:
+        raise ValueError("packaged Cargo.lock cargo-anneal version mismatch")
 
     # Hash structured JSON tuples over `Cargo.toml.orig` and `Cargo.lock` ASTs
     # alongside raw packaged file digests so `crate_source_sha256` is free of
@@ -727,7 +629,7 @@ def inspect_crate_archive(
             records.append(["Cargo.toml", "validated"])
         elif rel == ".cargo_vcs_info.json":
             records.append(
-                [".cargo_vcs_info.json", commit, expected_path_in_vcs]
+                [".cargo_vcs_info.json", commit, "trusted/cargo-anneal"]
             )
         elif rel == "Cargo.toml.orig":
             records.append(
@@ -1292,12 +1194,9 @@ def _replace_one(text: str, old: str, new: str) -> str:
 
 
 def _validate_unpinned_sentinel(
-    manifest_text: str,
-    lock_text: str,
-    host_manifest_text: str | None = None,
-) -> tuple[dict[str, object], dict[str, object], dict[str, object] | None]:
-    """Verify `Cargo.toml` (plus `anneal-lean-host/Cargo.toml` when present)
-    and `Cargo.lock` hold the unpinned dev sentinel."""
+    manifest_text: str, lock_text: str
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Verify `Cargo.toml` and `Cargo.lock` hold the unpinned dev sentinel."""
     try:
         before_manifest = tomllib.loads(manifest_text)
     except tomllib.TOMLDecodeError as err:
@@ -1336,43 +1235,6 @@ def _validate_unpinned_sentinel(
             "unpinned sentinel metadata"
         )
 
-    deps = before_manifest.get("dependencies")
-    has_host_dep = isinstance(deps, dict) and "anneal-lean-host" in deps
-    if has_host_dep:
-        host_dep = deps["anneal-lean-host"]
-        if (
-            not isinstance(host_dep, dict)
-            or host_dep.get("version") != f"={DEV_VERSION}"
-            or host_dep.get("path") != "../anneal-lean-host"
-            or manifest_text.count(f'version = "={DEV_VERSION}"') != 1
-        ):
-            raise ValueError(
-                f"{MANIFEST_REL} anneal-lean-host dependency does not hold "
-                f"exact ={DEV_VERSION} sentinel"
-            )
-        if host_manifest_text is None:
-            raise ValueError(
-                f"missing required companion manifest {HOST_MANIFEST_REL}"
-            )
-
-    before_host_manifest: dict[str, object] | None = None
-    if host_manifest_text is not None:
-        try:
-            before_host_manifest = tomllib.loads(host_manifest_text)
-        except tomllib.TOMLDecodeError as err:
-            raise ValueError(f"invalid {HOST_MANIFEST_REL} TOML: {err}") from err
-        host_pkg = before_host_manifest.get("package")
-        if (
-            not isinstance(host_pkg, dict)
-            or host_pkg.get("name") != "anneal-lean-host"
-            or host_pkg.get("version") != DEV_VERSION
-            or host_manifest_text.count(f'version = "{DEV_VERSION}"') != 1
-        ):
-            raise ValueError(
-                f"{HOST_MANIFEST_REL} does not hold the expected {DEV_VERSION} "
-                "unpinned sentinel metadata"
-            )
-
     raw_packages = before_lock.get("package", [])
     cargo_anneal_locks = (
         [
@@ -1392,27 +1254,7 @@ def _validate_unpinned_sentinel(
             f"{LOCK_REL} does not hold version = {DEV_VERSION!r} for "
             "cargo-anneal"
         )
-    if host_manifest_text is not None:
-        host_locks = (
-            [
-                entry
-                for entry in raw_packages
-                if isinstance(entry, dict)
-                and entry.get("name") == "anneal-lean-host"
-            ]
-            if isinstance(raw_packages, list)
-            else []
-        )
-        if (
-            len(host_locks) != 1
-            or host_locks[0].get("version") != DEV_VERSION
-            or lock_text.count(f'{HOST_LOCK_ENTRY_PREFIX}"{DEV_VERSION}"') != 1
-        ):
-            raise ValueError(
-                f"{LOCK_REL} does not hold version = {DEV_VERSION!r} for "
-                "anneal-lean-host"
-            )
-    return before_manifest, before_lock, before_host_manifest
+    return before_manifest, before_lock
 
 
 def _read_commit_regular_file_text(
@@ -1475,13 +1317,7 @@ def _verify_commit_sentinel(repo: Path, commit: str) -> None:
     """Reject target commits missing the unpinned `0.0.0-dev` sentinel."""
     manifest_text = _read_commit_regular_file_text(repo, commit, MANIFEST_REL)
     lock_text = _read_commit_regular_file_text(repo, commit, LOCK_REL)
-    try:
-        host_manifest_text: str | None = _read_commit_regular_file_text(
-            repo, commit, HOST_MANIFEST_REL
-        )
-    except ValueError:
-        host_manifest_text = None
-    _validate_unpinned_sentinel(manifest_text, lock_text, host_manifest_text)
+    _validate_unpinned_sentinel(manifest_text, lock_text)
 
 
 def stamp_manifests(
@@ -1506,29 +1342,17 @@ def stamp_manifests(
         raise ValueError("stamp requires a clean checkout before stamping")
 
     manifest_path = repo / MANIFEST_REL
-    host_manifest_path = repo / HOST_MANIFEST_REL
     lock_path = repo / LOCK_REL
     manifest_text = manifest_path.read_text(encoding="utf-8")
-    host_manifest_text = (
-        host_manifest_path.read_text(encoding="utf-8")
-        if host_manifest_path.is_file()
-        else None
-    )
     lock_text = lock_path.read_text(encoding="utf-8")
 
-    before_manifest, before_lock, before_host_manifest = (
-        _validate_unpinned_sentinel(manifest_text, lock_text, host_manifest_text)
+    before_manifest, before_lock = _validate_unpinned_sentinel(
+        manifest_text, lock_text
     )
 
     updated_manifest = _replace_one(
         manifest_text, f'version = "{DEV_VERSION}"', f'version = "{version}"'
     )
-    if before_host_manifest is not None:
-        updated_manifest = _replace_one(
-            updated_manifest,
-            f'version = "={DEV_VERSION}"',
-            f'version = "={version}"',
-        )
     updated_manifest = _replace_one(
         updated_manifest, f'sha256 = "{UNPINNED}"', f'sha256 = "{sha256}"'
     )
@@ -1541,18 +1365,6 @@ def stamp_manifests(
         f'{LOCK_ENTRY_PREFIX}"{DEV_VERSION}"',
         f'{LOCK_ENTRY_PREFIX}"{version}"',
     )
-    updated_host_manifest: str | None = None
-    if host_manifest_text is not None and before_host_manifest is not None:
-        updated_host_manifest = _replace_one(
-            host_manifest_text,
-            f'version = "{DEV_VERSION}"',
-            f'version = "{version}"',
-        )
-        updated_lock = _replace_one(
-            updated_lock,
-            f'{HOST_LOCK_ENTRY_PREFIX}"{DEV_VERSION}"',
-            f'{HOST_LOCK_ENTRY_PREFIX}"{version}"',
-        )
 
     after_manifest = tomllib.loads(updated_manifest)
     after_lock = tomllib.loads(updated_lock)
@@ -1561,37 +1373,17 @@ def stamp_manifests(
     expected_manifest["package"]["version"] = version
     expected_manifest["package"]["metadata"]["exocrate"][0]["sha256"] = sha256
     expected_manifest["package"]["metadata"]["exocrate"][0]["url"] = url
-    if before_host_manifest is not None:
-        expected_manifest["dependencies"]["anneal-lean-host"]["version"] = (
-            f"={version}"
-        )
     if after_manifest != expected_manifest:
         raise ValueError("stamped Cargo.toml AST diverged unexpectedly")
-
-    if updated_host_manifest is not None and before_host_manifest is not None:
-        after_host_manifest = tomllib.loads(updated_host_manifest)
-        expected_host_manifest = deepcopy(before_host_manifest)
-        expected_host_manifest["package"]["version"] = version
-        if after_host_manifest != expected_host_manifest:
-            raise ValueError(
-                "stamped anneal-lean-host Cargo.toml AST diverged unexpectedly"
-            )
 
     expected_lock = deepcopy(before_lock)
     for entry in expected_lock["package"]:
         if entry.get("name") == "cargo-anneal":
             entry["version"] = version
-        elif (
-            before_host_manifest is not None
-            and entry.get("name") == "anneal-lean-host"
-        ):
-            entry["version"] = version
     if after_lock != expected_lock:
         raise ValueError("stamped Cargo.lock AST diverged unexpectedly")
 
     manifest_path.write_text(updated_manifest, encoding="utf-8")
-    if updated_host_manifest is not None:
-        host_manifest_path.write_text(updated_host_manifest, encoding="utf-8")
     lock_path.write_text(updated_lock, encoding="utf-8")
 
     porcelain = subprocess.check_output(
@@ -1612,25 +1404,19 @@ def stamp_manifests(
         f" M {LOCK_REL.as_posix()}",
         f" M {MANIFEST_REL.as_posix()}",
     }
-    if updated_host_manifest is not None:
-        expected_dirty.add(f" M {HOST_MANIFEST_REL.as_posix()}")
-    if set(porcelain) != expected_dirty or len(porcelain) != len(expected_dirty):
+    if set(porcelain) != expected_dirty or len(porcelain) != 2:
         raise ValueError(f"unexpected dirty paths after stamp: {porcelain!r}")
 
     # Run the harness checkout's non-stable version guard against the stamped
-    # target manifests so stamping never executes scripts from a historical `C`.
+    # target manifest so stamping never executes scripts from a historical `C`.
     check_script = REPO / NON_STABLE_CHECK_REL
-    manifests_to_check = [manifest_path]
-    if updated_host_manifest is not None:
-        manifests_to_check.append(host_manifest_path)
-    for mpath in manifests_to_check:
-        subprocess.run(
-            [str(check_script), str(mpath.resolve())],
-            cwd=REPO,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    subprocess.run(
+        [str(check_script), str(manifest_path.resolve())],
+        cwd=REPO,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     return tag, url
 
 
@@ -1639,10 +1425,9 @@ def verify_crate_file(
     *,
     version: str,
     commit: str,
-    sha256: str | None = None,
+    sha256: str,
     expected_source_sha256: str | None = None,
     repo_slug: str = DEFAULT_REPO_SLUG,
-    crate_name: str = "cargo-anneal",
 ) -> str:
     """Verify `crate_path` on disk and return `crate_source_sha256`."""
     exp_source = (
@@ -1664,7 +1449,6 @@ def verify_crate_file(
         expected_commit=commit,
         expected_sha256=sha256,
         repo_slug=repo_slug,
-        crate_name=crate_name,
     )
     if exp_source is not None and inspected.crate_source_sha256 != exp_source:
         raise ValueError(
@@ -1799,15 +1583,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify a packaged .crate archive and print its source hash.",
     )
     verify_cmd.add_argument("--crate", required=True, type=Path)
-    verify_cmd.add_argument(
-        "--crate-name",
-        default="cargo-anneal",
-        choices=("cargo-anneal", "anneal-lean-host"),
-    )
     verify_cmd.add_argument("--repo-slug", default=DEFAULT_REPO_SLUG)
     verify_cmd.add_argument("--version", required=True)
     verify_cmd.add_argument("--commit", required=True)
-    verify_cmd.add_argument("--sha256", default=None)
+    verify_cmd.add_argument("--sha256", required=True)
     verify_cmd.add_argument("--expected-source-sha256", default=None)
 
     verify_pub_cmd = sub.add_parser(
@@ -1857,8 +1636,6 @@ def main(argv: list[str] | None = None) -> None:
             )
             return
         if args.subcommand == "verify-crate":
-            if args.crate_name == "cargo-anneal" and not args.sha256:
-                raise ValueError("--sha256 is required for cargo-anneal")
             source_sha256 = verify_crate_file(
                 args.crate,
                 version=args.version,
@@ -1866,7 +1643,6 @@ def main(argv: list[str] | None = None) -> None:
                 sha256=args.sha256,
                 expected_source_sha256=args.expected_source_sha256,
                 repo_slug=args.repo_slug,
-                crate_name=args.crate_name,
             )
             sys.stdout.write(f"{source_sha256}\n")
             return

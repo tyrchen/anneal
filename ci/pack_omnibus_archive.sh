@@ -239,7 +239,7 @@ if [[ -n "$anneal_root" ]]; then
   : "${target_inspector:=$anneal_root/trusted/audit/TrustedBoundary.lean}"
   : "${target_inspector_dir:=$anneal_root/trusted/audit/TrustedBoundary}"
   : "${target_library_lock:=$anneal_root/trusted/audit/library-lock.json}"
-  : "${trusted_bundle_source:=$anneal_root/trusted/anneal-lean-host/src/trusted_bundle.rs}"
+  : "${trusted_bundle_source:=$anneal_root/trusted/cargo-anneal/src/trusted_bundle.rs}"
   : "${upstream_pin:=$anneal_root/vendor/lean-miri/UPSTREAM_PIN.json}"
   : "${minirust_upstream_pin:=$anneal_root/vendor/minirust/UPSTREAM_PIN.json}"
   : "${correspondence_adapters:=$anneal_root/trusted/correspondence}"
@@ -403,8 +403,8 @@ chmod -R u+w "$dist_staging"
 # `TrustedBoundary.lean`, `SpecPreflight.lean`, `Trusted.*`, and bundled
 # `Anneal.*` theory modules so cold `cargo-anneal verify` reuses them across
 # invocations without lowering verification replay coverage.
-mkdir -p "$work_dir/prebuild_src/trusted/anneal-lean-host/src"
-cp "$trusted_bundle_source" "$work_dir/prebuild_src/trusted/anneal-lean-host/src/trusted_bundle.rs"
+mkdir -p "$work_dir/prebuild_src/trusted/cargo-anneal/src"
+cp "$trusted_bundle_source" "$work_dir/prebuild_src/trusted/cargo-anneal/src/trusted_bundle.rs"
 cp -r "$dist_staging/share/anneal/trusted/audit" "$work_dir/prebuild_src/trusted/audit"
 cp -r "$dist_staging/share/anneal/trusted/lean" "$work_dir/prebuild_src/trusted/lean"
 cp -r "$dist_staging/share/anneal/theory" "$work_dir/prebuild_src/theory"

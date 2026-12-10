@@ -18,7 +18,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anneal_lean_host::{
+use cargo_anneal::{
     EMBEDDED_BUNDLE_SOURCES, EMBEDDED_THEORY_BUNDLE_JSON, Failure, SafeFs,
     bundle::{
         BundleError, CANDIDATE_LEAN_MANIFEST, LEGACY_BUNDLE_DESTINATION,
@@ -352,28 +352,28 @@ fn map_bundle_error(err: BundleError) -> Failure {
     }
 }
 
-/// Verify that `trusted/anneal-lean-host/build.rs`,
-/// `trusted/anneal-lean-host/src/trusted_bundle.rs`,
-/// `trusted/anneal-lean-host/src/theory_bundle.rs`,
+/// Verify that `trusted/cargo-anneal/build.rs`,
+/// `trusted/cargo-anneal/src/trusted_bundle.rs`,
+/// `trusted/cargo-anneal/src/theory_bundle.rs`,
 /// `trusted/lean/candidate-manifest.json`, `theory/bundle-manifest.json`,
 /// and every canonical source in
-/// [`anneal_lean_host::bundle::TRUSTED_BUNDLE_SOURCES`],
-/// [`anneal_lean_host::bundle::CANDIDATE_LEAN_MANIFEST`],
-/// [`anneal_lean_host::bundle::THEORY_BUNDLE_MANIFEST`], and
-/// [`anneal_lean_host::bundle::PROVENANCE_SOURCES`] are regular files under
+/// [`cargo_anneal::bundle::TRUSTED_BUNDLE_SOURCES`],
+/// [`cargo_anneal::bundle::CANDIDATE_LEAN_MANIFEST`],
+/// [`cargo_anneal::bundle::THEORY_BUNDLE_MANIFEST`], and
+/// [`cargo_anneal::bundle::PROVENANCE_SOURCES`] are regular files under
 /// regular directories, that legacy checked-in `src/bundled_resources.rs`,
 /// `src/bundled_theory.json`, and transient `packaged/` staging directories
-/// are absent, that canonical bundle rendering matches `anneal-lean-host`'s
+/// are absent, that canonical bundle rendering matches `cargo-anneal`'s
 /// compiled-in [`EMBEDDED_BUNDLE_SOURCES`] and [`EMBEDDED_THEORY_BUNDLE_JSON`]
 /// byte-for-byte, and that the Pass 2 correspondence provenance record (which
-/// `anneal-lean-host` no longer embeds) renders from the checkout.
+/// `cargo-anneal` no longer embeds) renders from the checkout.
 pub fn verify_bundled_resources(checkout: &Path) -> Result<(), Failure> {
     let phase = "bundle-manifest";
-    validate_bundle_source(checkout, "trusted/anneal-lean-host/build.rs")
+    validate_bundle_source(checkout, "trusted/cargo-anneal/build.rs")
         .map_err(map_bundle_error)?;
-    validate_bundle_source(checkout, "trusted/anneal-lean-host/src/trusted_bundle.rs")
+    validate_bundle_source(checkout, "trusted/cargo-anneal/src/trusted_bundle.rs")
         .map_err(map_bundle_error)?;
-    validate_bundle_source(checkout, "trusted/anneal-lean-host/src/theory_bundle.rs")
+    validate_bundle_source(checkout, "trusted/cargo-anneal/src/theory_bundle.rs")
         .map_err(map_bundle_error)?;
     validate_bundle_source(checkout, CANDIDATE_LEAN_MANIFEST).map_err(map_bundle_error)?;
     for (label, rel) in [
@@ -406,8 +406,8 @@ pub fn verify_bundled_resources(checkout: &Path) -> Result<(), Failure> {
         return Err(Failure::policy(
             phase,
             format!(
-                "embedded anneal-lean-host BUNDLE entry count ({}) differs from canonical checkout \
-                 sources ({}); rebuild anneal-lean-host and anneal-audit",
+                "embedded cargo-anneal BUNDLE entry count ({}) differs from canonical checkout \
+                 sources ({}); rebuild cargo-anneal and anneal-audit",
                 EMBEDDED_BUNDLE_SOURCES.len(),
                 expected.entries.len(),
             ),
@@ -420,14 +420,14 @@ pub fn verify_bundled_resources(checkout: &Path) -> Result<(), Failure> {
             return Err(Failure::policy(
                 phase,
                 format!(
-                    "embedded anneal-lean-host BUNDLE entry {exp_path} differs from canonical \
-                     checkout sources; rebuild anneal-lean-host and anneal-audit"
+                    "embedded cargo-anneal BUNDLE entry {exp_path} differs from canonical \
+                     checkout sources; rebuild cargo-anneal and anneal-audit"
                 ),
             ));
         }
     }
     render_correspondence_provenance_from_checkout(checkout).map_err(map_bundle_error)?;
-    let packaged_dir = checkout.join("trusted/anneal-lean-host/packaged");
+    let packaged_dir = checkout.join("trusted/cargo-anneal/packaged");
     match fs::symlink_metadata(&packaged_dir) {
         Ok(_) => {
             return Err(Failure::policy(
@@ -451,8 +451,8 @@ pub fn verify_bundled_resources(checkout: &Path) -> Result<(), Failure> {
     if expected_theory != EMBEDDED_THEORY_BUNDLE_JSON {
         return Err(Failure::policy(
             phase,
-            "embedded anneal-lean-host EMBEDDED_THEORY_BUNDLE_JSON differs from canonical \
-             checkout sources; rebuild anneal-lean-host and anneal-audit",
+            "embedded cargo-anneal EMBEDDED_THEORY_BUNDLE_JSON differs from canonical \
+             checkout sources; rebuild cargo-anneal and anneal-audit",
         ));
     }
     Ok(())
@@ -1039,12 +1039,12 @@ fn verify_member_dir_and_manifest(
 }
 
 /// Enforce the `build.rs` boundary rule for `member`: only
-/// `trusted/anneal-lean-host` may carry a regular `build.rs`, and any
+/// `trusted/cargo-anneal` may carry a regular `build.rs`, and any
 /// non-`NotFound` metadata error fails closed as an operational failure
 /// (`code == 2`).
 fn check_member_build_rs(checkout: &Path, member: &str, phase: &str) -> Result<(), Failure> {
     let build_rs_path = checkout.join(member).join("build.rs");
-    if member == "trusted/anneal-lean-host" {
+    if member == "trusted/cargo-anneal" {
         match SafeFs::probe_symlink_metadata(&build_rs_path, phase)? {
             Some(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => Ok(()),
             Some(_) => Err(Failure::policy(
@@ -1977,7 +1977,6 @@ legacy = { version = "0.1", default_features = false }
 
     #[test]
     fn ring0_to_ring1_monotonicity_lattice_is_strict() {
-        assert_eq!(classify_member_zone("trusted/anneal-lean-host").unwrap(), WorkspaceZone::TrustedRing0);
         assert_eq!(classify_member_zone("trusted/audit").unwrap(), WorkspaceZone::TrustedRing0);
         assert_eq!(classify_member_zone("trusted/cargo-anneal").unwrap(), WorkspaceZone::TrustedRing0);
         assert_eq!(classify_member_zone("trusted/core-verified").unwrap(), WorkspaceZone::TrustedRing0);

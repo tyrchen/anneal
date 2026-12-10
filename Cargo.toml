@@ -20,7 +20,6 @@ resolver = "2"
 # outside `experimental/` may depend on `experimental/` (enforced mechanically
 # by `check_cargo_boundary` in `anneal-audit`).
 members = [
-    "trusted/anneal-lean-host",
     "trusted/anneal-tcb-verify",
     "trusted/audit",
     "trusted/cargo-anneal",

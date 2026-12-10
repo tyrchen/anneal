@@ -236,7 +236,7 @@ fn check_provenance_and_toolchain(ok: &anneal_testkit::VerifySuccessReceipt) {
 }
 
 #[test]
-fn verifies_real_source_and_rejects_boundary_mutations() {
+fn verifies_real_source_and_rejects_boundary_mutations_baseline_and_source_mutation() {
     let staged = new_workspace("anneal-boundary-").stage().unwrap();
     let work = staged.work_dir();
     let request = write_scalar_baseline(work);
@@ -268,7 +268,14 @@ fn verifies_real_source_and_rejects_boundary_mutations() {
         serde_json::from_slice(&fs::read(changed_art.join("capture/capture.json")).unwrap())
             .unwrap();
     assert_ne!(ok.sources[0]["sha256"], changed_cap["source_files"][0]["sha256"]);
-    fs::write(work.join("rust/lib.rs"), SCALAR_SOURCE).unwrap();
+}
+
+#[test]
+fn verifies_real_source_and_rejects_boundary_mutations_theorem_shortcuts() {
+    let staged = new_workspace("anneal-boundary-shortcuts-").stage().unwrap();
+    let work = staged.work_dir();
+    let request = write_scalar_baseline(work);
+    let req_path = write_json_file(&work.join("whole-crate.json"), &request);
 
     // Negative shortcuts around the canonical closed theorem hit exact guards.
     for (name, decls, rejection) in [
@@ -293,7 +300,11 @@ fn verifies_real_source_and_rejects_boundary_mutations() {
             "policy:target theorem type differs from Expected",
         ),
     ] {
-        fs::write(work.join("lean/Proof.lean"), lean_module_source("public import Expected", decls)).unwrap();
+        fs::write(
+            work.join("lean/Proof.lean"),
+            lean_module_source("public import Expected", decls),
+        )
+        .unwrap();
         let art = work.join(name);
         let res = run_verify_strs(
             &staged,
@@ -301,7 +312,14 @@ fn verifies_real_source_and_rejects_boundary_mutations() {
         );
         expect_failed(&res, 1, "proof_failed", Some("audit"), rejection);
     }
-    fs::write(work.join("lean/Proof.lean"), SCALAR_PROOF).unwrap();
+}
+
+#[test]
+fn verifies_real_source_and_rejects_boundary_mutations_role_shadow_and_macro_boundaries() {
+    let staged = new_workspace("anneal-boundary-roles-").stage().unwrap();
+    let work = staged.work_dir();
+    let request = write_scalar_baseline(work);
+    let req_path = write_json_file(&work.join("whole-crate.json"), &request);
 
     let mut wrong_role = request.clone();
     wrong_role["proof"]["sources"][0]["role"] = json!("proof");
@@ -367,8 +385,6 @@ fn verifies_real_source_and_rejects_boundary_mutations() {
         "macro must fail at specification origin boundary: {}",
         hidden_fail.detail
     );
-    fs::write(work.join("lean/Spec.lean"), SCALAR_SPEC).unwrap();
-    fs::remove_file(work.join("lean/Extra.lean")).unwrap();
 }
 
 #[test]

@@ -47,6 +47,25 @@ theorem refStmtHasStorageMarker_eq {ts : List MirTy} {localId : LocalId}
     cases h₁ : decodePlace ts rp with
     | none => rw [h₁] at h; cases h
     | some _ => rw [h₁] at h; injection h with h_eq; subst h_eq; rfl
+  | intrinsicAssume rop =>
+    dsimp only [decodeStmt] at h
+    cases h₁ : decodeOperand ts rop with
+    | none => rw [h₁] at h; cases h
+    | some _ => rw [h₁] at h; injection h with h_eq; subst h_eq; rfl
+  | intrinsicCopyNonoverlapping rty rsrc rdst rcnt =>
+    dsimp only [decodeStmt] at h
+    cases h₁ : MirSemantics.getElem? ts rty with
+    | none => rw [h₁] at h; cases h
+    | some _ =>
+      cases h₂ : decodeOperand ts rsrc with
+      | none => rw [h₁, h₂] at h; cases h
+      | some _ =>
+        cases h₃ : decodeOperand ts rdst with
+        | none => rw [h₁, h₂, h₃] at h; cases h
+        | some _ =>
+          cases h₄ : decodeOperand ts rcnt with
+          | none => rw [h₁, h₂, h₃, h₄] at h; cases h
+          | some _ => rw [h₁, h₂, h₃, h₄] at h; injection h with h_eq; subst h_eq; rfl
   | unsupported =>
     injection h with h_eq; subst h_eq; rfl
   | assign rdst rrv =>
@@ -96,6 +115,25 @@ theorem refStmtInBounds_eq {ts : List MirTy} {n : Nat}
     cases h₁ : decodePlace ts rp with
     | none => rw [h₁] at h; cases h
     | some _ => rw [h₁] at h; injection h with h_eq; subst h_eq; rfl
+  | intrinsicAssume rop =>
+    dsimp only [decodeStmt] at h
+    cases h₁ : decodeOperand ts rop with
+    | none => rw [h₁] at h; cases h
+    | some _ => rw [h₁] at h; injection h with h_eq; subst h_eq; rfl
+  | intrinsicCopyNonoverlapping rty rsrc rdst rcnt =>
+    dsimp only [decodeStmt] at h
+    cases h₁ : MirSemantics.getElem? ts rty with
+    | none => rw [h₁] at h; cases h
+    | some _ =>
+      cases h₂ : decodeOperand ts rsrc with
+      | none => rw [h₁, h₂] at h; cases h
+      | some _ =>
+        cases h₃ : decodeOperand ts rdst with
+        | none => rw [h₁, h₂, h₃] at h; cases h
+        | some _ =>
+          cases h₄ : decodeOperand ts rcnt with
+          | none => rw [h₁, h₂, h₃, h₄] at h; cases h
+          | some _ => rw [h₁, h₂, h₃, h₄] at h; injection h with h_eq; subst h_eq; rfl
   | unsupported => injection h with h_eq; subst h_eq; rfl
   | assign rdst rrv =>
     dsimp only [decodeStmt, optMap2] at h
@@ -1161,7 +1199,8 @@ private theorem evalStatement_preserves_meta {body : Body} {f f' : FrameState}
             injection h with hs; injection hs with hfs
             have h_f := (List.cons.inj hfs).1
             rw [← h_f]; exact ⟨rfl, rfl, rfl⟩
-  | placeMention _ | unsupported => cases h
+  | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+  | unsupported => cases h
 
 private theorem evalTerminator_preserves_meta {body : Body} {bb : BasicBlock}
     {f f' : FrameState} {amem mem' : MemoryState} {cm cm' : CallerMemory}

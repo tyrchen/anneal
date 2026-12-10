@@ -475,6 +475,7 @@ theorem append_fresh_alloc_memFrameExt (keep : AllocId → Bool)
     let m' : MemoryState := {
       nextAllocId := m.nextAllocId + 1
       allocations := m.allocations ++ [alloc]
+      exposedAllocs := m.exposedAllocs
     }
     MemFrameExt keep m m' ∧
       findAllocation m.nextAllocId m'.allocations = some alloc := by

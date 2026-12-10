@@ -303,7 +303,9 @@ pub fn classify_unsafe_site(
             ) => UnsafeSupportKind::Modeled,
             (
                 UnsafeOpClass::TransmutePtrIntCast,
-                "cast_ptr_to_ptr" | "cast_pointer_with_exposed_provenance",
+                "cast_ptr_to_ptr"
+                | "cast_pointer_with_exposed_provenance"
+                | "cast_pointer_expose_provenance",
             ) => UnsafeSupportKind::Modeled,
             (UnsafeOpClass::FfiExternUnsafeFn, "item_unsafe_fn_entry") => {
                 UnsafeSupportKind::AssumedContract

@@ -682,6 +682,70 @@ params = [
 ]
 
 [[intrinsics]]
+id = "simd_splat"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdSplat"
+rust_variant = "SimdSplat"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = [
+  "core::intrinsics::simd::simd_splat",
+  "core::core_simd::vector::Simd::<T, N>::splat",
+  "core::simd::Simd::<T, N>::splat",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Compiler SIMD intrinsic replicating a scalar lane across a #[repr(simd)] vector."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_from_array"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdFromArray"
+rust_variant = "SimdFromArray"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = [
+  "core::core_simd::vector::Simd::<T, N>::from_array",
+  "core::simd::Simd::<T, N>::from_array",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Constructs a #[repr(simd)] core::simd::Simd<T, N> value from [T; N] without exposing private fields."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_to_array"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdToArray"
+rust_variant = "SimdToArray"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = [
+  "core::core_simd::vector::Simd::<T, N>::to_array",
+  "core::simd::Simd::<T, N>::to_array",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Extracts [T; N] lanes from a #[repr(simd)] core::simd::Simd<T, N> value."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "mem_size_of_val"
 tier = "tier2_intrinsic"
 status = "implemented"

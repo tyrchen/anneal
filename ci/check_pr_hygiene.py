@@ -244,7 +244,6 @@ REVIEW_SIZE_BUDGET = 800
 # alone; whether Gate 2 actually reviews one as fixture-light also depends
 # on its content.
 SIZE_GENERATED_PATHS = frozenset({
-    "trusted/anneal-lean-host/src/bundled_resources.rs",
     "trusted/cargo-anneal/src/bundled_resources.rs",
     "trusted/root-manifest.sha256",
 })
@@ -819,10 +818,7 @@ FIRST_PARTY_COPYRIGHTED_LICENSE_PATHS = (
     "LICENSE-MIT",
 )
 GENERIC_FIRST_PARTY_LICENSE_PATHS = ("LICENSE-APACHE",)
-FIRST_PARTY_LICENSE_DIRS = frozenset({
-    "trusted/anneal-lean-host",
-    "trusted/cargo-anneal",
-})
+FIRST_PARTY_LICENSE_DIRS = frozenset({"trusted/cargo-anneal"})
 THIRD_PARTY_LICENSE_NAME_RE = re.compile(
     r"^(?:OFL(?:[._-][A-Za-z0-9._-]+)?"
     r"|(?:LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)"

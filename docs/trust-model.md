@@ -236,7 +236,7 @@ source):
   every bundled `theory/` module), `trusted/audit/SpecPreflight.lean`,
   `trusted/audit/TrustedBoundary.lean`, `trusted/audit/TrustedBoundary/**`,
   `trusted/audit/library-lock.json`,
-  `trusted/anneal-lean-host/src/trusted_bundle.rs`, `ci/anneal_ci_lib.py`,
+  `trusted/cargo-anneal/src/trusted_bundle.rs`, `ci/anneal_ci_lib.py`,
   `ci/pack_omnibus_archive.sh`, `ci/prebuild_bundled_oleans.py`,
   `ci/run_anneal_check.sh`, and `ci/workflow_yaml.py`.
 - `anneal-bundled-oleans-base-v1` at `/ci-cache/bundled-oleans-base`, a partial
@@ -797,33 +797,39 @@ Capture refuses calls of `std::rt::begin_panic` and `std::panic::panic_any`
 outright, because their caller locations depend on the build. Panic hooks and
 handlers themselves remain unverified as described above.
 
-### `f32` and `f64` as opaque bit patterns
+### `f32` and `f64` bit patterns, negation, and comparisons
 
-Profile v2 admits `f32` and `f64` (`MirTy.float`) only as fixed-size data
-whose value is its raw IEEE 754 bit pattern, stored like the unsigned integer
-of the same width (`u32` or `u64`). Every bit pattern is a valid value,
-including every NaN payload, and float bytes carry no provenance. Capture
-checks that `tcx.layout_of` gives each float type the size and alignment of
-that integer. The model executes only the operations that never interpret the
-bits, and each one preserves them exactly: moves, copies, reads and writes
-through admitted pointers, fields of admitted aggregates, constants (whose
-literal is the compiler's exact bit pattern), and `CastKind::Transmute` across
-equal-size layout-verified plain data types (primitives, floats, `NonZero`,
-`char`, `Ordering`, fieldless and payload enums, addressable `Option`, arrays,
-and structs), same-width raw pointers (excluding `*const` to `*mut`), and
-same-extent shared references (re-validating the target reference with
-`refValidInMem`), which `evalBitsTransmuteV2` and `evalTransmuteV2` define as
-encoding the operand's bytes and decoding them at the target type (faulting
-`.undefined` on uninitialized padding or invalid target bit patterns).
+Profile v2 admits `f32` and `f64` (`MirTy.float`) as fixed-size IEEE 754 data
+whose value is its raw bit pattern, stored like the unsigned integer of the
+same width (`u32` or `u64`). Every bit pattern is a valid value, including
+every quiet and signaling NaN payload, and float bytes carry no provenance.
+Capture checks that `tcx.layout_of` gives each float type the size and
+alignment of that integer.
 
-Every operation that does interpret float bits stays refused, both in capture
-and in Lean (`isPrimitiveReadableTy` and `isIntLikeTy` reject `MirTy.float`):
-float arithmetic and negation, comparisons, `as` casts to or from integers and
-between float types, pointer-integer/heap-handle/mutable-reference transmutes,
-float intrinsics, and calls such as `f32::to_bits`. Rounding modes, NaN
-payload propagation, and the nondeterministic NaN results that Rust allows for
-arithmetic are therefore never modeled, so no proof can depend on them. `f16`
-and `f128` stay refused.
+The model executes moves, copies, reads and writes through admitted pointers,
+fields of admitted aggregates, constants (whose literal is the compiler's exact
+bit pattern), `CastKind::Transmute` across equal-size layout-verified plain
+data types (primitives, floats, `NonZero`, `char`, `Ordering`, fieldless and
+payload enums, addressable `Option`, arrays, and structs), same-width raw
+pointers (excluding `*const` to `*mut`), and same-extent shared references
+(re-validating the target reference with `refValidInMem`), which
+`evalBitsTransmuteV2` and `evalTransmuteV2` define as encoding the operand's
+bytes and decoding them at the target type (faulting `.undefined` on
+uninitialized padding or invalid target bit patterns), IEEE 754 unary negation
+(`UnOp::Neg`, via `evalFloatUnOp`, flipping solely the sign bit while
+preserving normals, subnormals, signed zeros, infinities, and all NaN
+payloads), and IEEE 754 partial-order comparisons (`==`, `!=`, `<`, `<=`, `>`,
+`>=` on same-width floats into `bool`, via `evalFloatBinOp`, with unordered
+NaNs and `-0.0 == +0.0`).
+
+Float operations with rounding or NaN-payload nondeterminism stay refused, both
+in capture and in Lean (`isPrimitiveReadableTy` and `isIntLikeTy` still reject
+`MirTy.float`): float arithmetic (`+`, `-`, `*`, `/`, `%`), `as` casts to or
+from integers and between float types, pointer-integer, heap-handle, and
+mutable-reference transmutes, float intrinsics, and calls such as
+`f32::to_bits`. Rounding modes, NaN payload propagation, and the
+nondeterministic NaN results that Rust allows for arithmetic are therefore never
+modeled, so no proof can depend on them. `f16` and `f128` stay refused.
 
 ### Sysroot calls that run a captured callee (`callVia`)
 
@@ -854,11 +860,11 @@ materialized:
 ### Static, non-escaping closures
 
 `trusted/rustc-capture/` admits a closure whose every call resolves at compile
-time to its own body and whose value never leaves the body that builds it,
-without altering `Trusted.MirAst` or `Trusted.MirSemantics`
-(`extract/closures.rs`). A closure's value is only its captured variables
-(upvars), and calling it runs the one MIR body its definition owns, so it
-lowers to existing constructs:
+time to its own body and whose value stays inside the body that builds it or
+monomorphized crate-local generic callees, without altering `Trusted.MirAst` or
+`Trusted.MirSemantics` (`extract/closures.rs`). A closure's value is only its
+captured variables (upvars), and calling it runs the one MIR body its
+definition owns, so it lowers to existing constructs:
 
 - **Type and value:** a closure type lowers to a synthetic `MirTy.struct_` of
   its upvar types, keyed by the closure's path. `rustc` lays a closure out as a
@@ -866,21 +872,29 @@ lowers to existing constructs:
   capture takes the size, alignment, and field offsets from `tcx.layout_of`
   and checks each upvar's model layout against `rustc`'s, as for tuples.
   `Rvalue::Aggregate(AggregateKind::Closure, upvars)` lowers to the struct
-  aggregate of the upvar operands, and the closure body's `(*_1).k` reads
-  field `k`. Upvars must be owned data, so by-reference captures are refused,
-  as are closures that capture closures and closures with drop glue
-  (`needs_drop`).
+  aggregate of the upvar operands, and the closure body's `(*_1).k` (or `_1.k`
+  for `FnOnce`) reads field `k`. Owned-data upvars are admitted for all closure
+  kinds (`Fn`, `FnMut`, `FnOnce`); 1-level borrowed-reference and raw-pointer
+  upvars (`try_new_synthetic_ptr_or_ref`) are admitted for `FnOnce` closures
+  (whose body takes `_1: C` by value, matching `map_split`-style borrowing
+  closures), while borrowing `Fn`/`FnMut` closures (which require `&C`/`&mut C`
+  to a pointer-bearing struct, outside Profile v2), interior-mutable
+  (`!Freeze`), `!Unpin`, closure-capturing, and drop-glue (`needs_drop`)
+  closures stay refused.
 - **Calls:** a `Fn::call`, `FnMut::call_mut`, or `FnOnce::call_once` call whose
   `Self` type is the closure lowers to a direct `TerminatorKind.call` of the
-  closure body. The trait's closure kind must equal the closure's own kind, the
-  call must resolve (`Instance::try_resolve`) to `InstanceKind::Item` of the
-  closure with the closure's own arguments, and the environment operand must
-  have the body's first parameter type (`closure_env_ty`: `&C`, `&mut C`, or
-  `C`). A `Fn` closure called through `FnMut`, and every `ClosureOnceShim`
-  (a `Fn`/`FnMut` closure called through `FnOnce`), stay refused. The `Fn*`
-  traits use the `rust-call` ABI, whose last argument is a tuple of the
-  closure's parameters, while the closure body takes them as separate locals
-  after the environment (`spread_arg` is `None`). Miri's `init_fn_call`
+  closure body across all six valid `(closure_kind, trait_kind)` pairs:
+  same-kind calls (`(Fn, Fn)`, `(FnMut, FnMut)`, `(FnOnce, FnOnce)`) pass the
+  environment directly; `(Fn, FnMut)` reborrows `&mut C` to `&C` through a
+  fresh local in `ClosureTemps`; and `(Fn, FnOnce)` / `(FnMut, FnOnce)`
+  (`InstanceKind::ClosureOnceShim { call_once, track_caller: false }`, verified
+  drop-free) move `env: C` into a fresh local and borrow `&C` / `&mut C` in
+  `ClosureTemps` (eliding the shim's post-call drop, which is a no-op when
+  `!C.needs_drop`). Invalid kind pairs, `track_caller` shims, drop-glue shims,
+  and adapters that would form an unsupported `&C`/`&mut C` local stay refused.
+  The `Fn*` traits use the `rust-call` ABI, whose last argument is a tuple of
+  the closure's parameters, while the closure body takes them as separate
+  locals after the environment (`spread_arg` is `None`). Miri's `init_fn_call`
   untuples a `rust-call` caller's last argument into its fields
   (`fn_arg_project_field` keeps copies as copies and in-place moves in place).
   Capture admits the tuple operand only as `move t` of a fresh temporary: `t`
@@ -911,13 +925,17 @@ lowers to existing constructs:
   stay refused.
 - **No escape:** in every captured body, a local whose type mentions a closure
   must have type `C`, `&C`, or `&mut C`; the return local never may, and an
-  argument local only may when it is a closure body's own environment. Only
-  `Use`, `Ref`, and the closure's own aggregate may read a closure value, so
-  casts (`ClosureFnPointer`, unsizing to `dyn Fn*`), raw borrows, and storing a
-  closure inside another aggregate are refused, and a call whose operands or
-  callee arguments mention a closure must be one of the `Fn*` calls above, so
-  passing a closure (or a reference to one) to any other function, generic or
-  not, is refused.
+  argument local only may when it is a closure body's own environment or a
+  parameter of a monomorphized crate-local generic instance. Only `Use`, `Ref`,
+  and the closure's own aggregate may read a closure value, so casts
+  (`ClosureFnPointer`, unsizing to `dyn Fn*`), raw borrows, and storing a
+  closure inside another aggregate are refused. A call whose operands or
+  callee arguments mention a closure must have a non-closure destination and be
+  either one of the returning `Fn*` calls above or a returning call to a
+  monomorphized crate-local generic function or trait impl method (keyed with
+  span-free `{closure@<path>}` instance identities); passing a closure to
+  external functions, diverging calls, tail calls, or indirect calls stays
+  refused.
 
 Together these make the lowering exact: the closure value never reaches code
 that could call it indirectly or reinterpret it, every call of it executes the
@@ -1142,8 +1160,8 @@ the boundary controls detailed below across Pass 1 (core repository
 
 The repository auditor and the target verifier share toolchain admission,
 staging, and `ExecSeal` OS-sandboxing code
-(`trusted/anneal-lean-host/src/sandbox.rs`) in
-[`trusted/anneal-lean-host/`](../trusted/anneal-lean-host) together with
+(`trusted/cargo-anneal/src/sandbox.rs`) in
+[`trusted/cargo-anneal/`](../trusted/cargo-anneal) together with
 `ClaimAudit` in [`TrustedBoundary.lean`](../trusted/audit/TrustedBoundary.lean).
 In pinned mode, tool admission authenticates the `Init`/`Std`/`Lean` sysroot
 `.olean`, `.olean.server`, `.olean.private`, `.ir`, and `.ir.sig` companion
@@ -1190,8 +1208,8 @@ targets are permitted) are listed in `workspace.exclude` rather than
 `workspace.members` so they never build in the root workspace, that no
 workspace crate declares `package.build`, `[patch]`, `[replace]`, or
 non-`crates.io` dependencies, that no workspace crate other than
-`anneal-lean-host` includes a `build.rs` script (only
-`trusted/anneal-lean-host/build.rs`, which deterministically emits
+`cargo-anneal` includes a `build.rs` script (only
+`trusted/cargo-anneal/build.rs`, which deterministically emits
 `$OUT_DIR/bundled_resources.rs` and `$OUT_DIR/bundled_theory.json` from
 canonical sources, is allowed and required), and that every `path` dependency
 targets a registered workspace member satisfying `zone(dst) <= zone(src)`. This
@@ -1643,9 +1661,9 @@ To include these files in `trusted/`'s effective TCB without relocating them,
   executable and all `Init.*` prelude source and `.olean` companion files,
   verified by both the Nix toolchain build (`flake.nix`) and `anneal-audit`.
 - **`LOCKED_SYSROOT_FOUNDATION_MANIFEST_SHA256`**
-  (`trusted/anneal-lean-host/src/trusted_bundle.rs`, re-exported by
+  (`trusted/cargo-anneal/src/trusted_bundle.rs`, re-exported by
   `toolchain.rs`) **and `LOCKED_LEAN_RUNTIMES`**
-  (`trusted/anneal-lean-host/src/toolchain.rs`): Pins one SHA-256 digest over
+  (`trusted/cargo-anneal/src/toolchain.rs`): Pins one SHA-256 digest over
   the sorted `"{rel_path}:{sha256}"` lines of every `{Init,Std,Lean}*` `.olean`,
   `.olean.server`, `.olean.private`, `.ir.sig`, and `.ir` file in the pinned
   toolchain's `lib/lean/`, and, per pinned triple, every runtime shared

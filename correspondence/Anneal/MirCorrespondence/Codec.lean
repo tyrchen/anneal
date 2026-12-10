@@ -219,6 +219,19 @@ mutual
     | dynTrait tid => exact Nat.beq_refl tid
     | dynMetadata tid => exact Nat.beq_refl tid
     | fmtFormatter => rfl
+    | simd e n a =>
+      change (SimdElemTy.beq e e && Nat.beq n n && Nat.beq a a) = true
+      have he : SimdElemTy.beq e e = true := by
+        cases e with
+        | int w s =>
+          change (IntWidth.beq w w && (s == s)) = true
+          rw [IntWidth.beq_refl]
+          cases s <;> rfl
+        | float w =>
+          change FloatWidth.beq w w = true
+          cases w <;> rfl
+      rw [he, Nat.beq_refl, Nat.beq_refl]
+      rfl
     | unsupported => rfl
 
   theorem MirTy.beqList_refl
@@ -385,6 +398,35 @@ mutual
         rw [Nat.eq_of_beq_eq_true h]
       | _ => cases h
     | fmtFormatter => cases b <;> first | rfl | cases h
+    | simd e₁ n₁ a₁ =>
+      cases b with
+      | simd e₂ n₂ a₂ =>
+        change (SimdElemTy.beq e₁ e₂ && Nat.beq n₁ n₂ && Nat.beq a₁ a₂) = true at h
+        cases h_e : SimdElemTy.beq e₁ e₂ <;> rw [h_e] at h
+        · cases h
+        · change (Nat.beq n₁ n₂ && Nat.beq a₁ a₂) = true at h
+          cases h_n : Nat.beq n₁ n₂ <;> rw [h_n] at h
+          · cases h
+          · change Nat.beq a₁ a₂ = true at h
+            have h_e_eq : e₁ = e₂ := by
+              cases e₁ with
+              | int w₁ s₁ =>
+                cases e₂ with
+                | int w₂ s₂ =>
+                  change (IntWidth.beq w₁ w₂ && (s₁ == s₂)) = true at h_e
+                  cases h_w : IntWidth.beq w₁ w₂ <;> rw [h_w] at h_e
+                  · cases h_e
+                  · rw [IntWidth.eq_of_beq h_w]
+                    cases s₁ <;> cases s₂ <;> first | rfl | cases h_e
+                | float _ => cases h_e
+              | float w₁ =>
+                cases e₂ with
+                | float w₂ =>
+                  change FloatWidth.beq w₁ w₂ = true at h_e
+                  cases w₁ <;> cases w₂ <;> first | rfl | cases h_e
+                | int _ _ => cases h_e
+            rw [h_e_eq, Nat.eq_of_beq_eq_true h_n, Nat.eq_of_beq_eq_true h]
+      | _ => cases h
     | unsupported => cases b <;> first | rfl | cases h
 
   theorem MirTy.eq_of_beqList {xs ys : List MirTy}
@@ -575,7 +617,8 @@ theorem encodeStmt_assign_iff_base : EncodeStmtAssignIffClaim := by
       subst h_dst₁; subst h_rv₁
       dsimp only [encodeStmt]
       rw [h_dst, h_rv]
-  | storageLive _ | storageDead _ | nop | placeMention _ | unsupported =>
+  | storageLive _ | storageDead _ | nop | placeMention _
+  | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _ | unsupported =>
     constructor
     · intro h; cases h
     · intro h
@@ -861,6 +904,10 @@ mutual
       dsimp only [collectTy]
       exact ⟨subTable_insertTy .fmtFormatter acc,
         fun _ h_sub => getElem?_lookupTyId_of_subTable h_sub⟩
+    | simd e n a =>
+      dsimp only [collectTy]
+      exact ⟨subTable_insertTy (.simd e n a) acc,
+        fun _ h_sub => getElem?_lookupTyId_of_subTable h_sub⟩
 
   theorem collectTyList_spec (acc : List MirTy) (tys : List MirTy) :
       SubTable acc (collectTyList acc tys) ∧
@@ -1024,6 +1071,7 @@ theorem collectProjElem_spec (acc : List MirTy) (e : ProjectionElem) :
   cases e with
   | deref => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
   | constantIndex _ _ _ => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
+  | subslice _ _ _ => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
   | downcast _ => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
   | index _ => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
   | unsupported => exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
@@ -1236,6 +1284,26 @@ theorem collectStmt_spec (acc : List MirTy) (s : StatementKind) :
     dsimp only [encodeStmt, decodeStmt]
     rw [h_dec ts h_s]
     rfl
+  | intrinsicAssume cond =>
+    let ⟨h_sub, h_dec⟩ := collectOperand_spec acc cond
+    refine ⟨h_sub, fun ts h_s => ?_⟩
+    dsimp only [encodeStmt, decodeStmt]
+    rw [h_dec ts h_s]
+    rfl
+  | intrinsicCopyNonoverlapping elemTy src dst count =>
+    let ⟨h_sub₁, h_dec₁⟩ := collectOperand_spec acc src
+    let ⟨h_sub₂, h_dec₂⟩ := collectOperand_spec (collectOperand acc src) dst
+    let ⟨h_sub₃, h_dec₃⟩ := collectOperand_spec
+      (collectOperand (collectOperand acc src) dst) count
+    let ⟨h_sub₄, h_dec₄⟩ := collectTy_spec
+      (collectOperand (collectOperand (collectOperand acc src) dst) count) elemTy
+    refine ⟨SubTable.trans h_sub₁ (SubTable.trans h_sub₂ (SubTable.trans h_sub₃ h_sub₄)),
+      fun ts h_s => ?_⟩
+    dsimp only [encodeStmt, decodeStmt]
+    rw [h_dec₄ ts h_s,
+      h_dec₁ ts (SubTable.trans h_sub₂ (SubTable.trans h_sub₃ (SubTable.trans h_sub₄ h_s))),
+      h_dec₂ ts (SubTable.trans h_sub₃ (SubTable.trans h_sub₄ h_s)),
+      h_dec₃ ts (SubTable.trans h_sub₄ h_s)]
   | storageLive _ | storageDead _ | nop | unsupported =>
     exact ⟨SubTable.refl acc, fun _ _ => rfl⟩
 
@@ -1511,6 +1579,9 @@ mutual
     | fmtFormatter =>
       dsimp only [collectTy]
       exact typesAreCanonical_insertTy .fmtFormatter acc h
+    | simd e n a =>
+      dsimp only [collectTy]
+      exact typesAreCanonical_insertTy (.simd e n a) acc h
 
   theorem collectTyList_canonical (acc : List MirTy) (tys : List MirTy)
       (h : typesAreCanonical acc = true) :
@@ -1529,7 +1600,8 @@ theorem collectProjElem_canonical (acc : List MirTy) (e : ProjectionElem)
     (h : typesAreCanonical acc = true) :
     typesAreCanonical (collectProjElem acc e) = true := by
   cases e with
-  | deref | constantIndex _ _ _ | downcast _ | unsupported | index _ => exact h
+  | deref | constantIndex _ _ _ | subslice _ _ _ | downcast _ | unsupported
+  | index _ => exact h
   | field _ ty => exact collectTy_canonical acc ty h
 
 theorem collectPlace_canonical (acc : List MirTy) (p : Place)
@@ -1598,6 +1670,12 @@ theorem collectStmt_canonical (acc : List MirTy) (s : StatementKind)
     exact collectRvalue_canonical (collectPlace acc dst) rv
       (collectPlace_canonical acc dst h)
   | placeMention p => exact collectPlace_canonical acc p h
+  | intrinsicAssume cond => exact collectOperand_canonical acc cond h
+  | intrinsicCopyNonoverlapping elemTy src dst count =>
+    exact collectTy_canonical _ elemTy
+      (collectOperand_canonical _ count
+        (collectOperand_canonical _ dst
+          (collectOperand_canonical acc src h)))
   | storageLive _ | storageDead _ | nop | unsupported => exact h
 
 theorem collectTerminator_canonical (acc : List MirTy) (term : TerminatorKind)

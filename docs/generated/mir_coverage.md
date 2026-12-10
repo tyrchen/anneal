@@ -11,12 +11,6 @@ Do not edit by hand. -->
 
 # MIR Coverage Matrix
 
-> **Intentionally Stale (Temporarily Frozen):** This generated coverage matrix
-> is intentionally frozen during the MIR completeness sprint to avoid per-PR
-> rebase churn across parallel MIR PRs. Freshness checks are temporarily
-> disabled and will be re-enabled (and this file regenerated) after the sprint.
-> Run `python3 -I -B ci/generate_mir_coverage.py` locally for a live snapshot.
-
 Programmatic summary of MIR constructs modeled in Lean
 ([`Trusted.MirAst`](../../trusted/lean/Trusted/MirAst/Body.lean)),
 captured by `anneal-rustc-capture`
@@ -53,23 +47,23 @@ and governed by
 | Integer Widths | [`IntWidth`](../../trusted/lean/Trusted/MirAst/Types.lean) | [`IntWidth`](../../trusted/rustc-capture/src/ir/types.rs) | 6 | 6 | 6 | 0 | 0 |
 | Float Widths | [`FloatWidth`](../../trusted/lean/Trusted/MirAst/Types.lean) | [`FloatWidth`](../../trusted/rustc-capture/src/ir/types.rs) | 2 | 2 | 2 | 0 | 0 |
 | Enum Tag Representations | [`EnumTagRepr`](../../trusted/lean/Trusted/MirAst/Types.lean) | [`EnumTagRepr`](../../trusted/rustc-capture/src/ir/types.rs) | 2 | 2 | 2 | 0 | 0 |
-| ADT Tag Encodings | [`AdtTagEncoding`](../../trusted/lean/Trusted/MirAst/Types.lean) | [`AdtTagEncoding`](../../trusted/rustc-capture/src/ir/types.rs) | 3 | 3 | 3 | 0 | 0 |
-| Place Projections | [`ProjectionElem`](../../trusted/lean/Trusted/MirAst/Places.lean) | [`PlaceElem`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 6 | 5 | 5 | 1 | 0 |
+| ADT Tag Encodings | [`AdtTagEncoding`](../../trusted/lean/Trusted/MirAst/Types.lean) | [`AdtTagEncoding`](../../trusted/rustc-capture/src/ir/types.rs) | 4 | 4 | 4 | 0 | 0 |
+| Place Projections | [`ProjectionElem`](../../trusted/lean/Trusted/MirAst/Places.lean) | [`PlaceElem`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 7 | 6 | 6 | 1 | 0 |
 | Operands | [`Operand`](../../trusted/lean/Trusted/MirAst/Places.lean) | [`Operand`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 3 | 5 | 3 | 0 | 2 |
 | Constant Literals | [`ConstLit`](../../trusted/lean/Trusted/MirAst/Places.lean) | [`ConstLit`](../../trusted/rustc-capture/src/ir/types.rs) | 4 | 4 | 4 | 0 | 0 |
 | Rvalues | [`Rvalue`](../../trusted/lean/Trusted/MirAst/Rvalues.lean) | [`Rvalue`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 20 | 19 | 19 | 1 | 0 |
 | Binary Operators | [`BinOp`](../../trusted/lean/Trusted/MirAst/Rvalues.lean) | [`BinOp`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 26 | 26 | 26 | 0 | 0 |
 | Unary Operators | [`UnOp`](../../trusted/lean/Trusted/MirAst/Rvalues.lean) | [`UnOp`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 3 | 3 | 3 | 0 | 0 |
-| Cast Kinds | [`CastKind`](../../trusted/lean/Trusted/MirAst/Rvalues.lean) | [`CastKind`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 7 | 7 | 6 | 1 | 1 |
-| Statements | [`StatementKind`](../../trusted/lean/Trusted/MirAst/Statements.lean) | [`Statement`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 6 | 7 | 5 | 1 | 2 |
+| Cast Kinds | [`CastKind`](../../trusted/lean/Trusted/MirAst/Rvalues.lean) | [`CastKind`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 8 | 8 | 7 | 1 | 1 |
+| Statements | [`StatementKind`](../../trusted/lean/Trusted/MirAst/Statements.lean) | [`Statement`](../../trusted/rustc-capture/src/ir/rvalues.rs) | 8 | 9 | 7 | 1 | 2 |
 | Terminators | [`TerminatorKind`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`Terminator`](../../trusted/rustc-capture/src/ir/terminators.rs) | 14 | 13 | 13 | 1 | 0 |
 | Assert Kinds | [`AssertKind`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`AssertKind`](../../trusted/rustc-capture/src/ir/terminators.rs) | 8 | 7 | 7 | 1 | 0 |
 | Unwind Actions | [`UnwindAction`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`UnwindAction`](../../trusted/rustc-capture/src/ir/terminators.rs) | 4 | 3 | 3 | 1 | 0 |
 | ABI Kinds | [`AbiKind`](../../trusted/lean/Trusted/MirAst/Body.lean) | [`AbiKind`](../../trusted/rustc-capture/src/ir/terminators.rs) | 3 | 3 | 3 | 0 | 0 |
-| Core Call Operations | [`CoreCallOp`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`CoreCallOp`](../../trusted/rustc-capture/src/ir/terminators.rs) | 98 | 98 | 98 | 0 | 0 |
+| Core Call Operations | [`CoreCallOp`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`CoreCallOp`](../../trusted/rustc-capture/src/ir/terminators.rs) | 137 | 137 | 137 | 0 | 0 |
 | Sysroot Numeric Call Kinds | [`SysrootNumKind`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`SysrootNumKind`](../../trusted/rustc-capture/src/ir/terminators.rs) | 6 | 6 | 6 | 0 | 0 |
 | Call Dispatch Modes | [`CallVia`](../../trusted/lean/Trusted/MirAst/Terminators.lean) | [`CallVia`](../../trusted/rustc-capture/src/ir/terminators.rs) | 3 | 3 | 3 | 0 | 0 |
-| **Total** | | | **253** | **251** | **245** | **8** | **6** |
+| **Total** | | | **297** | **295** | **289** | **8** | **6** |
 
 ## Types and Layouts
 
@@ -155,13 +149,14 @@ and governed by
 
 ### ADT Tag Encodings
 
-- Lean (3):
+- Lean (4):
   [`AdtTagEncoding`](../../trusted/lean/Trusted/MirAst/Types.lean)
-- Rust capture IR (3):
+- Rust capture IR (4):
   [`AdtTagEncoding`](../../trusted/rustc-capture/src/ir/types.rs)
 
 | Lean Constructor | Rust IR Variant | Status |
 | --- | --- | --- |
+| `empty` | `Empty` | Captured & Modeled |
 | `single` | `Single` | Captured & Modeled |
 | `direct` | `Direct` | Captured & Modeled |
 | `niche` | `Niche` | Captured & Modeled |
@@ -170,9 +165,9 @@ and governed by
 
 ### Place Projections
 
-- Lean (6):
+- Lean (7):
   [`ProjectionElem`](../../trusted/lean/Trusted/MirAst/Places.lean)
-- Rust capture IR (5):
+- Rust capture IR (6):
   [`PlaceElem`](../../trusted/rustc-capture/src/ir/rvalues.rs)
 
 | Lean Constructor | Rust IR Variant | Status |
@@ -180,6 +175,7 @@ and governed by
 | `deref` | `Deref` | Captured & Modeled |
 | `field` | `Field` | Captured & Modeled |
 | `constantIndex` | `ConstantIndex` | Captured & Modeled |
+| `subslice` | `Subslice` | Captured & Modeled |
 | `downcast` | `Downcast` | Captured & Modeled |
 | `index` | `Index` | Captured & Modeled |
 | `unsupported` | — | Fail-Closed Sentinel |
@@ -296,9 +292,9 @@ and governed by
 
 ### Cast Kinds
 
-- Lean (7):
+- Lean (8):
   [`CastKind`](../../trusted/lean/Trusted/MirAst/Rvalues.lean)
-- Rust capture IR (7):
+- Rust capture IR (8):
   [`CastKind`](../../trusted/rustc-capture/src/ir/rvalues.rs)
 
 | Lean Constructor | Rust IR Variant | Status |
@@ -306,6 +302,7 @@ and governed by
 | `intToInt` | `IntToInt` | Captured & Modeled |
 | `ptrToPtr` | `PtrToPtr` | Captured & Modeled |
 | `intToPtr` | `IntToPtr` | Captured & Modeled |
+| `ptrToInt` | `PtrToInt` | Captured & Modeled |
 | `unsize` | `Unsize` | Captured & Modeled |
 | `boxAsRef` | `BoxAsRef` | Captured & Modeled |
 | `transmute` | `Transmute` | Captured & Modeled |
@@ -316,9 +313,9 @@ and governed by
 
 ### Statements
 
-- Lean (6):
+- Lean (8):
   [`StatementKind`](../../trusted/lean/Trusted/MirAst/Statements.lean)
-- Rust capture IR (7):
+- Rust capture IR (9):
   [`Statement`](../../trusted/rustc-capture/src/ir/rvalues.rs)
 
 | Lean Constructor | Rust IR Variant | Status |
@@ -328,6 +325,8 @@ and governed by
 | `storageDead` | `StorageDead` | Captured & Modeled |
 | `nop` | `Nop` | Captured & Modeled |
 | `placeMention` | `PlaceMention` | Captured & Modeled |
+| `intrinsicAssume` | `IntrinsicAssume` | Captured & Modeled |
+| `intrinsicCopyNonoverlapping` | `IntrinsicCopyNonoverlapping` | Captured & Modeled |
 | `unsupported` | — | Fail-Closed Sentinel |
 | — | `AssignPlace` | Capture-Only / Lowered |
 | — | `PlaceMentionPlace` | Capture-Only / Lowered |
@@ -405,9 +404,9 @@ and governed by
 
 ### Core Call Operations
 
-- Lean (98):
+- Lean (137):
   [`CoreCallOp`](../../trusted/lean/Trusted/MirAst/Terminators.lean)
-- Rust capture IR (98):
+- Rust capture IR (137):
   [`CoreCallOp`](../../trusted/rustc-capture/src/ir/terminators.rs)
 
 | Lean Constructor | Rust IR Variant | Status |
@@ -421,6 +420,10 @@ and governed by
 | `sliceIndexRangeFrom` | `SliceIndexRangeFrom` | Captured & Modeled |
 | `sliceIsEmpty` | `SliceIsEmpty` | Captured & Modeled |
 | `sliceSplitAt` | `SliceSplitAt` | Captured & Modeled |
+| `sliceAsPtr` | `SliceAsPtr` | Captured & Modeled |
+| `sliceAsMutPtr` | `SliceAsMutPtr` | Captured & Modeled |
+| `sliceFromRawParts` | `SliceFromRawParts` | Captured & Modeled |
+| `sliceFromRawPartsMut` | `SliceFromRawPartsMut` | Captured & Modeled |
 | `numIsMultipleOf` | `NumIsMultipleOf` | Captured & Modeled |
 | `numNextMultipleOf` | `NumNextMultipleOf` | Captured & Modeled |
 | `numDivCeil` | `NumDivCeil` | Captured & Modeled |
@@ -455,7 +458,12 @@ and governed by
 | `nonZeroNewUnchecked` | `NonZeroNewUnchecked` | Captured & Modeled |
 | `cmpMin` | `CmpMin` | Captured & Modeled |
 | `cmpMax` | `CmpMax` | Captured & Modeled |
+| `cmpClamp` | `CmpClamp` | Captured & Modeled |
 | `memReplace` | `MemReplace` | Captured & Modeled |
+| `memSwap` | `MemSwap` | Captured & Modeled |
+| `manuallyDropNew` | `ManuallyDropNew` | Captured & Modeled |
+| `manuallyDropIntoInner` | `ManuallyDropIntoInner` | Captured & Modeled |
+| `manuallyDropDeref` | `ManuallyDropDeref` | Captured & Modeled |
 | `memSizeOf` | `MemSizeOf` | Captured & Modeled |
 | `memZeroed` | `MemZeroed` | Captured & Modeled |
 | `memSizeOfVal` | `MemSizeOfVal` | Captured & Modeled |
@@ -476,12 +484,30 @@ and governed by
 | `refIntOrdCmp` | `RefIntOrdCmp` | Captured & Modeled |
 | `unitPartialEq` | `UnitPartialEq` | Captured & Modeled |
 | `ptrAdd` | `PtrAdd` | Captured & Modeled |
+| `ptrOffset` | `PtrOffset` | Captured & Modeled |
+| `ptrSub` | `PtrSub` | Captured & Modeled |
+| `ptrWrappingOffset` | `PtrWrappingOffset` | Captured & Modeled |
+| `ptrWrappingAdd` | `PtrWrappingAdd` | Captured & Modeled |
+| `ptrWrappingSub` | `PtrWrappingSub` | Captured & Modeled |
+| `ptrByteOffset` | `PtrByteOffset` | Captured & Modeled |
+| `ptrByteAdd` | `PtrByteAdd` | Captured & Modeled |
+| `ptrByteSub` | `PtrByteSub` | Captured & Modeled |
+| `ptrWrappingByteOffset` | `PtrWrappingByteOffset` | Captured & Modeled |
+| `ptrWrappingByteAdd` | `PtrWrappingByteAdd` | Captured & Modeled |
+| `ptrWrappingByteSub` | `PtrWrappingByteSub` | Captured & Modeled |
 | `ptrIsNull` | `PtrIsNull` | Captured & Modeled |
+| `ptrNull` | `PtrNull` | Captured & Modeled |
+| `ptrSliceFromRawParts` | `PtrSliceFromRawParts` | Captured & Modeled |
 | `ptrIsAligned` | `PtrIsAligned` | Captured & Modeled |
 | `ptrReadUnaligned` | `PtrReadUnaligned` | Captured & Modeled |
 | `ptrWriteUnaligned` | `PtrWriteUnaligned` | Captured & Modeled |
 | `ptrCopyNonoverlapping` | `PtrCopyNonoverlapping` | Captured & Modeled |
 | `ptrCopyFromNonoverlapping` | `PtrCopyFromNonoverlapping` | Captured & Modeled |
+| `ptrRead` | `PtrRead` | Captured & Modeled |
+| `ptrWrite` | `PtrWrite` | Captured & Modeled |
+| `ptrCopy` | `PtrCopy` | Captured & Modeled |
+| `ptrCopyFrom` | `PtrCopyFrom` | Captured & Modeled |
+| `ptrSwap` | `PtrSwap` | Captured & Modeled |
 | `nonNullNewUnchecked` | `NonNullNewUnchecked` | Captured & Modeled |
 | `usizeUncheckedSub` | `UsizeUncheckedSub` | Captured & Modeled |
 | `intToLeBytes` | `IntToLeBytes` | Captured & Modeled |
@@ -510,6 +536,18 @@ and governed by
 | `boxNew` | `BoxNew` | Captured & Modeled |
 | `partialEqNe` | `PartialEqNe` | Captured & Modeled |
 | `scalarClone` | `ScalarClone` | Captured & Modeled |
+| `unsafeCellNew` | `UnsafeCellNew` | Captured & Modeled |
+| `unsafeCellGet` | `UnsafeCellGet` | Captured & Modeled |
+| `unsafeCellRawGet` | `UnsafeCellRawGet` | Captured & Modeled |
+| `unsafeCellGetMut` | `UnsafeCellGetMut` | Captured & Modeled |
+| `unsafeCellIntoInner` | `UnsafeCellIntoInner` | Captured & Modeled |
+| `cellNew` | `CellNew` | Captured & Modeled |
+| `cellAsPtr` | `CellAsPtr` | Captured & Modeled |
+| `cellGet` | `CellGet` | Captured & Modeled |
+| `cellSet` | `CellSet` | Captured & Modeled |
+| `cellReplace` | `CellReplace` | Captured & Modeled |
+| `cellGetMut` | `CellGetMut` | Captured & Modeled |
+| `cellIntoInner` | `CellIntoInner` | Captured & Modeled |
 
 ### Sysroot Numeric Call Kinds
 

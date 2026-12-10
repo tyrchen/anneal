@@ -101,7 +101,7 @@ flowchart LR
 
 | Primitive | TCB location | Property owned | Failure / relaxation mode |
 | :--- | :--- | :--- | :--- |
-| **`ExecSeal`** | [`trusted/anneal-lean-host/src/sandbox.rs`](../../trusted/anneal-lean-host) (shared with [`trusted/audit/`](../../trusted/audit)) | Confines target-verification and repository Pass 2 Lean compiler and inspector children (repository Pass 1 relies on syntactic preflight), isolates staging directories, validates single-file promotion (Door 1), and verifies pre-audit integrity (`ArtifactLedger`). | Fail closed (`tool_failed`, exit `2`). Bypassed only via `--allow-unsandboxed-elaboration` (taints receipt). |
+| **`ExecSeal`** | [`trusted/cargo-anneal/src/sandbox.rs`](../../trusted/cargo-anneal) (shared with [`trusted/audit/`](../../trusted/audit)) | Confines target-verification and repository Pass 2 Lean compiler and inspector children (repository Pass 1 relies on syntactic preflight), isolates staging directories, validates single-file promotion (Door 1), and verifies pre-audit integrity (`ArtifactLedger`). | Fail closed (`tool_failed`, exit `2`). Bypassed only via `--allow-unsandboxed-elaboration` (taints receipt). |
 | **`ClaimAudit`** | [`trusted/audit/TrustedBoundary.lean`](../../trusted/audit) + 6 submodules (`Types.lean`: 22 toolchain imports) | Validates headers on all target modules, enforces pure declarative syntax on `Specification` modules only, and performs standalone 2-phase kernel replay (`loadExts := false`). | Fail closed (`proof_failed`, exit `1` for policy; `tool_failed`, exit `2` for kernel/operational error). Optional `--allow-sorry-in-proof` (Proof-only outside Phase 1; always taints). |
 | **`TaintMonoid`** | [`trusted/cargo-anneal/src/verify.rs`](../../trusted/cargo-anneal) | Projects active `--allow-*` relaxation flags and sandbox mode onto Receipt Schema v3 (`status`, `taint_reasons`, `elaboration_sandbox`, `sorry_declarations`, `deferred`). | Uniform Flag-Driven Taint Law: active `--allow-*` flag ⟺ present in `taint_reasons`. |
 
@@ -110,7 +110,7 @@ flowchart LR
 ### 3.1 Crate placement and `SandboxMode`
 
 Because `anneal-audit` depends on `cargo-anneal` with default features disabled,
-OS-sandboxing orchestration lives in `trusted/anneal-lean-host/src/sandbox.rs`
+OS-sandboxing orchestration lives in `trusted/cargo-anneal/src/sandbox.rs`
 (re-exported via `#[doc(hidden)] pub mod sandbox;`), delegating ELF `PT_INTERP`
 parsing to pure `core/elf.rs` and filesystem/process-env sanitization helpers to
 `sys_util.rs`. This replaces duplicated `bwrap` argument builders in
@@ -444,7 +444,7 @@ explicitly passed (producing a tainted Receipt v3).
     (discarding `.ir`/`.ir.sig`), and serialized Door 1 promotion atomically
     `fs::rename`s them into `stage/lib/` before unlocking downstream
     dependents.
-  - Inspectors: strictly `{"result.json"}` (≤ 64 MiB by default, configurable
+  - Inspectors: strictly `{"result.json"}` (≤ 128 MiB by default, configurable
     up to 1 GiB via `--max-inspector-output-bytes`), or an empty `out/`
     directory when Lean aborts before writing `result.json`, checked on **both**
     exit `0` and exit `1`.

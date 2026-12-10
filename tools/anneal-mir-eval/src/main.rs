@@ -56,6 +56,7 @@ fn format_ty(ty: &Ty) -> String {
         Ty::Int(ity) => ity.width.rust_name(ity.signed).into(),
         Ty::NonZero(ity) => format!("NonZero<{}>", ity.width.rust_name(ity.signed)),
         Ty::Float { width } => width.rust_name().into(),
+        Ty::Simd { elem, lanes, .. } => format!("Simd<{}, {lanes}>", elem.rust_name()),
         Ty::Enum(ety) => format!("enum#{}", ety.id),
         Ty::Struct(sty) => format!("struct#{}", sty.layout.id),
         Ty::OverflowPair(ity) => format!("({}, bool)", ity.width.rust_name(ity.signed)),

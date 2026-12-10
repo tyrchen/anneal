@@ -286,6 +286,7 @@ fn proj_elem_mentions_local_v2(elem: &ProjectionElem, lid: u32) -> bool {
         ProjectionElem::Deref
         | ProjectionElem::Field { .. }
         | ProjectionElem::ConstantIndex { .. }
+        | ProjectionElem::Subslice { .. }
         | ProjectionElem::Downcast { .. }
         | ProjectionElem::Unsupported => false,
     }
@@ -2922,6 +2923,61 @@ fn constant_index_offset(
     }
 }
 
+/// Bounds-checked `(start_idx, sub_len)` for `ProjectionElem::Subslice`,
+/// matching `Trusted.MirSemantics.subsliceRange` (`Step/PlacesV2.lean`).
+fn subslice_range(len: u64, from: u64, to: u64, from_end: bool) -> Result<(u64, u64), FaultDetail> {
+    if from_end {
+        let Some(sum) = from.checked_add(to) else {
+            return Err(FaultDetail::undefined_classified(
+                UbClass::OutOfBoundsMemoryAccess,
+                "subslice from_end sum overflow",
+            ));
+        };
+        if sum > len {
+            Err(FaultDetail::undefined_classified(
+                UbClass::OutOfBoundsMemoryAccess,
+                "subslice from_end out of bounds",
+            ))
+        } else {
+            Ok((from, len - sum))
+        }
+    } else if from > to || to > len {
+        Err(FaultDetail::undefined_classified(
+            UbClass::OutOfBoundsMemoryAccess,
+            "subslice out of bounds",
+        ))
+    } else {
+        Ok((from, to - from))
+    }
+}
+
+/// Step a dereferenced slice wide pointer `(ptr, len)` along a chain of
+/// `Subslice` projections, matching `Trusted.MirSemantics.sliceSubslicePtrV2`.
+fn slice_subslice_ptr_v2(
+    mem: &MemoryState,
+    elem_ty: &Ty,
+    ptr: PtrVal,
+    len: u64,
+    projs: &[ProjectionElem],
+) -> Result<(PtrVal, u64), FaultDetail> {
+    let mut cur_ptr = ptr;
+    let mut cur_len = len;
+    for elem in projs {
+        let ProjectionElem::Subslice { from, to, from_end } = elem else {
+            return Err(FaultDetail::unsupported(
+                "unsupported non-Subslice projection in slice subslice chain",
+            ));
+        };
+        let Some(elem_lay) = layout_of_array_elem_v2(elem_ty) else {
+            return Err(FaultDetail::unsupported("slice element has no Profile v2 layout"));
+        };
+        let (start_idx, sub_len) = subslice_range(cur_len, *from, *to, *from_end)?;
+        cur_ptr = ptr_add_in_mem(mem, elem_lay.size, cur_ptr, start_idx)?;
+        cur_len = sub_len;
+    }
+    Ok((cur_ptr, cur_len))
+}
+
 /// Read the `usize` index local of `ProjectionElem::Index`, matching
 /// `Trusted.MirSemantics.readIndexLocalV2` (`Step/PlacesV2.lean`).
 fn read_index_local_v2(
@@ -3033,22 +3089,33 @@ fn step_projected_ty_v2(ty: &Ty, projs: &[ProjectionElem]) -> Option<Ty> {
                 };
                 cur = *elem;
             }
+            ProjectionElem::Subslice { from, to, from_end } => {
+                let Ty::Array { elem, len } = cur else {
+                    return None;
+                };
+                let (_, sub_len) = subslice_range(len, *from, *to, *from_end).ok()?;
+                cur = Ty::Array { elem, len: sub_len };
+            }
             _ => return None,
         }
     }
     Some(cur)
 }
 
-/// Step the static `Ty` of an unsized slice pointee `[T]` along a leading
-/// element projection and trailing projections, matching
+/// Step the static `Ty` of an unsized slice pointee `[T]` along leading
+/// `Subslice` / element projections and trailing projections, matching
 /// `Trusted.MirSemantics.sliceProjectedTyV2` (`Step/PlacesV2.lean`).
 fn slice_projected_ty_v2(ty: &Ty, projs: &[ProjectionElem]) -> Option<Ty> {
     let Ty::Slice { elem } = ty else {
         return None;
     };
-    match projs {
-        [ProjectionElem::Index { .. } | ProjectionElem::ConstantIndex { .. }, rest @ ..] => {
-            step_projected_ty_v2(elem, rest)
+    let mut rest = projs;
+    while let [ProjectionElem::Subslice { .. }, tail @ ..] = rest {
+        rest = tail;
+    }
+    match rest {
+        [ProjectionElem::Index { .. } | ProjectionElem::ConstantIndex { .. }, tail @ ..] => {
+            step_projected_ty_v2(elem, tail)
         }
         _ => None,
     }
@@ -3134,6 +3201,30 @@ fn project_memory_layout_v2(
                 })?;
                 cur_ty = (**elem).clone();
             }
+            ProjectionElem::Subslice { from, to, from_end } => {
+                let Ty::Array { elem, len } = &cur_ty else {
+                    return Err(FaultDetail::unsupported(
+                        "unsupported chained projection after Deref in Profile v2",
+                    ));
+                };
+                let Some(elem_lay) = layout_of_array_elem_v2(elem) else {
+                    return Err(FaultDetail::unsupported("array element has no Profile v2 layout"));
+                };
+                let (start_idx, sub_len) = subslice_range(*len, *from, *to, *from_end)?;
+                let delta = start_idx.checked_mul(elem_lay.size).ok_or_else(|| {
+                    FaultDetail::undefined_classified(
+                        UbClass::OutOfBoundsMemoryAccess,
+                        "array subslice byte offset overflow",
+                    )
+                })?;
+                off = off.checked_add(delta).ok_or_else(|| {
+                    FaultDetail::undefined_classified(
+                        UbClass::OutOfBoundsMemoryAccess,
+                        "array subslice byte offset overflow",
+                    )
+                })?;
+                cur_ty = Ty::Array { elem: elem.clone(), len: sub_len };
+            }
             _ => {
                 return Err(FaultDetail::unsupported(
                     "unsupported chained projection after Deref in Profile v2",
@@ -3154,7 +3245,20 @@ fn slice_elem_addr_v2(
     len: u64,
     rest: &[ProjectionElem],
 ) -> Result<(Ty, u64, u64), FaultDetail> {
-    let [ProjectionElem::ConstantIndex { offset, min_length, from_end }, tail @ ..] = rest else {
+    let mut cur_ptr = ptr;
+    let mut cur_len = len;
+    let mut cur_rest = rest;
+    while let [ProjectionElem::Subslice { from, to, from_end }, tail @ ..] = cur_rest {
+        let Some(elem_lay) = layout_of_array_elem_v2(elem_ty) else {
+            return Err(FaultDetail::unsupported("slice element has no Profile v2 layout"));
+        };
+        let (start_idx, sub_len) = subslice_range(cur_len, *from, *to, *from_end)?;
+        cur_ptr = ptr_add_in_mem(mem, elem_lay.size, cur_ptr, start_idx)?;
+        cur_len = sub_len;
+        cur_rest = tail;
+    }
+    let [ProjectionElem::ConstantIndex { offset, min_length, from_end }, tail @ ..] = cur_rest
+    else {
         return Err(FaultDetail::unsupported(
             "unsupported chained projection after Deref in Profile v2",
         ));
@@ -3162,9 +3266,9 @@ fn slice_elem_addr_v2(
     let Some(elem_lay) = layout_of_array_elem_v2(elem_ty) else {
         return Err(FaultDetail::unsupported("slice element has no Profile v2 layout"));
     };
-    let idx = constant_index_offset(len, *offset, *min_length, *from_end)?;
+    let idx = constant_index_offset(cur_len, *offset, *min_length, *from_end)?;
     let (leaf_ty, sub_off) = project_memory_layout_v2(elem_ty, tail)?;
-    let Some(aid) = ptr.alloc_id else {
+    let Some(aid) = cur_ptr.alloc_id else {
         return Err(FaultDetail::unsupported(
             "provenance-free slice element projection unsupported",
         ));
@@ -3181,7 +3285,7 @@ fn slice_elem_addr_v2(
             "slice element byte offset overflow",
         )
     })?;
-    let elem_off = ptr.offset_bytes.checked_add(elem_delta).ok_or_else(|| {
+    let elem_off = cur_ptr.offset_bytes.checked_add(elem_delta).ok_or_else(|| {
         FaultDetail::undefined_classified(
             UbClass::OutOfBoundsMemoryAccess,
             "slice element byte offset overflow",
@@ -3759,6 +3863,7 @@ fn copy_repr_of_ty_v2(ty: &Ty) -> CopyReprV2 {
         Ty::OverflowPair(_)
         | Ty::NonZero(_)
         | Ty::Float { .. }
+        | Ty::Simd { .. }
         | Ty::Struct(_)
         | Ty::Vec { .. }
         | Ty::Box { .. }
@@ -3918,6 +4023,7 @@ fn overlap_abi_repr_v2(ty: &Ty) -> OverlapAbiReprV2 {
         Ty::Struct(_)
         | Ty::NonZero(_)
         | Ty::Float { .. }
+        | Ty::Simd { .. }
         | Ty::Vec { .. }
         | Ty::Box { .. }
         | Ty::RecAdt { .. }
@@ -5060,6 +5166,7 @@ fn read_place_v2(
         }
         [
             ProjectionElem::ConstantIndex { .. }
+            | ProjectionElem::Subslice { .. }
             | ProjectionElem::Index { .. }
             | ProjectionElem::Unsupported,
             ..,
@@ -5454,6 +5561,21 @@ fn eval_ref_rvalue_v2(
                         "Ref slice reborrow local does not hold slice pointer",
                     ));
                 };
+                if !resolved_rest.is_empty()
+                    && resolved_rest.iter().all(|e| matches!(e, ProjectionElem::Subslice { .. }))
+                {
+                    let expected = Ty::Ref { mutability: req_mut, pointee: pointee.clone() };
+                    if !dst_ty.structural_eq(&expected) {
+                        return Err(FaultDetail::unsupported(
+                            "reborrow destination type disagrees with projected slice subslice",
+                        ));
+                    }
+                    let (new_ptr, new_len) =
+                        slice_subslice_ptr_v2(mem, elem, ptr, len, &resolved_rest)?;
+                    let rv = Val::SlicePtr { ptr: new_ptr, len: new_len };
+                    ref_valid_in_mem(mem, endian, req_mut, pointee, &rv)?;
+                    return Ok(rv);
+                }
                 slice_elem_addr_v2(mem, elem, ptr, len, &resolved_rest)?
             } else {
                 let Some(pt_lay) = layout_of_array_elem_v2(pointee) else {
@@ -5652,6 +5774,19 @@ fn eval_address_of_rvalue_v2(
                         "AddressOf slice reborrow local does not hold slice pointer",
                     ));
                 };
+                if !resolved_rest.is_empty()
+                    && resolved_rest.iter().all(|e| matches!(e, ProjectionElem::Subslice { .. }))
+                {
+                    let expected = Ty::RawPtr { mutability: req_mut, pointee: pointee.clone() };
+                    if !dst_ty.structural_eq(&expected) {
+                        return Err(FaultDetail::unsupported(
+                            "AddressOf destination type disagrees with projected slice subslice",
+                        ));
+                    }
+                    let (new_ptr, new_len) =
+                        slice_subslice_ptr_v2(mem, elem, ptr, len, &resolved_rest)?;
+                    return Ok(Val::SlicePtr { ptr: new_ptr, len: new_len });
+                }
                 slice_elem_addr_v2(mem, elem, ptr, len, &resolved_rest)?
             } else {
                 let Some(pt_lay) = layout_of_array_elem_v2(pointee) else {
@@ -6001,7 +6136,7 @@ fn eval_rvalue_v2(
             if !dst_ty.structural_eq(ty) {
                 return Err(FaultDetail::unsupported("IntToPtr destination type mismatch"));
             }
-            let Ty::RawPtr { pointee, .. } = ty else {
+            let Ty::RawPtr { mutability: cast_mut, pointee } = ty else {
                 return Err(FaultDetail::unsupported("IntToPtr target must be raw pointer"));
             };
             if pointee.is_unsized() {
@@ -6009,20 +6144,96 @@ fn eval_rvalue_v2(
             }
             let (src_ty, slot_val) =
                 eval_operand_to_slot_v2(body_locals, locals, moved, mem, operand, endian)?;
-            match (src_ty, slot_val) {
+            let addr: u64 = match (src_ty, slot_val) {
                 (ty_src, ReadSlotVal::Init(Val::Scalar(sv))) if ty_src.is_usize() => {
-                    Ok(Val::Ptr(PtrVal {
-                        alloc_id: None,
-                        offset_bytes: sv.truncated_bits() as u64,
-                        width: IntWidth::Isize,
-                    }))
+                    sv.truncated_bits() as u64
                 }
-                (_, ReadSlotVal::Uninit(class)) => Err(FaultDetail::undefined_classified(
-                    class,
-                    "IntToPtr reading uninitialized address",
-                )),
-                _ => Err(FaultDetail::unsupported("IntToPtr requires usize operand")),
+                (Ty::Int(_), ReadSlotVal::Init(Val::Scalar(sv))) => {
+                    let usize_ty =
+                        Ty::Int(crate::ir::IntTy { width: IntWidth::Isize, signed: false });
+                    let Val::Scalar(usv) =
+                        eval_int_to_int_cast(CastKind::IntToInt, &Val::Scalar(sv), &usize_ty)?
+                    else {
+                        return Err(FaultDetail::unsupported("IntToPtr usize conversion failed"));
+                    };
+                    usv.truncated_bits() as u64
+                }
+                (_, ReadSlotVal::Uninit(class)) => {
+                    return Err(FaultDetail::undefined_classified(
+                        class,
+                        "IntToPtr reading uninitialized address",
+                    ));
+                }
+                _ => return Err(FaultDetail::unsupported("IntToPtr requires integer operand")),
+            };
+            match mem.find_exposed_alloc_at(addr) {
+                None => Ok(Val::Ptr(PtrVal {
+                    alloc_id: None,
+                    offset_bytes: addr,
+                    width: IntWidth::Isize,
+                })),
+                Some((aid, off, exp_mut)) => {
+                    if *cast_mut == Mutability::Mut && exp_mut == Mutability::Shared {
+                        Err(FaultDetail::unsupported(
+                            "IntToPtr cannot upgrade shared-exposed allocation to *mut",
+                        ))
+                    } else {
+                        Ok(Val::Ptr(PtrVal {
+                            alloc_id: Some(aid),
+                            offset_bytes: off,
+                            width: IntWidth::Isize,
+                        }))
+                    }
+                }
             }
+        }
+        Rvalue::Cast { cast_kind: CastKind::PtrToInt, operand, ty } => {
+            if !dst_ty.structural_eq(ty) {
+                return Err(FaultDetail::unsupported("PtrToInt destination type mismatch"));
+            }
+            let Ty::Int(dst_int) = ty else {
+                return Err(FaultDetail::unsupported("PtrToInt target must be integer"));
+            };
+            let (src_ty, slot_val) =
+                eval_operand_to_slot_v2(body_locals, locals, moved, mem, operand, endian)?;
+            let ReadSlotVal::Init(src_val) = slot_val else {
+                let ReadSlotVal::Uninit(class) = slot_val else { unreachable!() };
+                return Err(FaultDetail::undefined_classified(
+                    class,
+                    "PtrToInt reading uninitialized pointer",
+                ));
+            };
+            let (Ty::RawPtr { mutability: src_mut, pointee }, Val::Ptr(p)) = (src_ty, src_val)
+            else {
+                return Err(FaultDetail::unsupported("PtrToInt requires thin raw pointer"));
+            };
+            if pointee.is_unsized() {
+                return Err(FaultDetail::unsupported("PtrToInt source must be sized"));
+            }
+            let addr64: u64 = match p.alloc_id {
+                None => p.offset_bytes,
+                Some(aid) => {
+                    if let Some(a) = mem.find(aid) {
+                        if !crate::memory::alloc_addr_representable(a) {
+                            return Err(FaultDetail::unsupported(
+                                "PtrToInt allocation not address-representable",
+                            ));
+                        }
+                        let live = a.live;
+                        if live {
+                            mem.mark_alloc_exposed(aid, src_mut);
+                        }
+                        crate::memory::alloc_base_addr(aid).wrapping_add(p.offset_bytes)
+                    } else if aid == 0 || aid >= crate::memory::ALLOC_BASE_ADDR_STRIDE {
+                        return Err(FaultDetail::unsupported(
+                            "PtrToInt dangling alloc_id outside representable range",
+                        ));
+                    } else {
+                        crate::memory::alloc_base_addr(aid).wrapping_add(p.offset_bytes)
+                    }
+                }
+            };
+            Ok(Val::Scalar(ScalarVal::new(dst_int.width, dst_int.signed, addr64 as u128)))
         }
         Rvalue::Discriminant { place } => eval_discriminant_rvalue(
             body_locals,
@@ -7114,6 +7325,76 @@ mod overlapping_copy_class_tests {
         assert_eq!(
             overlapping_copy_ub_class_v2(&non_inflated_padded, &mem),
             UbClass::OverlappingMemoryCopy
+        );
+    }
+
+    #[test]
+    fn subslice_range_and_projection_parity() {
+        assert_eq!(subslice_range(5, 1, 1, true), Ok((1, 3)));
+        assert_eq!(subslice_range(2, 1, 1, true), Ok((1, 0)));
+        assert_eq!(subslice_range(5, 1, 4, false), Ok((1, 3)));
+        assert_eq!(subslice_range(3, 3, 3, false), Ok((3, 0)));
+        assert!(matches!(
+            subslice_range(1, 1, 1, true),
+            Err(FaultDetail { kind: FaultKind::Undefined, .. })
+        ));
+        assert!(matches!(
+            subslice_range(5, 4, 2, false),
+            Err(FaultDetail { kind: FaultKind::Undefined, .. })
+        ));
+        assert!(matches!(
+            subslice_range(5, 1, 6, false),
+            Err(FaultDetail { kind: FaultKind::Undefined, .. })
+        ));
+
+        let u16_ty = Ty::Int(IntTy { width: IntWidth::I16, signed: false });
+        let arr5 = Ty::Array { elem: Box::new(u16_ty.clone()), len: 5 };
+        let arr3 = Ty::Array { elem: Box::new(u16_ty.clone()), len: 3 };
+        assert_eq!(
+            project_memory_layout_v2(
+                &arr5,
+                &[ProjectionElem::Subslice { from: 1, to: 4, from_end: false }],
+            ),
+            Ok((arr3, 2))
+        );
+        assert_eq!(
+            project_memory_layout_v2(
+                &arr5,
+                &[
+                    ProjectionElem::Subslice { from: 1, to: 4, from_end: false },
+                    ProjectionElem::ConstantIndex { offset: 2, min_length: 3, from_end: false },
+                ],
+            ),
+            Ok((u16_ty.clone(), 6))
+        );
+
+        let mut mem = MemoryState::empty();
+        let alloc_id = mem
+            .try_allocate_rodata(vec![AllocByte::Init { byte: 0, prov: None }; 10], 1)
+            .expect("allocate slice rodata");
+        let base_ptr = PtrVal { alloc_id: Some(alloc_id), offset_bytes: 0, width: IntWidth::Isize };
+        assert_eq!(
+            slice_subslice_ptr_v2(
+                &mem,
+                &u16_ty,
+                base_ptr,
+                5,
+                &[ProjectionElem::Subslice { from: 1, to: 1, from_end: true }],
+            ),
+            Ok((PtrVal { alloc_id: Some(alloc_id), offset_bytes: 2, width: IntWidth::Isize }, 3))
+        );
+        assert_eq!(
+            slice_elem_addr_v2(
+                &mem,
+                &u16_ty,
+                base_ptr,
+                5,
+                &[
+                    ProjectionElem::Subslice { from: 1, to: 1, from_end: true },
+                    ProjectionElem::ConstantIndex { offset: 2, min_length: 3, from_end: false },
+                ],
+            ),
+            Ok((u16_ty, alloc_id, 6))
         );
     }
 

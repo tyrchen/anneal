@@ -280,7 +280,7 @@ under five invariants (with optional target hardening to require all three
    false` (`Some(toml::Value::Boolean(false))`); `publish = ["..."]`, `publish =
    true`, and omitted `publish` all fail closed.
 3. **Build-Script, Proc-Macro, and Override Prohibition:**
-   `trusted/anneal-lean-host/build.rs` is required as a regular file to emit
+   `trusted/cargo-anneal/build.rs` is required as a regular file to emit
    `$OUT_DIR/bundled_resources.rs` and `$OUT_DIR/bundled_theory.json`
    deterministically; neither zone may set `package.build` or
    `package.workspace`, and no other crate in either zone may contain
@@ -487,7 +487,7 @@ impl StagedWorkspace {
      orphaned `pgid` member outlives `run()`).
    - *Session- and PGID-detached `ExecSeal` grandchildren* (`bwrap` and
      Landlock-confined `lean`, plus unsandboxed Linux `lean` spawns): In
-     `trusted/anneal-lean-host/src/sandbox.rs`, `apply_process_hygiene` places
+     `trusted/cargo-anneal/src/sandbox.rs`, `apply_process_hygiene` places
      sandboxed children into distinct sessions or process groups via `setsid()`
      / `setpgid(0, 0)` (`PGID != pgid`) and registers kernel
      `prctl(PR_SET_PDEATHSIG, SIGKILL)` (alongside `bwrap --die-with-parent` and

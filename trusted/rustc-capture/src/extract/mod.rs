@@ -36,11 +36,11 @@ use rustc_span::def_id::LocalDefId;
 use crate::ir;
 
 pub(crate) use crate::mir_shared::{
-    canonical_def_path, canonical_def_path_with_args, check_nested_mut_ref_copies, codegen_attrs,
-    codegen_attrs_for_def, codegen_attrs_for_def_with_options, core_def_path,
-    find_shadowed_impl_header_component, find_shadowed_local_def_in_args, instance_path,
-    is_core_range, is_uninstantiated_callable, item_identity, local_def_shadowed_external_crate,
-    sysroot_core_crate,
+    CoreRange, canonical_def_path, canonical_def_path_with_args, check_nested_mut_ref_copies,
+    codegen_attrs, codegen_attrs_for_def, codegen_attrs_for_def_with_options, core_def_path,
+    core_range, find_shadowed_impl_header_component, find_shadowed_local_def_in_args,
+    instance_path, is_core_range, is_uninstantiated_callable, item_identity,
+    local_def_shadowed_external_crate, sysroot_core_crate,
 };
 pub(crate) use types::{BodyDynInfo, check_trait_def_flags};
 pub use crate::mir_shared::{enum_id, struct_id};
@@ -63,6 +63,16 @@ use rvalues::{eval_required_consts, statement};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Target of a [`RawTerminator::LocalCallNe`] or
+/// [`RawTerminator::LocalCallVia`]: either a non-generic crate-local
+/// definition keyed in `body_indices` or a monomorphic instance slot in
+/// [`ExtractedBody::instances`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CalleeRef {
+    Local(LocalDefId),
+    Instance(usize),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RawTerminator {
     Resolved(ir::Terminator),
@@ -84,19 +94,20 @@ pub(crate) enum RawTerminator {
         unwind: ir::UnwindAction,
     },
     /// The provided `PartialEq::ne`, executed as a call to the crate-local
-    /// `eq` item `eq_callee` ([`calls::default_partial_eq_ne`]).
+    /// `eq` item or monomorphic instance `eq_callee`
+    /// ([`calls::default_partial_eq_ne`]).
     LocalCallNe {
-        eq_callee: LocalDefId,
+        eq_callee: CalleeRef,
         args: Vec<ir::Operand>,
         dst: u32,
         target: Option<u32>,
         unwind: ir::UnwindAction,
     },
-    /// A sysroot call executed as its call of the crate-local `callee`
-    /// ([`ir::Terminator::CallVia`]).
+    /// A sysroot call executed as its call of the crate-local `callee` item
+    /// or monomorphic instance ([`ir::Terminator::CallVia`]).
     LocalCallVia {
         via: ir::CallVia,
-        callee: LocalDefId,
+        callee: CalleeRef,
         args: Vec<ir::Operand>,
         dst: u32,
         target: Option<u32>,
@@ -115,7 +126,7 @@ pub(crate) struct ExtractedBody<'tcx> {
     abi: ir::AbiKind,
     local_callees: Vec<LocalDefId>,
     /// The distinct generic-function instances this body calls, indexed by
-    /// [`RawTerminator::InstanceCall::slot`].
+    /// [`RawTerminator::InstanceCall::slot`] and [`CalleeRef::Instance`].
     instances: Vec<ty::Instance<'tcx>>,
     callees: BTreeSet<String>,
     ffi_export: Option<crate::ffi_exports::ExtractedFfiExport>,
@@ -136,10 +147,12 @@ impl<'tcx> ExtractedBody<'tcx> {
         &self.instances
     }
 
-    /// Resolve calls to body indices: a [`RawTerminator::LocalCall`] (and its
-    /// `Ne`/`Via` forms) through `body_indices`, keyed by definition, and a
-    /// [`RawTerminator::InstanceCall`] through `instance_indices`, the body
-    /// index of each entry of [`Self::instances`].
+    /// Resolve calls to body indices: definition-keyed calls
+    /// ([`RawTerminator::LocalCall`] and [`CalleeRef::Local`] targets of
+    /// `LocalCallNe`/`LocalCallVia`) through `body_indices`, and instance
+    /// calls ([`RawTerminator::InstanceCall`] and [`CalleeRef::Instance`])
+    /// through `instance_indices`, the body index of each entry of
+    /// [`Self::instances`].
     pub(crate) fn resolve(
         self,
         body_indices: &BTreeMap<u32, usize>,
@@ -219,10 +232,11 @@ impl<'tcx> ExtractedBody<'tcx> {
                         target,
                         unwind,
                     } => {
-                        let key = eq_callee.local_def_index.as_u32();
-                        let body_index = *body_indices.get(&key).ok_or_else(|| {
-                            format!("resolved body index missing for local callee {eq_callee:?}")
-                        })?;
+                        let body_index = resolve_callee_ref(
+                            eq_callee,
+                            body_indices,
+                            instance_indices,
+                        )?;
                         ir::Terminator::CallNe {
                             eq_callee: body_index,
                             args,
@@ -239,10 +253,11 @@ impl<'tcx> ExtractedBody<'tcx> {
                         target,
                         unwind,
                     } => {
-                        let key = callee.local_def_index.as_u32();
-                        let body_index = *body_indices.get(&key).ok_or_else(|| {
-                            format!("resolved body index missing for local callee {callee:?}")
-                        })?;
+                        let body_index = resolve_callee_ref(
+                            callee,
+                            body_indices,
+                            instance_indices,
+                        )?;
                         ir::Terminator::CallVia {
                             via,
                             callee: body_index,
@@ -272,6 +287,26 @@ impl<'tcx> ExtractedBody<'tcx> {
         )?
         .with_tb_local_facts(self.tb_local_facts)?;
         Ok((body, self.ffi_export))
+    }
+}
+
+fn resolve_callee_ref(
+    callee: CalleeRef,
+    body_indices: &BTreeMap<u32, usize>,
+    instance_indices: &[usize],
+) -> Result<usize> {
+    match callee {
+        CalleeRef::Local(local) => {
+            let key = local.local_def_index.as_u32();
+            body_indices
+                .get(&key)
+                .copied()
+                .ok_or_else(|| format!("resolved body index missing for local callee {local:?}"))
+        }
+        CalleeRef::Instance(slot) => instance_indices
+            .get(slot)
+            .copied()
+            .ok_or_else(|| format!("resolved body index missing for instance callee {slot}")),
     }
 }
 
@@ -668,7 +703,7 @@ fn body_inner_in_mode<'tcx>(
     // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_abi/src/extern_abi.rs#L31-L32
     // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_target/src/spec/abi_map.rs#L108-L117
     let abi = admitted_abi_kind(tcx, signature, allow_foreign_exports)?;
-    closures::check_closure_escapes(tcx, def, body)?;
+    closures::check_closure_escapes(tcx, def, instance, body)?;
     atomic::check_body(tcx, body)?;
     // Codegen attributes can make calls execute another definition or add
     // entry and link-time obligations that the signature does not record.
@@ -851,26 +886,24 @@ fn body_inner_in_mode<'tcx>(
             statements.extend(closure_temps.take_prelude());
             if let RawTerminator::LocalCall { callee, .. }
             | RawTerminator::LocalCallNe {
-                eq_callee: callee, ..
+                eq_callee: CalleeRef::Local(callee),
+                ..
             }
-            | RawTerminator::LocalCallVia { callee, .. } = &terminator
+            | RawTerminator::LocalCallVia {
+                callee: CalleeRef::Local(callee),
+                ..
+            } = &terminator
                 && seen_callees.insert(callee.local_def_index.as_u32())
             {
                 local_callees.push(*callee);
                 // A `CallNe` or `CallVia` callee is reached through a sysroot
                 // method that `collect_block_callees` does not see through,
                 // so record its identity here too: sharding orders bodies
-                // and computes callee shards from `callees`. Every such
-                // callee has no generics, so its identity is
-                // `item_identity`, as for a `Body`.
+                // and computes callee shards from `callees`. An
+                // uninstantiated callee's identity is `item_identity`, as
+                // for a `Body`; monomorphic `CalleeRef::Instance` targets
+                // are recorded from `instances` below.
                 callees.insert(item_identity(tcx, callee.to_def_id()));
-            }
-            // `collect_block_callees` sees the call operand of a provided
-            // `PartialEq::ne`, which resolves to the non-local `core` item, so
-            // it records no edge. Record the crate-local `eq` that `CallNe`
-            // runs, so sharding's call graph sees the edge.
-            if let RawTerminator::LocalCallNe { eq_callee, .. } = &terminator {
-                callees.insert(item_identity(tcx, eq_callee.to_def_id()));
             }
             Ok((statements, terminator))
         })

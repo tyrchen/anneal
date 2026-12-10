@@ -117,3 +117,87 @@ replacement = """
             let _ = (target, erased_cleanup_blocks);
             if true {"""
 unit_test_name = "family::lower::tests::cleanup_unwind_edge_requires_erased_target_in_family"
+
+[[guards]]
+guard_id = "extract_family_mem_zeroed_non_null_refused"
+target_file = "trusted/rustc-capture/src/family/lower.rs"
+mode = "unit"
+description = "LoweringCtx::lower_core_call refuses core::mem::zeroed on NonNull<T> so null NonNull stays fail-closed in family capture"
+anchor = """
+            "core::mem::zeroed" => {
+                let raw = self.normalize_ty(arg_ty(0)?)?;
+                if is_nonnull_ptr_ty(self.tcx, raw) {
+                    return Err(format!("unsupported `{path}` type `{raw:?}`: null NonNull"));
+                }"""
+replacement = """
+            "core::mem::zeroed" => {
+                let raw = self.normalize_ty(arg_ty(0)?)?;
+                if false && is_nonnull_ptr_ty(self.tcx, raw) {
+                    return Err(format!("unsupported `{path}` type `{raw:?}`: null NonNull"));
+                }"""
+unit_test_name = "family::lower::tests::mem_zeroed_non_null_in_family_fails_closed"
+
+[[guards]]
+guard_id = "extract_family_required_const_non_unit_refused"
+target_file = "trusted/rustc-capture/src/family/const_skel.rs"
+mode = "unit"
+description = "lower_generic_required_const refuses non-unit generic required constants instead of collapsing them to unit"
+anchor = """
+    let norm_cty = ctx.normalize_ty(raw_cty)?;
+    if !norm_cty.is_unit() {
+        return Err(format!(
+            "non-unit generic required const `{constant:?}` of type `{norm_cty:?}` is unsupported"
+        ));
+    }"""
+replacement = """
+    let norm_cty = ctx.normalize_ty(raw_cty)?;
+    if false && !norm_cty.is_unit() {
+        return Err(format!(
+            "non-unit generic required const `{constant:?}` of type `{norm_cty:?}` is unsupported"
+        ));
+    }"""
+unit_test_name = "family::lower::tests::unmodeled_generic_required_const_in_family_fails_closed"
+
+[[guards]]
+guard_id = "extract_family_required_const_cycle_refused"
+target_file = "trusted/rustc-capture/src/family/const_skel.rs"
+mode = "unit"
+description = "check_acyclic_and_clean_unwinds refuses loops/cycles in generic required_consts CFGs so fuel-bounded ConstSkel never silently truncates"
+anchor = """
+        match state[bb] {
+            1 => {
+                return Err(format!("loop or cycle in const `{def_path}` CFG is unsupported"));
+            }
+            2 => return Ok(()),
+            _ => {}
+        }"""
+replacement = """
+        match state[bb] {
+            1 | 2 => return Ok(()),
+            _ => {}
+        }"""
+unit_test_name = "family::lower::tests::unmodeled_generic_required_const_in_family_fails_closed"
+
+[[guards]]
+guard_id = "extract_family_gen_args_eval_required_consts"
+target_file = "trusted/rustc-capture/src/family/lower.rs"
+mode = "unit"
+description = "extract_closed_gen_args evaluates instantiated mir_body.required_consts via audited CTFE so failing generic const assertions reject closed instances"
+anchor = """
+    for const_op in inst_req_consts {
+        let inst_const = instance
+            .try_instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                mono_env,
+                ty::EarlyBinder::bind(const_op.const_),
+            )
+            .map_err(|_| {
+                format!("unnormalizable instantiated required const `{:?}`", const_op.const_)
+            })?;
+        let _ = ctfe::eval_mir_const_audited(tcx, mono_env, inst_const, const_op.span)?;
+    }"""
+replacement = """
+    for _const_op in inst_req_consts {
+        // Mutation: skip CTFE evaluation of instantiated required_consts.
+    }"""
+unit_test_name = "family::lower::tests::failing_generic_required_const_at_concrete_instance_fails_gen_args"

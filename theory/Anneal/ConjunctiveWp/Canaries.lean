@@ -212,7 +212,7 @@ theorem canary_asymmetric_twoPass_and_conj_verified :
       locals := [.immediate (some .unit)]
     }]
     callerMem := ⟨[]⟩
-    mem := ⟨2, []⟩ }
+    mem := ⟨2, [], []⟩ }
 
 /-- State invariant pinning execution to `stateSelfLoop0`. -/
 @[expose] def invSelfLoop0 (s : State) : Prop :=

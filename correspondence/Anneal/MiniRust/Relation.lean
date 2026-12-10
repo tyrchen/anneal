@@ -189,6 +189,7 @@ private theorem band_split_rel {a b : Bool} (h : (a && b) = true) :
 theorem adtTagEncoding_eq_of_beq {a b : AdtTagEncoding}
     (h : AdtTagEncoding.beq a b = true) : a = b := by
   cases a with
+  | empty => cases b <;> first | rfl | cases h
   | single => cases b <;> first | rfl | cases h
   | direct => cases b <;> first | rfl | cases h
   | niche u1 f1 l1 s1 =>
@@ -201,7 +202,7 @@ theorem adtTagEncoding_eq_of_beq {a b : AdtTagEncoding}
       have k1 := band_split_rel k2.1
       rw [Nat.eq_of_beq_eq_true k1.1, Nat.eq_of_beq_eq_true k1.2,
         Nat.eq_of_beq_eq_true k2.2, Nat.eq_of_beq_eq_true k3.2]
-    | single | direct => cases h
+    | empty | single | direct => cases h
 
 theorem adtEnumLayout_eq_of_beq {a b : AdtEnumLayout}
     (h : AdtEnumLayout.beq a b = true) : a = b := by
@@ -369,6 +370,40 @@ theorem mirTy_eq_of_beq : ∀ {a b : MirTy}, MirTy.beq a b = true → a = b
       rw [Nat.eq_of_beq_eq_true h]
     | _ => cases h
   | .fmtFormatter, b, h => by cases b <;> first | rfl | cases h
+  | .simd e1 n1 a1, b, h => by
+    cases b with
+    | simd e2 n2 a2 =>
+      dsimp only [MirTy.beq] at h
+      cases he : SimdElemTy.beq e1 e2 with
+      | false => rw [he] at h; cases h
+      | true =>
+        rw [he] at h
+        change (Nat.beq n1 n2 && Nat.beq a1 a2) = true at h
+        cases hn : Nat.beq n1 n2 with
+        | false => rw [hn] at h; cases h
+        | true =>
+          rw [hn] at h
+          change Nat.beq a1 a2 = true at h
+          have heEq : e1 = e2 := by
+            cases e1 with
+            | int w1 s1 =>
+              cases e2 with
+              | int w2 s2 =>
+                dsimp only [SimdElemTy.beq] at he
+                cases hw : IntWidth.beq w1 w2 with
+                | false => rw [hw] at he; cases he
+                | true =>
+                  rw [hw] at he
+                  rw [intWidth_eq_of_beq hw, bool_eq_of_beq he]
+              | float _ => cases he
+            | float w1 =>
+              cases e2 with
+              | float w2 =>
+                dsimp only [SimdElemTy.beq] at he
+                cases w1 <;> cases w2 <;> first | rfl | cases he
+              | int _ _ => cases he
+          rw [heEq, Nat.eq_of_beq_eq_true hn, Nat.eq_of_beq_eq_true h]
+    | _ => cases h
   | .unsupported, b, h => by cases b <;> first | rfl | cases h
 
 theorem mirTyList_eq_of_beq : ∀ {l1 l2 : List MirTy}, MirTy.beqList l1 l2 = true → l1 = l2
@@ -1914,7 +1949,8 @@ theorem mrDecode_replicate_uninit_none (ty : MirTy)
   | never => rfl
   | unit => cases hnonZst
   | vec _ | box _ | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases hty
+  | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+  | simd _ _ _ => cases hty
   | enum ety =>
     dsimp only [isSupportedScalarOrUnitTy] at hty
     dsimp only [isInhabitedZstTy, isZstEnumTy] at hnonZst
@@ -2023,7 +2059,8 @@ theorem translateTy_validSize_and_alignPos (ty : MirTy)
       | _ => cases hty
   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | range _ | rangeTo _ | rangeFrom _
   | option _ | vec _ | box _ | unsupported | struct_ _ _ | recAdt _ _
-  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _
+  | fmtFormatter | simd _ _ _ =>
     cases hty
 
 /-! ## State Relation (`StateRel`) and Memory Invariants -/
@@ -2509,7 +2546,8 @@ theorem liveUninitSlot_isImmediate (ty : MirTy) :
   | ref _ _ => exact ⟨none, rfl⟩
   | rawPtr _ _ | slice _ | str | array _ _ | range _ | rangeTo _ | rangeFrom _
   | option _ | vec _ | box _ | struct_ _ _ | recAdt _ _
-  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => exact ⟨none, rfl⟩
+  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _
+  | fmtFormatter | simd _ _ _ => exact ⟨none, rfl⟩
   | tuple _ => exact ⟨none, rfl⟩
   | unsupported => exact ⟨none, rfl⟩
 
@@ -2610,7 +2648,8 @@ theorem liveUninitSlot_slotRel (exact : Bool) (mem : MrMemory) (ty : MirTy)
       rfl, hlive, rfl, fun _ => rfl⟩
   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | range _ | rangeTo _ | rangeFrom _
   | option _ | vec _ | box _ | unsupported | struct_ _ _ | recAdt _ _
-  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _
+  | fmtFormatter | simd _ _ _ =>
     cases hty
 
 theorem localMapRemove_of_none (k : LocalName) (m : LocalMap)

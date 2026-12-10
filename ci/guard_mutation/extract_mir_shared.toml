@@ -264,16 +264,12 @@ replacement = "        mir::BinOp::ShrUnchecked => ir::BinOp::Shr,"
 unit_test_name = "extract::tests::operator_and_cast_extractors_admit_modeled_variants_and_refuse_others"
 
 [[guards]]
-guard_id = "extract_reject_expose_provenance_cast"
+guard_id = "extract_preserve_expose_provenance_cast"
 target_file = "trusted/rustc-capture/src/mir_shared.rs"
 mode = "unit"
-description = "cast_kind() rejects CastKind::PointerExposeProvenance"
-anchor = """
-        mir::CastKind::PointerExposeProvenance
-        | mir::CastKind::PointerCoercion(..)"""
-replacement = """
-        mir::CastKind::PointerExposeProvenance => Ok(ir::CastKind::IntToInt),
-        mir::CastKind::PointerCoercion(..)"""
+description = "cast_kind() preserves CastKind::PointerExposeProvenance as ir::CastKind::PtrToInt instead of downgrading it to IntToInt"
+anchor = "        mir::CastKind::PointerExposeProvenance => Ok(ir::CastKind::PtrToInt),"
+replacement = "        mir::CastKind::PointerExposeProvenance => Ok(ir::CastKind::IntToInt),"
 unit_test_name = "extract::tests::operator_and_cast_extractors_admit_modeled_variants_and_refuse_others"
 
 [[guards]]

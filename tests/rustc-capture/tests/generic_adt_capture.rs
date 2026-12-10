@@ -311,8 +311,8 @@ fn captures_generic_structs_with_ref_mut_ref_and_raw_ptr_fields() {
 
 /// What generic instantiation capture refuses: `Drop` impls, recursion or
 /// nesting through the definition, nested `&&T` / mixed ref+raw-ptr /
-/// ref+heap fields or references to ref-carrying generic structs, packed
-/// representations, non-`Freeze` or unsupported payloads, distinct definitions
+/// ref+heap fields or references to ref-carrying generic structs,
+/// non-`Freeze` or unsupported payloads, distinct definitions
 /// that print the same path, definitions under a module named like a loaded
 /// crate, and (in whole-crate scope) generic definitions themselves
 /// (non-scalar const arguments and unsatisfied bounds are additionally guarded
@@ -420,13 +420,6 @@ fn refuses_unmodeled_generic_local_adts() {
             "outside the Profile v2 type fragment",
         ),
         (
-            "packed",
-            "--select=selected",
-            "#[repr(packed)] pub struct P<T>(pub T);\n\
-             pub fn selected(p: &P<u8>) -> u8 { p.0 }\n",
-            "packed, simd, or scalable struct representations are unsupported",
-        ),
-        (
             "interior-mutable",
             "--select=selected",
             "pub enum I<T> { A(T), N }\n\
@@ -488,4 +481,26 @@ fn refuses_unmodeled_generic_local_adts() {
         let failure = String::from_utf8_lossy(&out.stdout);
         assert!(failure.contains(needle), "{name}: {failure}");
     }
+}
+
+/// Concrete instantiations of a generic `#[repr(C, packed)]` wrapper (such as
+/// `zerocopy::Unalign<T>`) capture with packed `align_log2 = 0` and exact
+/// field offsets.
+#[test]
+fn captures_generic_packed_unalign_struct() {
+    let fixture = Capture::new(
+        "#[repr(C, packed)]\n\
+         pub struct Unalign<T>(pub T);\n\
+         pub fn selected(u: &Unalign<u32>) -> u32 { u.0 }\n",
+    );
+    let out = fixture.run("--select=selected");
+    assert!(out.status.success(), "{out:?}");
+    let manifest = fixture.manifest();
+    let tys = local_tys(&manifest, "selected");
+    assert_eq!(tys[1]["kind"], "ref");
+    let pointee = &tys[1]["pointee"];
+    assert_eq!(pointee["kind"], "struct");
+    assert_eq!(pointee["layout"]["size"], 4);
+    assert_eq!(pointee["layout"]["align_log2"], 0);
+    assert_eq!(pointee["layout"]["field_offsets"], serde_json::json!([0]));
 }

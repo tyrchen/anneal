@@ -13,9 +13,12 @@ use std::collections::BTreeMap;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir;
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
-use rustc_span::def_id::{DefId, LocalDefId};
+use rustc_span::def_id::DefId;
 
 use crate::extract::Result;
+use crate::extract::generics::{
+    LocalCallTarget, generic_call_instance, is_uninstantiated_callable, item_identity,
+};
 use crate::extract::types::ty;
 use crate::ir;
 
@@ -49,15 +52,16 @@ use super::{
 /// `ir::Terminator::CallVia` with `ir::CallVia::BoxClone`, whose model
 /// (`Trusted.MirSemantics.evalCallViaV2`) performs those three steps in that
 /// order around a call of the `clone` found here. That `clone` must resolve
-/// like an intra-crate callee ([`local_trait_impl_callee`]: a method without
-/// generics). A `TrivialClone` `T` stays the bitwise
-/// copy `CoreCallOp::BoxClone`.
+/// like an intra-crate callee ([`local_trait_impl_callee`]: either an
+/// uninstantiated method or a concrete monomorphic instance of a generic
+/// impl method). A `TrivialClone` `T` stays the bitwise copy
+/// `CoreCallOp::BoxClone`.
 pub(in crate::extract) fn local_box_clone<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     clone_did: DefId,
     fn_args: ty::GenericArgsRef<'tcx>,
-) -> Result<Option<(LocalDefId, ir::Ty)>> {
+) -> Result<Option<(LocalCallTarget<'tcx>, ir::Ty)>> {
     if core_def_path(tcx, clone_did).as_deref() != Some("core::clone::Clone::clone") {
         return Ok(None);
     }
@@ -108,11 +112,16 @@ pub(in crate::extract) fn local_box_clone<'tcx>(
     let Some(clone_callee) = resolved.as_local() else {
         return Err(format!("{context}: `{pointee:?}::clone` is not a crate-local function"));
     };
-    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) || tcx.generics_of(resolved).count() != 0
-    {
-        return Err(format!("{context}: `{pointee:?}::clone` is generic or not a method"));
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("{context}: `{pointee:?}::clone` is not a method"));
     }
-    Ok(Some((clone_callee, ty(tcx, pointee)?)))
+    let target = if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        LocalCallTarget::Instance(generic_call_instance(tcx, clone_did, clone_args, &path)?)
+    } else {
+        LocalCallTarget::Def(clone_callee)
+    };
+    Ok(Some((target, ty(tcx, pointee)?)))
 }
 
 /// Where a local of `alloc`'s `<Box<T, A> as Clone>::clone` body got its

@@ -6,14 +6,14 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-//! Cargo build-script boundary checks for `trusted/anneal-lean-host` and
+//! Cargo build-script boundary checks for `trusted/cargo-anneal` and
 //! sibling crates.
 
 use super::*;
 
 /// `anneal-audit` rejects a checkout from which
-/// `trusted/anneal-lean-host/build.rs` was deleted, and `check_cargo_boundary`
-/// still rejects `package.build` in `trusted/anneal-lean-host` and `build.rs`
+/// `trusted/cargo-anneal/build.rs` was deleted, and `check_cargo_boundary`
+/// still rejects `package.build` in `trusted/cargo-anneal` and `build.rs`
 /// in all other workspace members.
 #[test]
 fn rejects_deleted_build_generator_and_disallowed_build_scripts() {
@@ -24,8 +24,8 @@ fn rejects_deleted_build_generator_and_disallowed_build_scripts() {
     copy_cargo_workspace(&fix.root);
     copy_dir_all(&checkout.join("vendor/lean-miri"), &fix.root.join("vendor/lean-miri")).unwrap();
 
-    // Deleting `trusted/anneal-lean-host/build.rs` fails `Checker::run`.
-    let build_rs_path = fix.root.join("trusted/anneal-lean-host/build.rs");
+    // Deleting `trusted/cargo-anneal/build.rs` fails `Checker::run`.
+    let build_rs_path = fix.root.join("trusted/cargo-anneal/build.rs");
     let outside_dir = tempfile::tempdir().unwrap();
     let outside_build_rs = outside_dir.path().join("build.rs");
     fs::copy(&build_rs_path, &outside_build_rs).unwrap();
@@ -35,12 +35,12 @@ fn rejects_deleted_build_generator_and_disallowed_build_scripts() {
     assert_eq!(err.code, 1, "unexpected code: {err}");
     assert_eq!(err.phase, "cargo-boundary", "unexpected phase: {err}");
     assert!(
-        err.message.contains("missing required build script trusted/anneal-lean-host/build.rs"),
+        err.message.contains("missing required build script trusted/cargo-anneal/build.rs"),
         "unexpected error: {err}"
     );
     assert!(!checker.execution_began());
 
-    // Symlinked or directory `trusted/anneal-lean-host/build.rs` also fails
+    // Symlinked or directory `trusted/cargo-anneal/build.rs` also fails
     // with policy code 1 in `check_cargo_boundary`.
     symlink(&outside_build_rs, &build_rs_path).unwrap();
     let err_symlink = check_cargo_boundary(&fix.root).unwrap_err();
@@ -60,32 +60,22 @@ fn rejects_deleted_build_generator_and_disallowed_build_scripts() {
     );
     fs::remove_dir(&build_rs_path).unwrap();
 
-    // Restore `build.rs`, then confirm `package.build` in `anneal-lean-host`
-    // and `build.rs` in `trusted/cargo-anneal` and `trusted/audit` are
-    // rejected.
+    // Restore `build.rs`, then confirm `package.build` in `cargo-anneal`
+    // and `build.rs` in `trusted/audit` are rejected.
     fs::copy(&outside_build_rs, &build_rs_path).unwrap();
     check_cargo_boundary(&fix.root).unwrap();
 
-    let lean_host_toml = fix.root.join("trusted/anneal-lean-host/Cargo.toml");
-    let orig_toml = fs::read_to_string(&lean_host_toml).unwrap();
+    let cargo_anneal_toml = fix.root.join("trusted/cargo-anneal/Cargo.toml");
+    let orig_toml = fs::read_to_string(&cargo_anneal_toml).unwrap();
     fs::write(
-        &lean_host_toml,
+        &cargo_anneal_toml,
         orig_toml.replace("edition = \"2024\"\n", "edition = \"2024\"\nbuild = \"build.rs\"\n"),
     )
     .unwrap();
     let err_pkg_build = check_cargo_boundary(&fix.root).unwrap_err();
     assert_eq!(err_pkg_build.code, 1);
     assert!(err_pkg_build.message.contains("disallowed package.build"), "{err_pkg_build}");
-    fs::write(&lean_host_toml, orig_toml).unwrap();
-
-    fs::write(fix.root.join("trusted/cargo-anneal/build.rs"), b"fn main() {}\n").unwrap();
-    let err_cli_build = check_cargo_boundary(&fix.root).unwrap_err();
-    assert_eq!(err_cli_build.code, 1);
-    assert!(
-        err_cli_build.message.contains("disallowed build script trusted/cargo-anneal/build.rs"),
-        "{err_cli_build}"
-    );
-    fs::remove_file(fix.root.join("trusted/cargo-anneal/build.rs")).unwrap();
+    fs::write(&cargo_anneal_toml, orig_toml).unwrap();
 
     fs::write(fix.root.join("trusted/audit/build.rs"), b"fn main() {}\n").unwrap();
     let err_audit_build = check_cargo_boundary(&fix.root).unwrap_err();
@@ -179,7 +169,7 @@ fn rejects_disallowed_build_scripts_and_package_metadata_before_execution() {
     assert_cargo_boundary_err(&fix, "disallowed build script trusted/rustc-capture/build.rs");
     fs::remove_file(&cap_build).unwrap();
 
-    let anneal_build = fix.root.join("trusted/anneal-lean-host/build.rs");
+    let anneal_build = fix.root.join("trusted/cargo-anneal/build.rs");
     let orig_build = fs::read(&anneal_build).unwrap();
     fs::remove_file(&anneal_build).unwrap();
     symlink(&outside_rs, &anneal_build).unwrap();
@@ -209,7 +199,7 @@ fn rejects_disallowed_build_scripts_and_package_metadata_before_execution() {
         "disallowed package.build or package.workspace",
     );
     append_pkg_check(
-        "trusted/anneal-lean-host/Cargo.toml",
+        "trusted/cargo-anneal/Cargo.toml",
         "build = \"other.rs\"\n",
         "disallowed package.build or package.workspace",
     );

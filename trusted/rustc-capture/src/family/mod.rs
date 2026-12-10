@@ -20,6 +20,7 @@
 //!   https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/generics.rs#L112-L121
 //!   https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/queries.rs#L416-L423
 
+mod const_skel;
 pub mod hypotheses;
 pub mod ir;
 pub mod lean_emit;
@@ -27,7 +28,10 @@ pub mod lower;
 pub mod parity;
 
 pub use hypotheses::{
-    BuiltinHyp, ClassifiedPredicate, ConstBoundHyp, HypClass, HypSpec, PredicateDisposition,
+    BuiltinHyp, ClassifiedPredicate, ConstAssertionHyp, ConstBoundHyp, FamilySkelBinOp,
+    FamilySkelBlock, FamilySkelExpr, FamilySkelFn, FamilySkelOperand, FamilySkelPlace,
+    FamilySkelProgram, FamilySkelProj, FamilySkelStmt, FamilySkelTerm, FamilySkelUnOp,
+    FamilySkelVal, HypClass, HypSpec, PredicateDisposition,
 };
 pub use ir::{
     CalleeSlot, ConstParamKind, ConstParamSlot, FamilyArrayLen, FamilyBlock, FamilyBody,

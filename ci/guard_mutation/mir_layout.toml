@@ -11,10 +11,56 @@ guard_id = "layout_adt_single_other_uninhabited"
 target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
 target_module = "Trusted/MirSemantics/Layout"
 description = "an untagged payload enum's other variants are uninhabited"
-anchor = "        (!adtSingleOtherVariantV2 l i || fieldsHaveNeverV2 fs) &&"
-replacement = "        true &&"
+anchor = """
+          !(match l.encoding with
+            | .empty => true
+            | _ => adtSingleOtherVariantV2 l i) &&"""
+replacement = """
+          !(match l.encoding with
+            | .empty => true
+            | _ => false) &&"""
 fixture_module = "LayoutRefutations"
 theorem_name = "refute_layout_adt_single_other_uninhabited"
+sanity_module = "LayoutSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "layout_adt_empty_forbids_inhabited"
+target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
+target_module = "Trusted/MirSemantics/Layout"
+description = "an .empty-encoded payload enum refuses any inhabited variant"
+anchor = """
+            | .empty => true
+            | _ => adtSingleOtherVariantV2 l i) &&"""
+replacement = """
+            | .empty => false
+            | _ => adtSingleOtherVariantV2 l i) &&"""
+fixture_module = "LayoutRefutations"
+theorem_name = "refute_layout_adt_empty_forbids_inhabited"
+sanity_module = "LayoutSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "layout_adt_single_selected_inhabited"
+target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
+target_module = "Trusted/MirSemantics/Layout"
+description = "a .single-encoded payload enum refuses an uninhabited selected variant"
+anchor = "            | .single => Nat.beq i l.tagValidStart"
+replacement = "            | .single => false"
+fixture_module = "LayoutRefutations"
+theorem_name = "refute_layout_adt_single_selected_inhabited"
+sanity_module = "LayoutSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "layout_adt_niche_untagged_inhabited"
+target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
+target_module = "Trusted/MirSemantics/Layout"
+description = "a .niche-encoded payload enum refuses an uninhabited untagged variant"
+anchor = "            | .niche u _ _ _ => Nat.beq i u"
+replacement = "            | .niche _ _ _ _ => false"
+fixture_module = "LayoutRefutations"
+theorem_name = "refute_layout_adt_niche_untagged_inhabited"
 sanity_module = "LayoutSanity"
 needs_wf_helper = false
 
@@ -178,9 +224,9 @@ target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
 target_module = "Trusted/MirSemantics/Layout"
 description = "adtVariantWfV2 keeps a tagged variant's fields off the tag"
 anchor = """
-            (!adtVariantTaggedV2 l i ||
-              natSpanDisjointWith (adtTagSpanV2 l) spans)"""
-replacement = "            true"
+                (!adtVariantTaggedV2 l i ||
+                  natSpanDisjointWith (adtTagSpanV2 l) spans)"""
+replacement = "                true"
 fixture_module = "LayoutRefutations"
 theorem_name = "refute_layout_adt_tag_overlap"
 sanity_module = "LayoutSanity"
@@ -248,10 +294,12 @@ target_file = "trusted/lean/Trusted/MirSemantics/Layout.lean"
 target_module = "Trusted/MirSemantics/Layout"
 description = "structFieldSpansV2 rejects misaligned struct field offsets"
 anchor = """
-        if Nat.ble (off + lay.size) size && Nat.ble lay.alignLog2 alignLog2 &&
-            Nat.beq (Nat.mod off (Nat.pow 2 lay.alignLog2)) 0 then"""
+        let effAlignLog2 := Nat.min lay.alignLog2 alignLog2
+        if Nat.ble (off + lay.size) size &&
+            Nat.beq (Nat.mod off (Nat.pow 2 effAlignLog2)) 0 then"""
 replacement = """
-        if Nat.ble (off + lay.size) size && Nat.ble lay.alignLog2 alignLog2 &&
+        let effAlignLog2 := Nat.min lay.alignLog2 alignLog2
+        if Nat.ble (off + lay.size) size &&
             true then"""
 fixture_module = "LayoutRefutations"
 theorem_name = "refute_layout_v2_struct_misaligned"

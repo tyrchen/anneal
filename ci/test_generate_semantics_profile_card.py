@@ -32,7 +32,7 @@ import generate_semantics_profile_card as gspc  # noqa: E402
 def _write_synthetic_repo(root: Path) -> None:
     """Create a minimal valid Anneal tree exercising every card input."""
     (root / "trusted/audit").mkdir(parents=True)
-    (root / "trusted/anneal-lean-host/src").mkdir(parents=True)
+    (root / "trusted/cargo-anneal/src").mkdir(parents=True)
     (root / "trusted/lean/Trusted/MirAst").mkdir(parents=True)
     (root / "trusted/correspondence/Trusted/Correspondence").mkdir(parents=True)
     (root / "correspondence/Anneal/MirCorrespondence").mkdir(parents=True)
@@ -41,7 +41,7 @@ def _write_synthetic_repo(root: Path) -> None:
     (root / "ci").mkdir(parents=True)
 
     sysroot_sha = "a" * 64
-    (root / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+    (root / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
         f'pub const LOCKED_SYSROOT_FOUNDATION_MANIFEST_SHA256: &str = "{sysroot_sha}";\n'
         'pub const TRUSTED_BUNDLE_SOURCES: &[&str] = &[\n'
         '    "trusted/lean/lean-toolchain",\n'
@@ -565,7 +565,7 @@ class TestGenerateSemanticsProfileCard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_synthetic_repo(root)
-            tb_rs = root / "trusted/anneal-lean-host/src/trusted_bundle.rs"
+            tb_rs = root / "trusted/cargo-anneal/src/trusted_bundle.rs"
             orig_tb_rs = tb_rs.read_text(encoding="utf-8")
             tb_sub_dir = root / "trusted/audit/TrustedBoundary"
             tb_sub_dir.mkdir(parents=True)

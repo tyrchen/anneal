@@ -305,13 +305,13 @@ Check `cargo-anneal` crate packaging and task markers from the repository root:
 
 ```bash
 cargo run --locked -p cargo-anneal --example regenerate_bundle -- --root . --stage-package
-cargo package --locked --no-verify --allow-dirty -p anneal-lean-host -p cargo-anneal
-rm -rf trusted/anneal-lean-host/packaged
+cargo publish --locked --dry-run --allow-dirty -p cargo-anneal
+rm -rf trusted/cargo-anneal/packaged
 ./ci/check_todo.sh
 ```
 
-`cargo package` requires `--allow-dirty` after staging
-`trusted/anneal-lean-host/packaged/{bundled_resources.rs,bundled_theory.json}`
+`cargo publish --dry-run` requires `--allow-dirty` after staging
+`trusted/cargo-anneal/packaged/{bundled_resources.rs,bundled_theory.json}`
 (remove the transient `packaged/` directory afterward to keep the tree clean).
 In CI, `anneal-installed-smoke` stages them in a scratch copy of the read-only
 checkout instead. The packaging check also runs

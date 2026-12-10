@@ -23,6 +23,11 @@ pub enum PlaceElem {
         min_length: usize,
         from_end: bool,
     },
+    Subslice {
+        from: usize,
+        to: usize,
+        from_end: bool,
+    },
     Downcast { variant_idx: usize },
     Index {
         local: u32,
@@ -51,6 +56,7 @@ impl Place {
             .map(|elem| match elem {
                 PlaceElem::Deref
                 | PlaceElem::ConstantIndex { .. }
+                | PlaceElem::Subslice { .. }
                 | PlaceElem::Downcast { .. }
                 | PlaceElem::Index { .. } => 1,
                 PlaceElem::Field { ty, .. } => 1 + ty.ast_nodes(),
@@ -112,9 +118,9 @@ pub enum UnOp {
     PtrMetadata,
 }
 
-/// Admitted MIR cast kinds (`rustc_middle::mir::CastKind::{IntToInt,
-/// PtrToPtr}` and `PointerWithExposedProvenance`, "An address-to-pointer cast
-/// that picks up an exposed provenance", as `IntToPtr`), matching
+/// Admitted MIR cast kinds (`rustc_middle::mir::CastKind::IntToInt`,
+/// `PtrToPtr`, `PointerWithExposedProvenance` as `IntToPtr`, and
+/// `PointerExposeProvenance` as `PtrToInt`), matching
 /// `Trusted.MirAst.CastKind`.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1491-L1532
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -123,6 +129,10 @@ pub enum CastKind {
     IntToInt,
     PtrToPtr,
     IntToPtr,
+    /// `CastKind::PointerExposeProvenance` ("Cast a pointer to an integer,
+    /// exposing its provenance."). [`check_cast_types_for_mode`] admits thin
+    /// raw pointers (`*const T` / `*mut T` with sized `T`) to any integer type.
+    PtrToInt,
     Unsize,
     /// The `*const P` that `ElaborateBoxDerefs` builds for a `*b` dereference
     /// (`extract::try_peel_box_raw_ptr_transmute`). Internal to capture:
@@ -137,9 +147,11 @@ pub enum CastKind {
     /// `CastKind::Transmute` ("Reinterpret the bits of the input as a
     /// different type."). [`check_cast_types`] admits equal-size plain data
     /// types (`Ty::is_transmute_data_v2`), same-width raw pointers (excluding
-    /// `*const` to `*mut`), and same-extent shared references, matching
-    /// `Trusted.MirSemantics.isBitsTransmutePairV2` and
-    /// `Trusted.MirSemantics.isSharedRefTransmutePairV2`.
+    /// `*const` to `*mut`), same-extent shared references, and `CoerceShared`
+    /// struct reborrows (`is_coerce_shared_struct_pair_v2`), matching
+    /// `Trusted.MirSemantics.isBitsTransmutePairV2`,
+    /// `Trusted.MirSemantics.isSharedRefTransmutePairV2`, and
+    /// `Trusted.MirSemantics.isCoerceSharedStructPairV2`.
     /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1515-L1519
     Transmute,
 }
@@ -318,6 +330,22 @@ pub enum Statement {
     /// read and discards the value. [`super::Body::try_new`] checks the place
     /// as a read operand.
     PlaceMentionPlace { place: Place },
+    /// `StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(cond))`
+    /// (`Trusted.MirAst.StatementKind.intrinsicAssume`). Evaluates
+    /// `cond: bool`; if `true`, execution continues with no state change other
+    /// than any move of `cond`; if `false` (or uninitialized), execution
+    /// faults with `.undefined`.
+    IntrinsicAssume { cond: Operand },
+    /// `StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping)`
+    /// (`Trusted.MirAst.StatementKind.intrinsicCopyNonoverlapping`). Copies
+    /// `count * size_of::<elem>()` untyped bytes from `src: *const elem` to
+    /// `dst: *mut elem`, reusing `execPtrCopyNonoverlapping`.
+    IntrinsicCopyNonoverlapping {
+        elem: Ty,
+        src: Operand,
+        dst: Operand,
+        count: Operand,
+    },
     Nop,
 }
 
@@ -327,6 +355,13 @@ impl Statement {
             Self::Assign { value, .. } => 1 + value.ast_nodes(),
             Self::AssignPlace { place, value } => 1 + place.ast_nodes() + value.ast_nodes(),
             Self::PlaceMentionPlace { place } => 1 + place.ast_nodes(),
+            Self::IntrinsicAssume { cond } => 1 + cond.ast_nodes(),
+            Self::IntrinsicCopyNonoverlapping {
+                elem,
+                src,
+                dst,
+                count,
+            } => 1 + elem.ast_nodes() + src.ast_nodes() + dst.ast_nodes() + count.ast_nodes(),
             Self::StorageLive { .. }
             | Self::StorageDead { .. }
             | Self::PlaceMention { .. }
@@ -336,7 +371,7 @@ impl Statement {
 }
 
 /// Check static operand and destination typing for [`Rvalue::Binary`], matching
-/// `Trusted.MirSemantics.evalBinOp` and `writePlace`.
+/// `Trusted.MirSemantics.evalBinOp`, `evalFloatBinOp`, and `writePlace`.
 pub(super) fn check_binary_types(op: BinOp, l_ty: &Ty, r_ty: &Ty, dst_ty: &Ty) -> Result<(), String> {
     match op {
         BinOp::Shl | BinOp::ShlUnchecked | BinOp::Shr | BinOp::ShrUnchecked => match (l_ty, r_ty) {
@@ -386,7 +421,7 @@ pub(super) fn check_binary_types(op: BinOp, l_ty: &Ty, r_ty: &Ty, dst_ty: &Ty) -
         },
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             if l_ty == r_ty
-                && matches!(l_ty, Ty::Int(_) | Ty::Bool | Ty::Char)
+                && matches!(l_ty, Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float { .. })
                 && *dst_ty == Ty::Bool
             {
                 Ok(())
@@ -427,15 +462,12 @@ pub(super) fn check_binary_types(op: BinOp, l_ty: &Ty, r_ty: &Ty, dst_ty: &Ty) -
 }
 
 /// Check static operand and destination typing for [`Rvalue::Unary`], matching
-/// `Trusted.MirSemantics.evalUnOp` and `UnOp.ptrMetadata`.
+/// `Trusted.MirSemantics.evalUnOp`, `evalFloatUnOp`, and `UnOp.ptrMetadata`.
 pub(super) fn check_unary_types(op: UnOp, op_ty: &Ty, dst_ty: &Ty) -> Result<(), String> {
     if op == UnOp::PtrMetadata {
         return match op_ty {
-            Ty::Ref {
-                mutability,
-                pointee,
-            } => match (&**pointee, mutability) {
-                (Ty::Slice { .. }, _) | (Ty::Str, Mutability::Shared)
+            Ty::Ref { pointee, .. } => match &**pointee {
+                Ty::Slice { .. } | Ty::Str
                     if *dst_ty
                         == Ty::Int(IntTy {
                             width: IntWidth::Isize,
@@ -444,12 +476,12 @@ pub(super) fn check_unary_types(op: UnOp, op_ty: &Ty, dst_ty: &Ty) -> Result<(),
                 {
                     Ok(())
                 }
-                (Ty::DynTrait { trait_id }, _)
+                Ty::DynTrait { trait_id }
                     if *dst_ty == Ty::DynMetadata { trait_id: *trait_id } =>
                 {
                     Ok(())
                 }
-                (pt, _) if pt.is_sized() && *dst_ty == Ty::Unit => Ok(()),
+                pt if pt.is_sized() && *dst_ty == Ty::Unit => Ok(()),
                 _ => Err(format!(
                     "invalid PtrMetadata destination {dst_ty:?} for {op_ty:?}"
                 )),
@@ -485,7 +517,7 @@ pub(super) fn check_unary_types(op: UnOp, op_ty: &Ty, dst_ty: &Ty) -> Result<(),
     }
     match (op, op_ty) {
         (UnOp::Not, Ty::Bool | Ty::Int(_)) => Ok(()),
-        (UnOp::Neg, Ty::Int(IntTy { signed: true, .. })) => Ok(()),
+        (UnOp::Neg, Ty::Int(IntTy { signed: true, .. }) | Ty::Float { .. }) => Ok(()),
         _ => Err(format!("invalid unary operator {op:?} for type {op_ty:?}")),
     }
 }
@@ -515,6 +547,80 @@ pub enum AliasingMode {
     TreeBorrowsV3,
 }
 
+/// Return `true` when `src_field` may be coerced to `dst_field` inside a
+/// `CoerceShared` struct reborrow
+/// (`Trusted.MirSemantics.isCoerceSharedFieldPairV2`): downgrading `&mut T`
+/// to `&T` with identical pointee `T`, keeping `&T` identical, recursing on
+/// matching-layout structs, or keeping an identical `is_transmute_data_v2`
+/// field. Never upgrades `&T` to `&mut T` or changes pointees.
+fn is_coerce_shared_field_pair_v2(src_field: &Ty, dst_field: &Ty) -> bool {
+    match (src_field, dst_field) {
+        (
+            Ty::Ref {
+                mutability: Mutability::Mut,
+                pointee: sp,
+            },
+            Ty::Ref {
+                mutability: Mutability::Shared,
+                pointee: dp,
+            },
+        ) => {
+            sp == dp
+                && src_field.is_ptr_or_ref_struct_field_v2()
+                && dst_field.is_ptr_or_ref_struct_field_v2()
+        }
+        (
+            Ty::Ref {
+                mutability: Mutability::Shared,
+                pointee: sp,
+            },
+            Ty::Ref {
+                mutability: Mutability::Shared,
+                pointee: dp,
+            },
+        ) => sp == dp && src_field.is_ptr_or_ref_struct_field_v2(),
+        (Ty::Struct(s), Ty::Struct(d)) => {
+            s.layout().size() == d.layout().size()
+                && s.layout().align_log2() == d.layout().align_log2()
+                && s.layout().field_offsets().len() == s.fields().len()
+                && s.layout().field_offsets() == d.layout().field_offsets()
+                && s.fields().len() == d.fields().len()
+                && s.fields()
+                    .iter()
+                    .zip(d.fields().iter())
+                    .all(|(sf, df)| is_coerce_shared_field_pair_v2(sf, df))
+        }
+        (s, d) => s == d && s.is_transmute_data_v2(),
+    }
+}
+
+/// Return `true` when `src` and `dst` are matching-layout reference-bearing
+/// structs related by `core::marker::CoerceShared`
+/// (`Trusted.MirSemantics.isCoerceSharedStructPairV2`): each field downgrades
+/// `&mut T` to `&T` (identical pointee `T`), preserves `&T`, recurses on a
+/// matching-layout struct, or keeps an identical plain-data field at the exact
+/// same byte offset. Excludes raw pointers and heap handles.
+pub(crate) fn is_coerce_shared_struct_pair_v2(src: &Ty, dst: &Ty) -> bool {
+    let (Ty::Struct(s), Ty::Struct(d)) = (src, dst) else {
+        return false;
+    };
+    src.has_ref_v2()
+        && dst.has_ref_v2()
+        && !src.has_raw_ptr_v2()
+        && !dst.has_raw_ptr_v2()
+        && !src.has_heap_handle_v2()
+        && !dst.has_heap_handle_v2()
+        && s.layout().size() == d.layout().size()
+        && s.layout().align_log2() == d.layout().align_log2()
+        && s.layout().field_offsets().len() == s.fields().len()
+        && s.layout().field_offsets() == d.layout().field_offsets()
+        && s.fields().len() == d.fields().len()
+        && s.fields()
+            .iter()
+            .zip(d.fields().iter())
+            .all(|(sf, df)| is_coerce_shared_field_pair_v2(sf, df))
+}
+
 /// Check static source, target, and destination typing for [`Rvalue::Cast`].
 ///
 /// `IntToInt` matches `cast_from_int_like` ("can take 'int-like' input type
@@ -536,9 +642,11 @@ pub enum AliasingMode {
 /// `&raw mut/const *r`, i.e., they are not actually casts", and such a body
 /// would mix reference and non-fake raw-pointer locals, which
 /// [`super::validate_local_tys_with_exemptions`] refuses. `IntToPtr`
-/// (`PointerWithExposedProvenance`) admits only a `usize` source and a sized
+/// (`PointerWithExposedProvenance`) admits any integer source and a sized
 /// raw-pointer target, matching `pointer_with_exposed_provenance_cast`
-/// ("First cast to usize.").
+/// ("First cast to usize."). `PtrToInt` (`PointerExposeProvenance`) admits a
+/// sized raw-pointer source and any integer target, matching
+/// `pointer_expose_provenance_cast`.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/cast.rs#L189-L218
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/cast.rs#L240-L256
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1499-L1500
@@ -621,12 +729,14 @@ pub(super) fn check_cast_types_for_mode(
         },
         (
             CastKind::IntToPtr,
-            Ty::Int(IntTy {
-                width: IntWidth::Isize,
-                signed: false,
-            }),
+            Ty::Int(_),
             Ty::RawPtr { pointee, .. },
-        ) if pointee.is_sized() => Ok(()),
+        ) if pointee.is_sized() => refuse_overflow_pair_pointee(pointee, "IntToPtr cast"),
+        (
+            CastKind::PtrToInt,
+            Ty::RawPtr { pointee, .. },
+            Ty::Int(_),
+        ) if pointee.is_sized() => refuse_overflow_pair_pointee(pointee, "PtrToInt cast"),
         (CastKind::Unsize, src_ptr, dst_ptr) => match (src_ptr, dst_ptr) {
             (
                 Ty::Ref {
@@ -777,6 +887,10 @@ pub(super) fn check_cast_types_for_mode(
                 )),
             }
         }
+        // `CoerceShared` struct reborrows downgrade matching-layout structs
+        // holding `&mut T` fields to `&T` with identical pointees and offsets
+        // (`Trusted.MirSemantics.isCoerceSharedStructPairV2`).
+        (CastKind::Transmute, s, d) if is_coerce_shared_struct_pair_v2(s, d) => Ok(()),
         _ => Err(format!(
             "unsupported cast {kind:?} from {src_ty:?} to {cast_ty:?}"
         )),

@@ -753,10 +753,6 @@ case "$MODE" in
       exit 1
     fi
     cargo clippy --locked --offline --no-deps \
-      -p anneal-lean-host \
-      --lib \
-      -- -A clippy::type_complexity -D warnings
-    cargo clippy --locked --offline --no-deps \
       -p cargo-anneal --no-default-features \
       --lib --bins \
       -- -A clippy::type_complexity -D warnings
@@ -764,9 +760,6 @@ case "$MODE" in
       -p cargo-anneal-tests --no-default-features \
       --test cli --test inspect \
       -- -A clippy::type_complexity -D warnings
-    RUSTFLAGS="-D warnings" cargo check --locked --offline \
-      -p anneal-lean-host \
-      --lib --target wasm32-unknown-unknown
     RUSTFLAGS="-D warnings" cargo check --locked --offline \
       -p cargo-anneal --no-default-features \
       --lib --target wasm32-unknown-unknown
@@ -782,16 +775,14 @@ case "$MODE" in
     SANDBOX_DIAG="${SCRATCH_ROOT}/sandbox-diag"
     rm -rf "$SANDBOX_DIAG"
     mkdir -p "$SANDBOX_DIAG"
-    cargo clippy --locked --offline -p anneal-lean-host \
-      --lib -- -D warnings
     cargo clippy --locked --offline -p cargo-anneal \
       --lib -- -D warnings
     cargo clippy --locked --offline -p cargo-anneal-tests \
       --test sandbox_escape -- -D warnings
-    cargo test --locked --offline -p anneal-lean-host --lib sandbox:: \
+    cargo test --locked --offline -p cargo-anneal --lib sandbox:: \
       -- --list > "$SANDBOX_DIAG/sandbox-lib.stdout"
     test "$(grep -c ': test$' "$SANDBOX_DIAG/sandbox-lib.stdout")" -ge 1
-    cargo test --locked --offline -p anneal-lean-host --lib sandbox:: \
+    cargo test --locked --offline -p cargo-anneal --lib sandbox:: \
       -- --test-threads=1
     cargo test --locked --offline -p cargo-anneal-tests --test sandbox_escape \
       -- --list --exact \
@@ -929,11 +920,6 @@ case "$MODE" in
         --no-fail-fast --failure-output immediate \
         --test cli --test inspect
     fi
-    cargo nextest run --locked --offline -p anneal-lean-host \
-      "${FULL_OPT_ARGS[@]}" \
-      --no-fail-fast --failure-output immediate \
-      --lib \
-      --partition "count:${WS_META_SHARD_SPEC}"
     cargo nextest run --locked --offline -p cargo-anneal --no-default-features \
       "${FULL_OPT_ARGS[@]}" \
       --no-fail-fast --failure-output immediate \
@@ -1594,74 +1580,28 @@ case "$MODE" in
     # `cargo package` archives only the crate directory, so the packaged build
     # script needs staged `packaged/{bundled_resources.rs,bundled_theory.json}`
     # snapshots. The checkout is read-only here, so stage them in a scratch
-    # copy. Because `anneal-tc` replaces `crates-io` with the vendored
-    # directory source `/opt/anneal-cargo-vendor`, package `anneal-lean-host`
-    # first and expose its extracted `.crate` in a scratch vendor overlay
-    # before packaging and building `cargo-anneal`.
+    # copy.
     PKG_SRC="${SCRATCH_ROOT}/package-src"
-    PKG_VENDOR_OVERLAY="${SCRATCH_ROOT}/package-vendor-overlay"
-    rm -rf "$PKG_SRC" "$PKG_VENDOR_OVERLAY"
+    rm -rf "$PKG_SRC"
     mkdir -p "$PKG_SRC"
     cp -a . "$PKG_SRC/anneal"
     chmod -R u+w "$PKG_SRC/anneal"
     (
       cd "$PKG_SRC/anneal"
-      test ! -e trusted/anneal-lean-host/packaged
+      test ! -e trusted/cargo-anneal/packaged
       cargo run --locked --offline -p cargo-anneal --example regenerate_bundle \
         "${FULL_OPT_ARGS[@]}" \
         -- --root . --stage-package
-      staged="$(cd trusted/anneal-lean-host/packaged && find . -mindepth 1 | LC_ALL=C sort)"
+      staged="$(cd trusted/cargo-anneal/packaged && find . -mindepth 1 | LC_ALL=C sort)"
       expected_staged="$(printf './bundled_resources.rs\n./bundled_theory.json')"
       test "$staged" = "$expected_staged"
       cargo metadata --locked --offline --format-version 1 --no-deps \
         > "$DIAG/package-metadata.json"
       cargo package --allow-dirty --no-verify --offline --registry crates-io \
-        -p anneal-lean-host "${FULL_OPT_ARGS[@]}"
-    )
-    if [[ ! -d /opt/anneal-cargo-vendor ]]; then
-      echo "error: installed-smoke packaging requires /opt/anneal-cargo-vendor" >&2
-      exit 1
-    fi
-    PKG_VENDOR_OVERLAY="$PKG_VENDOR_OVERLAY" /usr/bin/python3 -I -B - <<'PY'
-import json
-import os
-from pathlib import Path
-import tarfile
-
-diagnostics = Path(os.environ["ANNEAL_TEST_DIAGNOSTICS"])
-metadata = json.loads((diagnostics / "package-metadata.json").read_text())
-prepared = Path(os.environ["CARGO_TARGET_DIR"]) / "package"
-vendor_src = Path("/opt/anneal-cargo-vendor")
-overlay = Path(os.environ["PKG_VENDOR_OVERLAY"])
-packages = [p for p in metadata["packages"] if p["name"] == "anneal-lean-host"]
-if len(packages) != 1:
-    raise SystemExit("expected exactly one anneal-lean-host package")
-slug = f"anneal-lean-host-{packages[0]['version']}"
-archive = prepared / f"{slug}.crate"
-if not archive.is_file():
-    raise SystemExit(f"packaged .crate archive is missing: {archive}")
-overlay.mkdir(parents=True, exist_ok=True)
-for entry in vendor_src.iterdir():
-    if entry.name == slug:
-        continue
-    (overlay / entry.name).symlink_to(entry)
-with tarfile.open(archive, "r:gz") as tf:
-    tf.extractall(overlay, filter="data")
-host_vendored = overlay / slug
-if not (host_vendored / "Cargo.toml").is_file():
-    raise SystemExit(f"vendored host crate manifest is missing: {host_vendored}")
-(host_vendored / ".cargo-checksum.json").write_text('{"files":{}}', encoding="utf-8")
-PY
-    PKG_VENDOR_ARGS=(
-      --config "source.anneal-vendor.directory='$PKG_VENDOR_OVERLAY'"
-    )
-    (
-      cd "$PKG_SRC/anneal"
-      cargo package --allow-dirty --no-verify --offline --registry crates-io \
-        -p cargo-anneal "${PKG_VENDOR_ARGS[@]}" "${FULL_OPT_ARGS[@]}"
+        -p cargo-anneal "${FULL_OPT_ARGS[@]}"
     )
     rm -rf "$PKG_SRC"
-    mapfile -t PREPARED_PATHS < <(/usr/bin/python3 -I -B - <<'PY'
+    PREPARED_MANIFEST="$(/usr/bin/python3 -I -B - <<'PY'
 import json
 import os
 from pathlib import Path
@@ -1670,52 +1610,36 @@ import tarfile
 
 diagnostics = Path(os.environ["ANNEAL_TEST_DIAGNOSTICS"])
 metadata = json.loads((diagnostics / "package-metadata.json").read_text())
+packages = [p for p in metadata["packages"] if p["name"] == "cargo-anneal"]
+if len(packages) != 1:
+    raise SystemExit("expected exactly one cargo-anneal package")
+package = packages[0]
+slug = f"{package['name']}-{package['version']}"
 prepared = Path(os.environ["CARGO_TARGET_DIR"]) / "package"
-
-def unpack(pkg_name: str) -> Path:
-    packages = [p for p in metadata["packages"] if p["name"] == pkg_name]
-    if len(packages) != 1:
-        raise SystemExit(f"expected exactly one {pkg_name} package")
-    package = packages[0]
-    slug = f"{package['name']}-{package['version']}"
-    archive = prepared / f"{slug}.crate"
-    if not archive.is_file():
-        raise SystemExit(f"packaged .crate archive is missing: {archive}")
-    # Remove any extraction left by an earlier run on a reused target dir so
-    # files dropped from the new `.crate` cannot satisfy the build below.
-    extracted = prepared / slug
-    if extracted.is_dir() and not extracted.is_symlink():
-        shutil.rmtree(extracted)
-    elif extracted.exists() or extracted.is_symlink():
-        extracted.unlink()
-    if extracted.exists() or extracted.is_symlink():
-        raise SystemExit(f"stale extracted crate dir survived removal: {extracted}")
-    with tarfile.open(archive, "r:gz") as tf:
-        tf.extractall(prepared, filter="data")
-    manifest = extracted / "Cargo.toml"
-    if not manifest.is_file():
-        raise SystemExit(f"prepared crate manifest is missing: {manifest}")
-    return extracted
-
-host_dir = unpack("anneal-lean-host")
-cli_dir = unpack("cargo-anneal")
-print(host_dir)
-print(cli_dir / "Cargo.toml")
+archive = prepared / f"{slug}.crate"
+if not archive.is_file():
+    raise SystemExit(f"packaged .crate archive is missing: {archive}")
+# Remove any extraction left by an earlier run on a reused target dir so
+# files dropped from the new `.crate` cannot satisfy the build below.
+extracted = prepared / slug
+if extracted.is_dir() and not extracted.is_symlink():
+    shutil.rmtree(extracted)
+elif extracted.exists() or extracted.is_symlink():
+    extracted.unlink()
+if extracted.exists() or extracted.is_symlink():
+    raise SystemExit(f"stale extracted crate dir survived removal: {extracted}")
+with tarfile.open(archive, "r:gz") as tf:
+    tf.extractall(prepared, filter="data")
+manifest = extracted / "Cargo.toml"
+if not manifest.is_file():
+    raise SystemExit(f"prepared crate manifest is missing: {manifest}")
+print(manifest)
 PY
-    )
-    PREPARED_HOST_DIR="${PREPARED_PATHS[0]}"
-    PREPARED_MANIFEST="${PREPARED_PATHS[1]}"
-    cargo build --offline --manifest-path "$PREPARED_HOST_DIR/Cargo.toml" \
-      --lib "${FULL_OPT_ARGS[@]}"
-    cargo test --offline --manifest-path "$PREPARED_HOST_DIR/Cargo.toml" --no-run \
-      "${FULL_OPT_ARGS[@]}"
+    )"
     cargo build --locked --offline --manifest-path "$PREPARED_MANIFEST" \
-      "${PKG_VENDOR_ARGS[@]}" \
       --lib --bins "${FULL_OPT_ARGS[@]}"
     cargo test --locked --offline --manifest-path "$PREPARED_MANIFEST" --no-run \
-      "${PKG_VENDOR_ARGS[@]}" \
       "${FULL_OPT_ARGS[@]}"
-    rm -rf "$PKG_VENDOR_OVERLAY"
 
     cargo test --locked --offline -p cargo-anneal-tests --test installed_smoke \
       "${FULL_OPT_ARGS[@]}" \

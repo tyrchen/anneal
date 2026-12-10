@@ -256,4 +256,67 @@ theorem positive_step_v2_transmute_raw_ptr_and_shared_ref :
         (.ref .shared .str) = .ok (.slicePtr rvBufPtr 2) :=
   ⟨rfl, rfl, rfl⟩
 
+/-- Positive round-trip witness for `CastKind.ptrToInt` and `CastKind.intToPtr`
+exposing a live mutable allocation, reconstituting its provenance at an
+in-bounds offset, and returning provenance-less pointers for unexposed
+addresses. -/
+theorem positive_step_v2_ptr_expose_and_reconstitute :
+    let liveAlloc : Allocation := {
+      allocId := 2
+      alignLog2 := 0
+      mutability := .mut
+      bytes := [.init 7 none, .init 9 none]
+      live := true
+    }
+    let mem0 : MemoryState := { nextAllocId := 3, allocations := [liveAlloc] }
+    let memExp : MemoryState := {
+      nextAllocId := 3
+      allocations := [liveAlloc]
+      exposedAllocs := [(2, .mut)]
+    }
+    let addrSv : ScalarVal := ⟨.isize, false, BitVec.ofNat 128 (allocBaseAddr 2 + 1)⟩
+    let unexpSv : ScalarVal := ⟨.isize, false, BitVec.ofNat 128 8⟩
+    evalPtrToIntCastV2 mem0 (.rawPtr .mut (.int .i8 false))
+        (.ptr ⟨some 2, 0, .isize⟩) (.int .isize false) =
+      .ok (.scalar ⟨.isize, false, BitVec.ofNat 128 (allocBaseAddr 2)⟩, memExp) ∧
+    (match evalRvalueV2 [.rawPtr .mut (.int .i8 false), .int .isize false]
+        [.immediate none, .immediate (some (.scalar addrSv))] memExp
+        (.rawPtr .mut (.int .i8 false))
+        (.cast .intToPtr (.copy ⟨1, []⟩) (.rawPtr .mut (.int .i8 false))) with
+     | .ok (.ptr ⟨some 2, 1, .isize⟩, _, _) => True
+     | _ => False) ∧
+    (match evalRvalueV2 [.rawPtr .shared (.int .i8 false), .int .isize false]
+        [.immediate none, .immediate (some (.scalar unexpSv))] mem0
+        (.rawPtr .shared (.int .i8 false))
+        (.cast .intToPtr (.copy ⟨1, []⟩) (.rawPtr .shared (.int .i8 false))) with
+     | .ok (.ptr ⟨none, 8, .isize⟩, _, _) => True
+     | _ => False) :=
+  ⟨rfl, trivial, trivial⟩
+
+/-- Anti-overreach canary for `step_v2_ref_packed_underaligned`: borrowing a
+1-aligned `u8` field of a `#[repr(C, packed)]` struct continues to succeed. -/
+theorem positive_step_v2_ref_packed_aligned_field :
+    let packedTy : MirTy :=
+      .struct_ ⟨91, 5, 0, [0, 1]⟩ [rvU8Ty, rvU32Ty]
+    let pVal : Val :=
+      .tuple [.scalar ⟨.i8, false, BitVec.ofNat 128 7⟩,
+        .scalar ⟨.i32, false, BitVec.ofNat 128 42⟩]
+    (match evalRefRvalueV2 [.ref .shared rvU8Ty, packedTy]
+        [.immediate none, .immediate (some pVal)] emptyMemory
+        (.ref .shared rvU8Ty) .shared
+        { localId := 1, projection := [.field 0 rvU8Ty] } with
+      | .ok (.ptr _, _, _) => True
+      | _ => False) :=
+  trivial
+
+/-- Anti-overreach canary for `CoerceShared` struct reborrows: coercing a
+`&mut u8` wrapper struct pointing at a writable allocation to a `&u8` wrapper
+struct preserves the pointer cleanly. -/
+theorem positive_step_v2_coerce_shared_struct :
+    let mutWrap : MirTy := .struct_ ⟨101, 8, 3, [0]⟩ [.ref .mut rvU8Ty]
+    let shrWrap : MirTy := .struct_ ⟨102, 8, 3, [0]⟩ [.ref .shared rvU8Ty]
+    evalTransmuteV2 (rvMem [rvBuf [rvB 7]]) mutWrap (.tuple [.ptr rvBufPtr])
+        shrWrap = .ok (.tuple [.ptr rvBufPtr]) :=
+  rfl
+
 end GuardMutation

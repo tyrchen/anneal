@@ -89,6 +89,7 @@ pub(super) fn is_const_plain_data<'tcx>(
                 .is_ok_and(|l| !l.is_uninhabited() && !l.is_unsized())
                 && is_const_plain_data(tcx, inner, visiting, depth + 1)
         }
+        ty::Adt(adt, args) if classify::is_admitted_packed_simd_ty(tcx, t, adt, args) => true,
         ty::Adt(adt, args) if adt.did().is_local() && args.is_empty() => {
             if adt.has_dtor(tcx) || visiting.contains(&adt.did()) {
                 return false;
@@ -96,11 +97,11 @@ pub(super) fn is_const_plain_data<'tcx>(
             if adt.is_enum() {
                 return !adt.variants().is_empty()
                     && adt.variants().iter().all(|v| v.fields.is_empty())
-                    && classify::enum_layout_ok(tcx, t, adt.variants().len());
+                    && classify::adt_enum_layout_ok(tcx, t, adt)
+                    && tcx.layout_of(mono.as_query_input(t)).is_ok_and(|l| !l.is_uninhabited());
             }
             let repr = adt.repr();
             if !adt.is_struct()
-                || repr.packed()
                 || repr.simd()
                 || repr.scalable()
                 || t.has_unsafe_fields()
@@ -208,11 +209,20 @@ fn check_drop_ty<'tcx>(
                 let _ = check_drop_ty(tcx, tenv, inner, visiting, next, live_drop)?;
                 return Some(true);
             }
-            if args.len() == 1
-                && ((adt.is_enum() && classify::is_core_opt(tcx, adt.did()))
-                    || classify::is_core_range(tcx, adt.did()))
-            {
+            if args.len() == 1 && adt.is_enum() && classify::is_core_opt(tcx, adt.did()) {
                 return check_drop_ty(tcx, tenv, args[0].as_type()?, visiting, next, live_drop);
+            }
+            if adt.is_struct() {
+                if let Some(rk) = classify::core_range_kind(tcx, adt.did()) {
+                    if rk == classify::CoreRangeKind::Full {
+                        return args.is_empty().then_some(false);
+                    }
+                    return (args.len() == 1)
+                        .then(|| {
+                            check_drop_ty(tcx, tenv, args[0].as_type()?, visiting, next, live_drop)
+                        })
+                        .flatten();
+                }
             }
             if is_ordering_enum(tcx, adt, args)
                 || (adt.did().is_local()
@@ -358,7 +368,128 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 _ => false,
             };
         }
-        false
+        self.coerce_shared_struct_pair_ok(src, dst)
+    }
+
+    fn coerce_shared_field_pair_ok(
+        &self,
+        src: Ty<'tcx>,
+        dst: Ty<'tcx>,
+        depth: u32,
+    ) -> Option<bool> {
+        if depth > MAX_WALK_DEPTH {
+            return None;
+        }
+        match (*src.kind(), *dst.kind()) {
+            (ty::Ref(_, sp, sm), ty::Ref(_, dp, Mutability::Not)) => {
+                if self.tcx.erase_and_anonymize_regions(sp)
+                    != self.tcx.erase_and_anonymize_regions(dp)
+                {
+                    return None;
+                }
+                let pt_ok = match *sp.kind() {
+                    ty::Str => sm == Mutability::Not,
+                    ty::Ref(..) | ty::RawPtr(..) | ty::Dynamic(..) => false,
+                    _ => true,
+                };
+                pt_ok.then_some(true)
+            }
+            (ty::Adt(sa, sargs), ty::Adt(da, dargs))
+                if sa.did().is_local()
+                    && da.did().is_local()
+                    && sa.is_struct()
+                    && da.is_struct() =>
+            {
+                if sa.has_dtor(self.tcx)
+                    || da.has_dtor(self.tcx)
+                    || !classify::local_struct_generics_ok(self.tcx, src, sa, sargs)
+                    || !classify::local_struct_generics_ok(self.tcx, dst, da, dargs)
+                {
+                    return None;
+                }
+                let sl = self.layout(self.tcx.erase_and_anonymize_regions(src))?;
+                let dl = self.layout(self.tcx.erase_and_anonymize_regions(dst))?;
+                let s_fields = &sa.non_enum_variant().fields;
+                let d_fields = &da.non_enum_variant().fields;
+                if sl.is_unsized()
+                    || dl.is_unsized()
+                    || sl.is_uninhabited()
+                    || dl.is_uninhabited()
+                    || sl.size != dl.size
+                    || sl.align.abi != dl.align.abi
+                    || s_fields.len() != d_fields.len()
+                {
+                    return None;
+                }
+                let (
+                    FieldsShape::Arbitrary { offsets: so, .. },
+                    FieldsShape::Arbitrary { offsets: do_, .. },
+                ) = (&sl.fields, &dl.fields)
+                else {
+                    return None;
+                };
+                if so.len() != s_fields.len() || !so.iter().eq(do_.iter()) {
+                    return None;
+                }
+                let mut saw_ref = false;
+                for (sf, df) in s_fields.iter().zip(d_fields.iter()) {
+                    let sft = self
+                        .tcx
+                        .try_normalize_erasing_regions(self.tenv, sf.ty(self.tcx, sargs))
+                        .ok()?;
+                    let dft = self
+                        .tcx
+                        .try_normalize_erasing_regions(self.tenv, df.ty(self.tcx, dargs))
+                        .ok()?;
+                    saw_ref |= self.coerce_shared_field_pair_ok(sft, dft, depth + 1)?;
+                }
+                Some(saw_ref)
+            }
+            _ => {
+                let same = self.tcx.erase_and_anonymize_regions(src)
+                    == self.tcx.erase_and_anonymize_regions(dst);
+                (same && transmute_data_ty_ok(self.tcx, self.tenv, src, &mut Vec::new(), 0))
+                    .then_some(false)
+            }
+        }
+    }
+
+    fn coerce_shared_struct_pair_ok(&self, src: Ty<'tcx>, dst: Ty<'tcx>) -> bool {
+        let is_local_struct =
+            |t: Ty<'tcx>| matches!(t.kind(), ty::Adt(a, _) if a.did().is_local() && a.is_struct());
+        is_local_struct(src)
+            && is_local_struct(dst)
+            && self.coerce_shared_field_pair_ok(src, dst, 0) == Some(true)
+    }
+
+    fn reborrow_ok(&self, src: Ty<'tcx>, dst: Ty<'tcx>, mutability: Mutability) -> bool {
+        let is_local_struct =
+            |t: Ty<'tcx>| matches!(t.kind(), ty::Adt(a, _) if a.did().is_local() && a.is_struct());
+        if !is_local_struct(src) || !is_local_struct(dst) {
+            return false;
+        }
+        let src_erased = self.tcx.erase_and_anonymize_regions(src);
+        let dst_erased = self.tcx.erase_and_anonymize_regions(dst);
+        let same_layout = matches!(
+            (self.layout(src_erased), self.layout(dst_erased)),
+            (Some(sl), Some(dl))
+                if !sl.is_unsized()
+                    && !dl.is_unsized()
+                    && sl.size == dl.size
+                    && sl.align.abi == dl.align.abi
+        );
+        if !same_layout {
+            return false;
+        }
+        match mutability {
+            Mutability::Mut => src_erased == dst_erased,
+            Mutability::Not => {
+                src_erased == dst_erased
+                    || (transmute_data_ty_ok(self.tcx, self.tenv, src, &mut Vec::new(), 0)
+                        && transmute_data_ty_ok(self.tcx, self.tenv, dst, &mut Vec::new(), 0))
+                    || self.coerce_shared_struct_pair_ok(src, dst)
+            }
+        }
     }
 
     fn ptr_to_ptr_ok(&self, src: Ty<'tcx>, dst: Ty<'tcx>) -> bool {
@@ -410,6 +541,21 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
         }
     }
 
+    fn adt_enum_downcast_ok(&self, cur: Ty<'tcx>, var: usize) -> bool {
+        match *cur.kind() {
+            ty::Adt(a, al)
+                if a.is_enum()
+                    && !classify::is_core_opt(self.tcx, a.did())
+                    && ((a.did().is_local() && al.is_empty())
+                        || (al.len() == 2
+                            && classify::is_core_result_or_cf(self.tcx, a.did()))) =>
+            {
+                var < a.variants().len() && classify::adt_enum_layout_ok(self.tcx, cur, a)
+            }
+            _ => false,
+        }
+    }
+
     fn place(&mut self, p: &mir::Place<'tcx>, sp: Span, role: Role) {
         use mir::ProjectionElem as PE;
         let mut cur = self.body.local_decls[p.local].ty;
@@ -425,15 +571,21 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
             let opt = self.opt_downcast_inner(cur, 1).is_some()
                 && !self.promoted.contains(&p.local)
                 && matches!(proj, [PE::Downcast(_, v), PE::Field(f, _)] if v.as_usize() == 1 && f.as_usize() == 0);
+            let adt_enum_move = !self.promoted.contains(&p.local)
+                && matches!(proj, [PE::Downcast(_, v), PE::Field(f, _)]
+                    if f.as_usize() == 0
+                        && self.adt_enum_downcast_ok(cur, v.as_usize())
+                        && matches!(*cur.kind(), ty::Adt(a, _) if a.variant(*v).fields.len() == 1));
             let field_chain = matches!(proj.first(), Some(PE::Field(..)))
                 && field_dc
                 && has_v2_layout(self.tcx, self.tenv, cur);
-            if !tup && !tup_nested && !opt && !field_chain {
+            if !tup && !tup_nested && !opt && !adt_enum_move && !field_chain {
                 self.blk(PLACE_B);
             }
         }
         let promoted_ref = self.promoted_box.contains(&p.local);
-        let (mut saw_deref, mut saw_slice, mut saw_dc) = (false, false, false);
+        let (mut saw_deref, mut saw_slice, mut saw_dc, mut saw_opt_dc) =
+            (false, false, false, false);
         for (i, e) in p.projection.iter().enumerate() {
             match e {
                 PE::Deref => {
@@ -441,11 +593,13 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                         ty::Ref(_, pt, m) | ty::RawPtr(pt, m) => Some((pt, m)),
                         _ => None,
                     };
+                    let after_subslice =
+                        p.projection[i + 1..].iter().find(|e| !matches!(e, PE::Subslice { .. }));
                     if i != 0
                         || saw_dc
                         || (role == Role::Write && !deref.is_some_and(|(_, m)| m.is_mut()))
                         || (!matches!(role, Role::Ref | Role::Addr)
-                            && !matches!(p.projection.get(i + 1), Some(PE::Index(_)))
+                            && !matches!(after_subslice, Some(PE::Index(_)))
                             && !deref.is_some_and(|(pt, _)| self.sized(pt)))
                     {
                         self.blk(PLACE_B);
@@ -457,10 +611,11 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                     }
                 }
                 PE::Field(f, _) if saw_dc => {
-                    if f.as_usize() != 0 {
+                    if saw_opt_dc && f.as_usize() != 0 {
                         self.blk(PLACE_B);
                     }
                     saw_dc = false;
+                    saw_opt_dc = false;
                 }
                 PE::Field(..) if matches!(cur.kind(), ty::Adt(a, _) if a.is_union()) => {
                     self.fail(UnsafeCls::UnionFieldAccess, "ty_union", sp);
@@ -486,30 +641,71 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                         self.blk(PLACE_B);
                     }
                 }
-                PE::Downcast(_, v) => {
-                    let inner = self.opt_downcast_inner(cur, v.as_usize());
-                    let bad_mem =
-                        (saw_deref || self.promoted.contains(&p.local) || role == Role::Ref)
-                            && (saw_slice
-                                || inner.is_some_and(|it| {
-                                    it.is_bool()
-                                        || it.is_unit()
-                                        || classify::is_vec_ty(self.tcx, it).is_some_and(|ev| {
-                                            !self.layout(ev).is_some_and(|l| {
-                                                !l.is_unsized() && l.size > Size::ZERO
-                                            })
-                                        })
-                                }));
-                    if inner.is_none()
-                        || role == Role::Addr
-                        || saw_dc
-                        || (saw_deref && role == Role::Write)
-                        || bad_mem
-                    {
+                PE::Subslice { from, to, from_end } => {
+                    let sub_ok = match *cur.kind() {
+                        ty::Array(_, c) => c.try_to_target_usize(self.tcx).is_some_and(|l| {
+                            if from_end {
+                                from.checked_add(to).is_some_and(|sum| sum <= l)
+                            } else {
+                                from <= to && to <= l
+                            }
+                        }),
+                        ty::Slice(_) => {
+                            saw_deref
+                                && if from_end {
+                                    from.checked_add(to).is_some()
+                                } else {
+                                    from <= to
+                                }
+                        }
+                        _ => false,
+                    };
+                    if saw_dc || !sub_ok {
                         self.blk(PLACE_B);
                     }
-                    saw_dc = true;
                 }
+                PE::Downcast(_, v) => {
+                    let inner = self.opt_downcast_inner(cur, v.as_usize());
+                    if inner.is_some() {
+                        let bad_mem =
+                            (saw_deref || self.promoted.contains(&p.local) || role == Role::Ref)
+                                && (saw_slice
+                                    || inner.is_some_and(|it| {
+                                        it.is_bool()
+                                            || it.is_unit()
+                                            || classify::is_vec_ty(self.tcx, it).is_some_and(|ev| {
+                                                !self.layout(ev).is_some_and(|l| {
+                                                    !l.is_unsized() && l.size > Size::ZERO
+                                                })
+                                            })
+                                    }));
+                        if role == Role::Addr
+                            || saw_dc
+                            || (saw_deref && role == Role::Write)
+                            || bad_mem
+                        {
+                            self.blk(PLACE_B);
+                        }
+                        saw_dc = true;
+                        saw_opt_dc = true;
+                    } else if self.adt_enum_downcast_ok(cur, v.as_usize()) {
+                        if role == Role::Addr
+                            || saw_dc
+                            || saw_slice
+                            || (saw_deref && role == Role::Write)
+                        {
+                            self.blk(PLACE_B);
+                        }
+                        saw_dc = true;
+                        saw_opt_dc = false;
+                    } else {
+                        self.blk(PLACE_B);
+                        saw_dc = true;
+                        saw_opt_dc = false;
+                    }
+                }
+                PE::OpaqueCast(_) | PE::UnwrapUnsafeBinder(_) => self.blk(PLACE_B),
+                #[allow(unreachable_patterns)]
                 _ => self.blk(PLACE_B),
             }
             cur = mir::PlaceTy::from_ty(cur).projection_ty(self.tcx, e).ty;
@@ -740,10 +936,14 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
             }
             ty::Adt(adt, _) if adt.is_enum() => {
                 let Some(l) = self.layout(raw_ty) else { return false };
-                if l.size == Size::ZERO {
+                if l.is_uninhabited() {
+                    false
+                } else if l.size == Size::ZERO {
                     matches!(cv, mir::ConstValue::ZeroSized)
-                } else {
+                } else if classify::enum_layout_ok(self.tcx, raw_ty, adt.variants().len()) {
                     self.decode_scalar_const_bits(l, cv).is_some()
+                } else {
+                    self.decode_rodata_bytes_ok(l, false, cv)
                 }
             }
             ty::Adt(adt, _) if adt.is_struct() => {
@@ -849,7 +1049,7 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 }
             }
             K::PointerWithExposedProvenance => {
-                if src_ty != self.tcx.types.usize
+                if !src_ty.is_integral()
                     || !to_ty.builtin_deref(true).is_some_and(|pt| self.sized(pt))
                 {
                     self.blk("cast_transmute_and_box_as_raw_ptr");
@@ -857,7 +1057,13 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 self.uop(UnsafeTransmute, "cast_pointer_with_exposed_provenance", sp);
             }
             K::PointerExposeProvenance => {
-                self.fail(UnsafeTransmute, "cast_pointer_expose_provenance", sp)
+                if !src_ty.is_raw_ptr()
+                    || !src_ty.builtin_deref(true).is_some_and(|pt| self.sized(pt))
+                    || !to_ty.is_integral()
+                {
+                    self.blk("cast_transmute_and_box_as_raw_ptr");
+                }
+                self.uop(UnsafeTransmute, "cast_pointer_expose_provenance", sp);
             }
             K::Transmute => {
                 if self.transmute_ok(src_ty, to_ty) {
@@ -880,7 +1086,22 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 PC::ReifyFnPointer(_) | PC::UnsafeFnPointer | PC::ClosureFnPointer(..),
                 _,
             ) => self.fail(UnsafeTransmute, "cast_fnptr_and_coercions", sp),
-            K::PointerCoercion(..) | K::Subtype => self.blk("cast_fnptr_and_coercions"),
+            K::Subtype => {
+                let src_erased = self.tcx.erase_and_anonymize_regions(src_ty);
+                let dst_erased = self.tcx.erase_and_anonymize_regions(to_ty);
+                let same_layout = matches!(
+                    (self.layout(src_erased), self.layout(dst_erased)),
+                    (Some(sl), Some(dl))
+                        if !sl.is_unsized()
+                            && !dl.is_unsized()
+                            && sl.size == dl.size
+                            && sl.align.abi == dl.align.abi
+                );
+                if src_erased != dst_erased || !same_layout {
+                    self.blk("cast_fnptr_and_coercions");
+                }
+            }
+            K::PointerCoercion(..) => self.blk("cast_fnptr_and_coercions"),
             #[allow(unreachable_patterns)]
             _ => self.blk("cast_fnptr_and_coercions"),
         }
@@ -891,10 +1112,16 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
         const AGG_B: &str = "rvalue_aggregate_closure_coroutine_rawptr_union_enum";
         match rv {
             RV::Use(op, _) => self.operand(op, sp),
-            RV::UnaryOp(_, op) => {
-                self.operand(op, sp);
-                // Float negation interprets the bits, which is unmodeled.
-                if op.ty(&self.body.local_decls, self.tcx).is_floating_point() {
+            RV::UnaryOp(op, opnd) => {
+                self.operand(opnd, sp);
+                // IEEE-754 `UnOp::Neg` on `f32`/`f64` is admitted in Profile
+                // v2; any other float unary op or float width stays blocked on
+                // `ty_floats`.
+                let op_ty = opnd.ty(&self.body.local_decls, self.tcx);
+                if op_ty.is_floating_point()
+                    && !(*op == mir::UnOp::Neg
+                        && matches!(op_ty.kind(), ty::Float(f) if matches!(f.bit_width(), 32 | 64)))
+                {
                     self.blk("ty_floats");
                 }
             }
@@ -927,9 +1154,14 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 self.operand(&ops.1, sp);
                 let lt = ops.0.ty(&self.body.local_decls, self.tcx);
                 let rt = ops.1.ty(&self.body.local_decls, self.tcx);
-                // Float arithmetic and comparisons interpret the bits, which
-                // is unmodeled.
-                if lt.is_floating_point() || rt.is_floating_point() {
+                // IEEE-754 comparisons (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`) on
+                // same-width `f32`/`f64` are admitted in Profile v2; float
+                // arithmetic and other widths stay blocked on `ty_floats`.
+                let is_admitted_float_cmp =
+                    matches!(op, BO::Eq | BO::Ne | BO::Lt | BO::Le | BO::Gt | BO::Ge)
+                        && lt == rt
+                        && matches!(lt.kind(), ty::Float(f) if matches!(f.bit_width(), 32 | 64));
+                if (lt.is_floating_point() || rt.is_floating_point()) && !is_admitted_float_cmp {
                     self.blk("ty_floats");
                 }
                 match op {
@@ -965,13 +1197,27 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                             || (did.is_local()
                                 && adt.is_enum()
                                 && args.is_empty()
-                                && ops.is_empty()
                                 && !adt.has_dtor(self.tcx)
-                                && adt.variants().iter().all(|v| v.fields.is_empty())
-                                && adt.variants().get(*var).is_some())
-                            || (args.len() == 1
-                                && var.as_usize() == 0
-                                && classify::is_core_range(self.tcx, *did))
+                                && adt
+                                    .variants()
+                                    .get(*var)
+                                    .is_some_and(|v| v.fields.len() == ops.len()))
+                            || (args.len() == 2
+                                && adt.is_enum()
+                                && classify::is_core_result_or_cf(self.tcx, *did)
+                                && adt
+                                    .variants()
+                                    .get(*var)
+                                    .is_some_and(|v| v.fields.len() == ops.len()))
+                            || (var.as_usize() == 0
+                                && classify::core_range_kind(self.tcx, *did).is_some_and(|rk| {
+                                    match rk {
+                                        classify::CoreRangeKind::Full => {
+                                            args.is_empty() && ops.is_empty()
+                                        }
+                                        _ => args.len() == 1,
+                                    }
+                                }))
                             || (args.len() == 1
                                 && classify::is_core_opt(self.tcx, *did)
                                 && matches!((var.as_usize(), ops.len()), (0, 0) | (1, 1)))
@@ -982,9 +1228,48 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                             self.blk(AGG_B);
                         }
                     }
+                    mir::AggregateKind::Closure(def, args) => {
+                        let mono = TypingEnv::fully_monomorphized();
+                        let closure_raw = ty::Ty::new_closure(self.tcx, *def, args);
+                        let norm = self
+                            .tcx
+                            .try_normalize_erasing_regions(mono, ty::Unnormalized::new(closure_raw))
+                            .unwrap_or(closure_raw);
+                        let ok = classify::is_static_closure_def(self.tcx, *def)
+                            && !norm.has_non_region_param()
+                            && !norm.has_non_region_infer()
+                            && !norm.references_error()
+                            && !norm.needs_drop(self.tcx, mono)
+                            && norm.is_freeze(self.tcx, mono)
+                            && norm.is_unpin(self.tcx, mono)
+                            && !args
+                                .as_closure()
+                                .upvar_tys()
+                                .iter()
+                                .any(classify::mentions_closure);
+                        if !ok {
+                            self.blk(AGG_B);
+                        }
+                    }
                     _ => self.blk(AGG_B),
                 }
             }
+            RV::Reborrow(target_ty, mutability, p) => {
+                self.place(p, sp, Role::Read);
+                let src_ty = p.ty(&self.body.local_decls, self.tcx).ty;
+                if !self.reborrow_ok(src_ty, *target_ty, *mutability) {
+                    self.blk("rvalue_len_copy_for_deref_wrap_binder_reborrow_shallow_box");
+                }
+            }
+            RV::CopyForDeref(p) => {
+                self.place(p, sp, Role::Read);
+                self.blk("rvalue_len_copy_for_deref_wrap_binder_reborrow_shallow_box");
+            }
+            RV::WrapUnsafeBinder(op, _) => {
+                self.operand(op, sp);
+                self.blk("rvalue_len_copy_for_deref_wrap_binder_reborrow_shallow_box");
+            }
+            #[allow(unreachable_patterns)]
             _ => self.blk("rvalue_len_copy_for_deref_wrap_binder_reborrow_shallow_box"),
         }
     }
@@ -1012,7 +1297,41 @@ impl<'a, 'tcx> BodyWalker<'a, 'tcx> {
                 self.place(p, sp, Role::Read);
             }
             SK::SetDiscriminant { .. } => self.blk("stmt_set_discriminant"),
-            SK::Intrinsic(_) => self.fail(UnsafeCls::RawPtrDeref, "stmt_intrinsic", sp),
+            SK::Intrinsic(intr) => {
+                self.uop(UnsafeCls::RawPtrDeref, "stmt_intrinsic", sp);
+                match &**intr {
+                    mir::NonDivergingIntrinsic::Assume(cond) => {
+                        self.operand(cond, sp);
+                        if !cond.ty(&self.body.local_decls, self.tcx).is_bool() {
+                            self.blk("stmt_intrinsic");
+                        }
+                    }
+                    mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                        self.operand(&cno.src, sp);
+                        self.operand(&cno.dst, sp);
+                        self.operand(&cno.count, sp);
+                        let src_ty = cno.src.ty(&self.body.local_decls, self.tcx);
+                        let dst_ty = cno.dst.ty(&self.body.local_decls, self.tcx);
+                        let count_ty = cno.count.ty(&self.body.local_decls, self.tcx);
+                        let ok = match (*src_ty.kind(), *dst_ty.kind()) {
+                            (
+                                ty::RawPtr(s_pt, Mutability::Not),
+                                ty::RawPtr(d_pt, Mutability::Mut),
+                            ) => {
+                                matches!(count_ty.kind(), ty::Uint(ty::UintTy::Usize))
+                                    && self.sized(s_pt)
+                                    && self.sized(d_pt)
+                                    && has_v2_layout(self.tcx, self.tenv, s_pt)
+                                    && has_v2_layout(self.tcx, self.tenv, d_pt)
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            self.blk("stmt_intrinsic");
+                        }
+                    }
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => self.blk("stmt_fake_read_ascribe_coverage_counter_drop_hint"),
         }
@@ -1180,6 +1499,9 @@ fn transmute_data_ty_ok<'tcx>(
                     && transmute_data_ty_ok(tcx, tenv, b, visiting, next)
                     && tcx.layout_of(mono.as_query_input(t)).is_ok_and(|l| !l.is_uninhabited());
             }
+            if classify::is_admitted_packed_simd_ty(tcx, t, adt, args) {
+                return true;
+            }
             if !adt.did().is_local()
                 || !args.is_empty()
                 || adt.is_union()
@@ -1328,6 +1650,9 @@ pub(super) fn owned_data_info<'tcx>(
             {
                 return (true, false);
             }
+            if classify::is_admitted_packed_simd_ty(tcx, t, adt, args) {
+                return (true, false);
+            }
             if classify::is_core_fmt_error(tcx, t, adt, args) {
                 return (true, true);
             }
@@ -1359,19 +1684,38 @@ pub(super) fn owned_data_info<'tcx>(
                 };
                 let ok = owned_data_info(tcx, tenv, a, visiting, next).0
                     && owned_data_info(tcx, tenv, b, visiting, next).0
-                    && tcx.layout_of(mono.as_query_input(t)).is_ok_and(|l| !l.is_uninhabited());
+                    && classify::adt_enum_layout_ok(tcx, t, adt);
                 return (ok, ok);
             }
-            if args.len() == 1 && adt.is_struct() && classify::is_core_range(tcx, adt.did()) {
-                let Some(idx) = args[0].as_type() else { return (false, false) };
-                if matches!(idx.kind(), ty::Uint(ty::UintTy::Usize)) {
-                    return (false, false);
+            if adt.is_struct() {
+                if let Some(rk) = classify::core_range_kind(tcx, adt.did()) {
+                    if rk == classify::CoreRangeKind::Full {
+                        let ok = args.is_empty()
+                            && tcx
+                                .layout_of(mono.as_query_input(t))
+                                .is_ok_and(|l| !l.is_unsized() && !l.is_uninhabited());
+                        return (ok, ok);
+                    }
+                    if args.len() != 1 {
+                        return (false, false);
+                    }
+                    let Some(idx) = args[0].as_type() else { return (false, false) };
+                    if matches!(idx.kind(), ty::Uint(ty::UintTy::Usize))
+                        && matches!(
+                            rk,
+                            classify::CoreRangeKind::Range
+                                | classify::CoreRangeKind::To
+                                | classify::CoreRangeKind::From
+                        )
+                    {
+                        return (false, false);
+                    }
+                    let ok = owned_data_info(tcx, tenv, idx, visiting, next).0
+                        && tcx
+                            .layout_of(mono.as_query_input(t))
+                            .is_ok_and(|l| !l.is_unsized() && !l.is_uninhabited());
+                    return (ok, ok);
                 }
-                let ok = owned_data_info(tcx, tenv, idx, visiting, next).0
-                    && tcx
-                        .layout_of(mono.as_query_input(t))
-                        .is_ok_and(|l| !l.is_unsized() && !l.is_uninhabited());
-                return (ok, ok);
             }
             if !adt.did().is_local()
                 || !args.is_empty()
@@ -1383,13 +1727,20 @@ pub(super) fn owned_data_info<'tcx>(
             }
             if adt.is_enum() {
                 if adt.variants().is_empty() {
-                    let ok = classify::enum_layout_ok(tcx, t, 0);
-                    return (ok, false);
+                    if classify::enum_layout_ok(tcx, t, 0) {
+                        return (true, false);
+                    }
+                    let ok = classify::adt_enum_layout_ok(tcx, t, adt);
+                    return (ok, ok);
                 }
                 let fieldless = adt.variants().iter().all(|v| v.fields.is_empty());
                 if fieldless {
-                    let ok = classify::enum_layout_ok(tcx, t, adt.variants().len());
+                    let ok = classify::enum_layout_ok(tcx, t, adt.variants().len())
+                        || classify::adt_enum_layout_ok(tcx, t, adt);
                     return (ok, ok);
+                }
+                if !classify::adt_enum_layout_ok(tcx, t, adt) {
+                    return (false, false);
                 }
                 visiting.push(adt.did());
                 let ok = adt.all_fields().all(|f| {
@@ -1397,15 +1748,12 @@ pub(super) fn owned_data_info<'tcx>(
                         return false;
                     };
                     owned_data_info(tcx, tenv, ft, visiting, next).0
-                }) && tcx
-                    .layout_of(mono.as_query_input(t))
-                    .is_ok_and(|l| !l.is_uninhabited());
+                });
                 visiting.pop();
                 return (ok, ok);
             }
             let r = adt.repr();
             if !adt.is_struct()
-                || r.packed()
                 || r.simd()
                 || r.scalable()
                 || t.has_unsafe_fields()
@@ -1441,10 +1789,13 @@ fn has_v2_layout<'tcx>(tcx: TyCtxt<'tcx>, tenv: TypingEnv<'tcx>, t: Ty<'tcx>) ->
     tuple_ok
         && !matches!(
             *t.kind(),
-            ty::Adt(a, _)
-                if !a.did().is_local()
-                    && Some(a.did().krate) == ctfe::sysroot_core_crate(tcx)
-                    && tcx.is_lang_item(a.did(), LangItem::Range)
+            ty::Adt(a, args)
+                if classify::core_range_kind(tcx, a.did())
+                    == Some(classify::CoreRangeKind::Range)
+                    && args.len() == 1
+                    && args[0]
+                        .as_type()
+                        .is_some_and(|x| matches!(x.kind(), ty::Uint(ty::UintTy::Usize)))
         )
         && t.is_sized(tcx, tenv)
         && tcx.layout_of(tenv.as_query_input(t)).is_ok()

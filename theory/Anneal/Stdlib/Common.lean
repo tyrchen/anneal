@@ -749,7 +749,7 @@ theorem tyHasDynV2_false_of_isSizedNoRefV2Ty :
       | true => rfl
       | false => rw [h1] at h; cases h
     exact tyHasDynV2_false_of_isSizedNoRefV2Ty inner hIn
-  | .bool, _ | .int _ _, _ | .nonZero _ _, _ | .float _, _ | .char, _
+  | .bool, _ | .int _ _, _ | .nonZero _ _, _ | .float _, _ | .simd _ _ _, _ | .char, _
   | .ordering, _ | .unit, _ | .never, _ | .enum _, _ => rfl
   | .tuple _, h | .array _ _, h | .vec _, h | .box _, h | .ref _ _, h
   | .rawPtr _ _, h | .slice _, h | .unsupported, h | .str, h

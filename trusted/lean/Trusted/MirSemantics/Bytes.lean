@@ -603,6 +603,7 @@ noncomputable def adtDecodeVariantV2 (endian : TargetEndian)
     (l : AdtEnumLayout) (bytes : List AllocByte) :
     Except FaultKind (Option Nat) :=
   match l.encoding with
+  | .empty => .ok none
   | .single => .ok (some l.tagValidStart)
   | enc =>
     let tagBytes := (bytes.drop l.tagOffset).take l.tagWidth.byteSize
@@ -647,7 +648,7 @@ variants outside `first..=last`, which `rustc` cannot represent, have
 none. -/
 noncomputable def adtTagValueV2 (l : AdtEnumLayout) (v : Nat) : Option Nat :=
   match l.encoding with
-  | .single => none
+  | .empty | .single => none
   | .direct =>
     match getElem? l.discriminants v with
     | some d =>
@@ -687,6 +688,41 @@ noncomputable def adtFinishEncodeV2 (endian : TargetEndian)
     match adtDecodeVariantV2 endian l bytes with
     | .ok (some w) => if Nat.beq w v then .ok bytes else .error .unsupported
     | _ => .error .unsupported
+
+/-- Encode a single SIMD lane value `v` of type `elem` into `elem.byteSize`
+initialized, provenance-free bytes in `endian` order. -/
+noncomputable def encodeSimdLaneV2 (endian : TargetEndian)
+    (elem : SimdElemTy) (v : Val) : Except FaultKind (List AllocByte) :=
+  match elem, v with
+  | .int w _, .scalar sv =>
+    if checkSimdLaneVal elem (.scalar sv) then
+      .ok ((encodeUInt endian w.byteSize sv.bits.toNat).map
+        (fun b => AllocByte.init b none))
+    else
+      .error .unsupported
+  | .float w, .scalar sv =>
+    if checkSimdLaneVal elem (.scalar sv) then
+      .ok ((encodeUInt endian w.bitsWidth.byteSize sv.bits.toNat).map
+        (fun b => AllocByte.init b none))
+    else
+      .error .unsupported
+  | _, _ => .error .unsupported
+
+/-- Decode a single SIMD lane of type `elem` from `elem.byteSize` bytes in
+`endian` order, returning `.ok none` on any uninitialized byte. -/
+noncomputable def decodeSimdLaneV2 (endian : TargetEndian)
+    (elem : SimdElemTy) (bytes : List AllocByte) :
+    Except FaultKind (Option Val) :=
+  if !Nat.beq bytes.length elem.byteSize then
+    .error .unsupported
+  else
+    match initBytes? bytes with
+    | none => .ok none
+    | some raw =>
+      match evalConstLitV2 elem.toMirTy
+          (.scalar (BitVec.ofNat 128 (decodeUInt endian raw))) with
+      | .ok v => .ok (some v)
+      | .error k => .error k
 
 mutual
   /-- Profile v2 byte encoder: encodes fixed-size arrays `[T; N]`, thin/wide
@@ -777,7 +813,7 @@ mutual
       | .rawPtr _ (.slice _), .slicePtr p len
       | .rawPtr _ .str, .slicePtr p len
       | .ref _ (.slice _), .slicePtr p len
-      | .ref .shared .str, .slicePtr p len =>
+      | .ref _ .str, .slicePtr p len =>
         .ok ((encodeUInt endian 8 p.offsetBytes.toNat).map
             (fun b => AllocByte.init b p.allocId) ++
           (encodeUInt endian 8 len.toNat).map
@@ -881,6 +917,11 @@ mutual
       | .float w, .scalar sv =>
         .ok ((encodeUInt endian w.bitsWidth.byteSize sv.bits.toNat).map
           (fun b => AllocByte.init b none))
+      | .simd elem lanes alignLog2, .array vs =>
+        if !simdAdmitted elem lanes alignLog2 || !Nat.beq vs.length lanes then
+          .error .unsupported
+        else
+          encodeValListWith (encodeSimdLaneV2 endian elem) vs
       -- A payload enum encodes its variant's payload struct, then its tag
       -- (`adtFinishEncodeV2`).
       | .adtEnum l vs, .adtVal i p =>
@@ -993,7 +1034,6 @@ mutual
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`). -/
   noncomputable def decodeValV2 (endian : TargetEndian) :
       MirTy → List AllocByte → Except FaultKind (Option Val)
-    | .ref .mut .str, _ => .error .unsupported
     | .ref .shared .fmtFormatter, _ | .rawPtr _ .fmtFormatter, _ =>
       .error .unsupported
     | .rawPtr _ pt, bytes => decodePtrLikeV2 endian pt bytes
@@ -1173,6 +1213,16 @@ mutual
               (.scalar (BitVec.ofNat 128 (decodeUInt endian raw))) with
           | .ok v => .ok (some v)
           | .error k => .error k
+    | .simd elem lanes alignLog2, bytes =>
+      if !simdAdmitted elem lanes alignLog2 ||
+          !Nat.beq bytes.length (lanes * elem.byteSize) then
+        .error .unsupported
+      else
+        match decodeFixedChunks elem.byteSize (decodeSimdLaneV2 endian elem)
+            lanes bytes with
+        | .error k => .error k
+        | .ok none => .ok none
+        | .ok (some vs) => .ok (some (.array vs))
     | .recAdt _ defn, bytes => decodeValV2 endian defn bytes
     | .recSelf _, _ => .error .unsupported
     -- A payload enum reads its variant from its tag (`adtDecodeVariantV2`),
@@ -1221,14 +1271,32 @@ mutual
         | .ok (some v), .ok (some vs) => .ok (some (v :: vs))
     | _, _ => .error .unsupported
 
-  /-- `decodeValV2` of `bytes` at element `i` of `tys`. -/
+  /-- `decodeValV2` of `bytes` at element `i` of `tys`. An uninhabited
+  variant payload returns `.ok none` immediately (faulting `.undefined` in
+  callers, matching `UninhabitedEnumVariantRead`) without decoding its
+  unlaid-out `FieldsShape::Union` fields. -/
   noncomputable def decodeValNthV2 (endian : TargetEndian)
       (bytes : List AllocByte) :
       Nat → List MirTy → Except FaultKind (Option Val)
     | _, [] => .error .unsupported
-    | 0, t :: _ => decodeValV2 endian t bytes
+    | 0, t :: _ =>
+      if !isInhabitedV2Ty t then .ok none else decodeValV2 endian t bytes
     | i + 1, _ :: ts => decodeValNthV2 endian bytes i ts
 end
+
+/-- Profile v2 typed load from `place` in `mem` using an explicit access
+alignment `2^alignLog2`. Used for accesses through `#[repr(packed)]` struct
+fields whose effective place alignment is smaller than `layout.alignLog2`;
+when `alignLog2 = layout.alignLog2` this agrees definitionally (`rfl`) with
+`loadIndirectV2`. -/
+noncomputable def loadIndirectAtV2 (mem : MemoryState) (ty : MirTy)
+    (place : MemPlace) (alignLog2 : Nat) : Except FaultKind (Option Val) :=
+  match layoutOfTyV2 ty with
+  | none => .error .unsupported
+  | some layout =>
+    match readBytes mem place layout.size alignLog2 with
+    | .error k => .error k
+    | .ok bytes => decodeValV2 profileV2TargetEndian ty bytes
 
 /-- Profile v2 typed load from `place` in `mem`. -/
 noncomputable def loadIndirectV2 (mem : MemoryState) (ty : MirTy)
@@ -1240,6 +1308,21 @@ noncomputable def loadIndirectV2 (mem : MemoryState) (ty : MirTy)
     | .error k => .error k
     | .ok bytes => decodeValV2 profileV2TargetEndian ty bytes
 
+/-- Profile v2 typed store into `place` in `mem` using an explicit access
+alignment `2^alignLog2`. Used for stores through `#[repr(packed)]` struct
+fields whose effective place alignment is smaller than `layout.alignLog2`;
+when `alignLog2 = layout.alignLog2` this agrees definitionally (`rfl`) with
+`storeIndirectV2`. -/
+noncomputable def storeIndirectAtV2 (mem : MemoryState) (ty : MirTy)
+    (place : MemPlace) (alignLog2 : Nat) (v : Val) :
+    Except FaultKind MemoryState :=
+  match layoutOfTyV2 ty with
+  | none => .error .unsupported
+  | some _ =>
+    match encodeValV2 profileV2TargetEndian ty v with
+    | .error k => .error k
+    | .ok bytes => writeBytes mem place alignLog2 bytes
+
 /-- Profile v2 typed store into `place` in `mem`. -/
 noncomputable def storeIndirectV2 (mem : MemoryState) (ty : MirTy)
     (place : MemPlace) (v : Val) : Except FaultKind MemoryState :=
@@ -1249,6 +1332,14 @@ noncomputable def storeIndirectV2 (mem : MemoryState) (ty : MirTy)
     match encodeValV2 profileV2TargetEndian ty v with
     | .error k => .error k
     | .ok bytes => writeBytes mem place layout.alignLog2 bytes
+
+/-- Profile v2 indirect local deinitialization (`writeUninit`) using an
+explicit access alignment `2^alignLog2`. -/
+noncomputable def deinitIndirectAtV2 (mem : MemoryState) (ty : MirTy)
+    (place : MemPlace) (alignLog2 : Nat) : Except FaultKind MemoryState :=
+  match layoutOfTyV2 ty with
+  | none => .error .unsupported
+  | some layout => writeUninit mem place layout.size alignLog2
 
 /-- Profile v2 indirect local deinitialization (`writeUninit`). -/
 noncomputable def deinitIndirectV2 (mem : MemoryState) (ty : MirTy)
@@ -1937,9 +2028,9 @@ noncomputable def sliceValidInMemFromV2 (m : MemoryState) (isMut : Bool)
                       | .error k => .error k
 
 /-- Validate Rust language validity invariants for a `&T`, `&mut T`, `&[T]`,
-`&mut [T]`, or `&str` value `v` in `m`: non-null, provenance-backed (except
-valid aligned non-null `len = 0` slices / ZSTs), live allocation, bounds,
-alignment, mutability for `.mut`, and initialized valid pointee value.
+`&mut [T]`, `&str`, or `&mut str` value `v` in `m`: non-null, provenance-backed
+(except valid aligned non-null `len = 0` slices / ZSTs), live allocation,
+bounds, alignment, mutability for `.mut`, and initialized valid pointee value.
 
 This implements the Reference's validity invariant for references and `str`
 (`src/behavior-considered-undefined.md:180-181,195-199,136-143`,
@@ -1992,12 +2083,9 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (v : Val) : Except FaultKind Unit :=
   match pointee, v with
   | .str, .slicePtr p len =>
-    if Mutability.beq reqMut .mut then
-      .error .unsupported
-    else
-      match sliceFromRawPartsCheck m false 1 0 p len with
-      | .ok _ => .ok ()
-      | .error k => .error k
+    match sliceFromRawPartsCheck m (Mutability.beq reqMut .mut) 1 0 p len with
+    | .ok _ => .ok ()
+    | .error k => .error k
   | .slice elem, .slicePtr p len =>
     if !isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem then
       .error .unsupported
@@ -2099,9 +2187,10 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
             | .ok (some _) => .error .unsupported
             | .ok none => .error .undefined
             | .error k => .error k
-  -- An intra-body `&&str`: the outer shared thin reference points at a live,
-  -- aligned, 16-byte slot holding a valid shared `&str` wide pointer.
-  | .ref .shared .str, .ptr p =>
+  -- An intra-body `&&str` or `& &mut str`: the outer shared thin reference
+  -- points at a live, aligned, 16-byte slot holding a wide `str` reference
+  -- that is valid at its own mutability (`sliceFromRawPartsCheck`).
+  | .ref innerMut .str, .ptr p =>
     if !Mutability.beq reqMut .shared then
       .error .unsupported
     else
@@ -2116,10 +2205,10 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
             .error .undefined
           else
             let sliceBytes := (a.bytes.drop p.offsetBytes.toNat).take 16
-            match decodeValV2 profileV2TargetEndian (.ref .shared .str)
+            match decodeValV2 profileV2TargetEndian (.ref innerMut .str)
                 sliceBytes with
             | .ok (some (.slicePtr innerP len)) =>
-              match sliceFromRawPartsCheck m false 1 0 innerP len with
+              match sliceFromRawPartsCheck m (Mutability.beq innerMut .mut) 1 0 innerP len with
               | .ok _ => .ok ()
               | .error k => .error k
             | .ok (some _) => .error .unsupported

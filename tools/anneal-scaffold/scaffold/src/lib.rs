@@ -829,6 +829,15 @@ mod tests {
                 serde_json::json!({ "kind": "float", "width": "f64" }),
                 "(MirTy.float FloatWidth.f64)",
             ),
+            (
+                serde_json::json!({
+                    "kind": "simd",
+                    "elem": { "kind": "float", "width": "f32" },
+                    "lanes": 4,
+                    "align_log2": 4,
+                }),
+                "(MirTy.simd (SimdElemTy.float FloatWidth.f32) 4 4)",
+            ),
         ];
         for (ty, expected) in cases.into_iter().chain(more) {
             assert_eq!(lean_ty(&ty).unwrap(), expected);
@@ -903,6 +912,11 @@ mod tests {
             if kind == "float" {
                 // Float widths are `f32`/`f64`, not integer widths.
                 ty["width"] = serde_json::json!("f32");
+            }
+            if kind == "simd" {
+                ty["elem"] = serde_json::json!({ "kind": "float", "width": "f32" });
+                ty["lanes"] = serde_json::json!(4);
+                ty["align_log2"] = serde_json::json!(4);
             }
             let rendered = lean_ty(&ty).unwrap_or_else(|e| panic!("{variant}: {e}"));
             let arm = emitter

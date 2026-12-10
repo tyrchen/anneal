@@ -7,17 +7,17 @@
 // those terms.
 
 //! Checks canonical bundle parity and optionally stages
-//! `trusted/anneal-lean-host/packaged/{bundled_resources.rs,bundled_theory.json}`
+//! `trusted/cargo-anneal/packaged/{bundled_resources.rs,bundled_theory.json}`
 //! for standalone `.crate` packaging.
 //!
-//! Ordinary workspace builds compile `trusted/anneal-lean-host/build.rs`
+//! Ordinary workspace builds compile `trusted/cargo-anneal/build.rs`
 //! directly from canonical sources into `$OUT_DIR/bundled_resources.rs` and
 //! `$OUT_DIR/bundled_theory.json` without checking generated monoliths into
 //! git. Standalone packaging (`cargo package` / `cargo publish`) passes
 //! `--stage-package` to write the transient
-//! `trusted/anneal-lean-host/packaged/` snapshots.
+//! `trusted/cargo-anneal/packaged/` snapshots.
 
-use anneal_lean_host::bundle::{
+use cargo_anneal::bundle::{
     LEGACY_BUNDLE_DESTINATION, LEGACY_THEORY_BUNDLE_DESTINATION, PACKAGED_BUNDLE_DESTINATION,
     PACKAGED_THEORY_BUNDLE_DESTINATION, prepare_packaged_bundle_destination,
     prepare_packaged_theory_destination, render_bundled_resources, render_bundled_theory,
@@ -39,7 +39,7 @@ struct Args {
     /// for backwards CLI compatibility).
     #[arg(long, conflicts_with = "stage_package")]
     check: bool,
-    /// Stage `trusted/anneal-lean-host/packaged/` snapshots for standalone
+    /// Stage `trusted/cargo-anneal/packaged/` snapshots for standalone
     /// `cargo package` / `cargo publish`.
     #[arg(long)]
     stage_package: bool,
@@ -95,7 +95,7 @@ fn check_packaged_snapshot(
     if fs::read(&pkg_dest)? != expected.as_bytes() {
         return Err(io::Error::other(format!(
             "{} is stale relative to its canonical sources; remove \
-             trusted/anneal-lean-host/packaged first, then re-stage with \
+             trusted/cargo-anneal/packaged first, then re-stage with \
              --stage-package if publishing",
             pkg_dest.display()
         ))
@@ -124,7 +124,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     // backwards-compatible CLI alias that verifies canonical sources and, if
     // `packaged/` is present, ensures both staged snapshots match.
     let _ = args.check;
-    let packaged_dir = root.join("trusted/anneal-lean-host/packaged");
+    let packaged_dir = root.join("trusted/cargo-anneal/packaged");
     if fs::symlink_metadata(&packaged_dir).is_ok() {
         check_packaged_snapshot(&root, PACKAGED_BUNDLE_DESTINATION, &expected_trusted)?;
         check_packaged_snapshot(&root, PACKAGED_THEORY_BUNDLE_DESTINATION, &expected_theory)?;
@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use anneal_lean_host::bundle::{
+    use cargo_anneal::bundle::{
         CANDIDATE_LEAN_MANIFEST, CandidateLeanManifest, PROVENANCE_SOURCES, THEORY_BUNDLE_MANIFEST,
         TRUSTED_BUNDLE_SOURCES, TheoryBundleEntry, TheoryBundleManifest,
     };
@@ -256,7 +256,7 @@ mod tests {
                 fs::write(path, format!("canonical bytes for {source}\n")).unwrap();
             }
         }
-        fs::create_dir_all(root.join("trusted/anneal-lean-host/src")).unwrap();
+        fs::create_dir_all(root.join("trusted/cargo-anneal/src")).unwrap();
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
         repository(&root);
         let outside = fixture.path().join("outside");
         fs::create_dir(&outside).unwrap();
-        let pkg_dir = root.join("trusted/anneal-lean-host/packaged");
+        let pkg_dir = root.join("trusted/cargo-anneal/packaged");
         symlink(&outside, &pkg_dir).unwrap();
 
         for (check, stage_package) in [(false, false), (true, false), (false, true)] {
@@ -464,7 +464,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            !root.join("trusted/anneal-lean-host/packaged").exists(),
+            !root.join("trusted/cargo-anneal/packaged").exists(),
             "theory validation failure must not leave empty packaged/ dir behind"
         );
     }
@@ -488,7 +488,7 @@ mod tests {
         .unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("remove trusted/anneal-lean-host/packaged first")
+            message.contains("remove trusted/cargo-anneal/packaged first")
                 && message.contains("--stage-package")
                 && !message.contains("without --check"),
             "{message}"
@@ -504,7 +504,7 @@ mod tests {
         .unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("remove trusted/anneal-lean-host/packaged first")
+            message.contains("remove trusted/cargo-anneal/packaged first")
                 && message.contains("--stage-package"),
             "{message}"
         );

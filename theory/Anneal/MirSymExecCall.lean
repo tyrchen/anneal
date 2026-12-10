@@ -147,7 +147,8 @@ theorem evalStatement_meta (m : FrameMeta) (body : Body) (f : FrameState)
               cases writePlace l1 m1 dst.localId ty v with
               | error k => rfl
               | ok r2 => cases r2 with | mk l2 m2 => rfl
-  | placeMention _ | unsupported => rfl
+  | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+  | unsupported => rfl
 
 
 private theorem jump_match_meta (m : FrameMeta) (f : FrameState)

@@ -55,13 +55,6 @@ language = "rust"
 test_entry = "tests/rustc-capture/tests/typed_capture.rs"
 
 [[consumers]]
-path_prefix = "trusted/anneal-lean-host/"
-language = "rust"
-test_entry = "tests/cargo-anneal/tests/inspect/assume_stub_contract.rs"
-test_root = "tests/cargo-anneal/tests/inspect.rs"
-required_vector_ref = "tests/contracts/assume_stub/vectors"
-
-[[consumers]]
 path_prefix = "trusted/cargo-anneal/"
 language = "rust"
 test_entry = "tests/cargo-anneal/tests/inspect/assume_stub_contract.rs"

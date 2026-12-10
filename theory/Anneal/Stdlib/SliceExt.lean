@@ -1542,7 +1542,7 @@ private theorem tyHasHeapHandleV2_of_sizedNoRef :
       tyHasHeapHandleV2 elem = false := by
   intro elem h
   cases elem with
-  | bool | int _ _ | nonZero _ _ | float _ | char | ordering
+  | bool | int _ _ | nonZero _ _ | float _ | simd _ _ _ | char | ordering
   | unit | never | enum _ => rfl
   | option _ =>
     unfold isSizedNoRefV2Ty at h
@@ -1573,13 +1573,19 @@ private theorem isSupportedV2LocalTy_ref_of_sizedNoRef {muta : Mutability}
         isSupportedV2DataTy (.option inner)) ||
         isOwnedDataTyV2 (.option inner)) = true
       rw [hElem]; rfl)
+  | simd e l a =>
+    cases muta <;> (
+      change ((isSizedNoRefV2Ty (.simd e l a) ||
+        isSupportedV2DataTy (.simd e l a)) ||
+        isOwnedDataTyV2 (.simd e l a)) = true
+      rw [hElem]; rfl)
   | _ => cases hElem
 
 private theorem tyHasNestedHeapHandleV2_ref_of_sizedNoRef {muta : Mutability}
     {elem : MirTy} (hElem : isSizedNoRefV2Ty elem = true) :
     tyHasNestedHeapHandleV2 (.ref muta elem) = false := by
   cases elem with
-  | bool | int _ _ | nonZero _ _ | float _ | char | ordering | unit | never
+  | bool | int _ _ | nonZero _ _ | float _ | simd _ _ _ | char | ordering | unit | never
   | enum _ => rfl
   | option inner =>
     change tyHasHeapHandleV2 (.option inner) = false
@@ -1591,7 +1597,7 @@ private theorem refAllocIds_ref_ptr_of_sizedNoRef {muta : Mutability}
     refAllocIds (.ref muta elem) (.ptr p) =
       match p.allocId with | some aid => [aid] | none => [] := by
   cases elem with
-  | bool | int _ _ | nonZero _ _ | float _ | char | ordering | unit | never
+  | bool | int _ _ | nonZero _ _ | float _ | simd _ _ _ | char | ordering | unit | never
   | enum _ | option _ => rfl
   | _ => cases hElem
 
@@ -1651,7 +1657,7 @@ private theorem refAccessSpans_ref_ptr_of_sizedNoRef {muta : Mutability}
         [(Mutability.beq muta .mut, aid, p.offsetBytes.toNat, lay.size)]
       | _, _ => [] := by
   cases elem with
-  | bool | int _ _ | nonZero _ _ | float _ | char | ordering | unit | never
+  | bool | int _ _ | nonZero _ _ | float _ | simd _ _ _ | char | ordering | unit | never
   | enum _ | option _ => rfl
   | _ => cases hElem
 

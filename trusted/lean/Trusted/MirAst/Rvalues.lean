@@ -139,8 +139,21 @@ end BinOp
   > "An address-to-pointer cast that picks up an exposed provenance.
   > See the docs on `with_exposed_provenance` for more details."
 
-  Profile v2 executes it only from `usize`, and the result has no provenance
-  (see the `.cast .intToPtr` arm of `evalRvalueV2`).
+  Profile v2/v3 executes it from any integer type to a thin raw pointer,
+  resolving live exposed provenance when `addr` falls within an exposed
+  allocation's closed `[base, base + size]` footprint and yielding `none`
+  provenance otherwise (see `.cast .intToPtr` in `evalRvalueV2` /
+  `evalRvalueTb`).
+- `.ptrToInt` corresponds to `CastKind::PointerExposeProvenance`
+  (`compiler/rustc_middle/src/mir/syntax.rs:1491-1495`, `rust-lang/rust`
+  `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+  > "An exposing pointer-to-address cast. A cast between a pointer and an
+  > integer type, or between a function pointer and an integer type."
+
+  Profile v2/v3 executes it on thin raw pointers targeting any integer type,
+  marking a live allocation's `AllocId` exposed in `MemoryState.exposedAllocs`
+  and returning the truncated integer address (see `evalPtrToIntCastV2`).
 - `.unsize` corresponds to
   `CastKind::PointerCoercion(PointerCoercion::Unsize, _)` (Profile v2;
   `compiler/rustc_middle/src/ty/adjustment.rs`, `rust-lang/rust`
@@ -161,15 +174,19 @@ end BinOp
 
   Profile v2 executes it across equal-size layout-verified plain data types
   (`isTransmuteDataTyV2`), same-width raw pointers (excluding `*const` to
-  `*mut`), and same-extent shared references (re-validating the target
-  reference with `refValidInMem`; see `evalTransmuteV2`); every other transmute
-  fails closed with `FaultKind.unsupported`.
+  `*mut`), same-extent shared references (`isSharedRefTransmutePairV2`,
+  re-validating the target reference with `refValidInMem`), and matching-layout
+  `CoerceShared` struct reference-downgrade pairs
+  (`isCoerceSharedStructPairV2`, validating both source and target references;
+  see `evalTransmuteV2`); every other transmute fails closed with
+  `FaultKind.unsupported`.
 - `.unsupported` represents every other `CastKind` variant, causing
   $M_{\text{anneal}}$ to fail closed with `FaultKind.unsupported`. -/
 inductive CastKind where
   | intToInt
   | ptrToPtr
   | intToPtr
+  | ptrToInt
   | unsize
   | boxAsRef
   | transmute
@@ -307,11 +324,13 @@ Constructor correspondence:
   where `tagBits` is the `#[repr(i8)]` discriminant bit pattern (`255`, `0`, or
   `1`, matching `Trusted.MirSemantics.orderingTagBits`; Profile v2).
 - `.useRetag op` corresponds to a retagging `Use(op, WithRetag::Yes)` of a
-  type that is not retag-free.
+  type that is not retag-free, an exclusive `Rvalue::Reborrow(_, Mut, place)`
+  (or same-type shared `Reborrow`) on a reference-bearing struct, or a
+  same-lowered-type equal-layout `CastKind::Subtype` on a reference-bearing
+  type.
 - `.unsupported` represents all other `Rvalue` variants (`ThreadLocalRef`,
-  other `Aggregate`s not listed above, `CopyForDeref`, `WrapUnsafeBinder`, and
-  `Reborrow`).
--/
+  other `Aggregate`s not listed above, pre-runtime `CopyForDeref`, and
+  incomplete `WrapUnsafeBinder`). -/
 inductive Rvalue where
   | use (op : Operand)
   | binaryOp (op : BinOp) (lhs rhs : Operand)

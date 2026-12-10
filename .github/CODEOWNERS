@@ -76,8 +76,8 @@ rust-toolchain.toml @joshlf @jswrenn @mdittmer
 /THREAT_MODEL.md @joshlf @jswrenn @mdittmer
 
 # `trusted/`: locks, toolchain roots, the boundary auditor, the receipt
-# verifier and `core-verified` primitives it depends on, the Lean host crate,
-# the verifier CLI, and every crate manifest. Candidate Lean
+# verifier and `core-verified` primitives it depends on, the verifier CLI and
+# host runtime, and every crate manifest. Candidate Lean
 # (`trusted/lean/Trusted/**`, `trusted/lean/candidate-manifest.json`,
 # `trusted/correspondence/**`) and the sources of `rustc-capture` and `mir-ir`
 # are deliberately unowned.
@@ -89,7 +89,6 @@ rust-toolchain.toml @joshlf @jswrenn @mdittmer
 /trusted/lean/Trusted.lean @joshlf @jswrenn @mdittmer
 /trusted/audit/** @joshlf @jswrenn @mdittmer
 /trusted/anneal-tcb-verify/** @joshlf @jswrenn @mdittmer
-/trusted/anneal-lean-host/** @joshlf @jswrenn @mdittmer
 /trusted/core-verified/** @joshlf @jswrenn @mdittmer
 /trusted/cargo-anneal/** @joshlf @jswrenn @mdittmer
 /trusted/*/Cargo.toml @joshlf @jswrenn @mdittmer

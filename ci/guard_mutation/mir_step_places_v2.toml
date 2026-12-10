@@ -635,7 +635,8 @@ description = "projectMemoryPlaceV2 faults on the payload of an in-memory None"
 anchor = "          | .ok (some (.optionVal none)) | .ok none => .error .undefined"
 replacement = '''
           | .ok (some (.optionVal none)) | .ok none =>
-            projectMemoryPlaceV2 mem aid (base + off + someOff) inner [] rest'''
+            projectMemoryPlaceAuxV2 mem aid (base + off + someOff) none inner
+              [] rest'''
 fixture_module = "StepPlacesRefutations"
 theorem_name = "refute_step_v2_downcast_none_undefined"
 sanity_module = "StepPlacesSanity"
@@ -703,12 +704,12 @@ anchor = '''
         if !MirTy.beq inner fTy then
           .error .unsupported
         else
-          match loadIndirectV2 mem (.option inner) ⟨aid, base + off⟩ with'''
+          let midAlign? := downcastAlignAtV2 curAlign? ty pre'''
 replacement = '''
         if false then
           .error .unsupported
         else
-          match loadIndirectV2 mem (.option inner) ⟨aid, base + off⟩ with'''
+          let midAlign? := downcastAlignAtV2 curAlign? ty pre'''
 fixture_module = "StepPlacesRefutations"
 theorem_name = "refute_step_v2_downcast_field_ty"
 sanity_module = "StepPlacesSanity"
@@ -828,7 +829,7 @@ target_file = "trusted/lean/Trusted/MirSemantics/Step/PlacesV2.lean"
 target_module = "Trusted/MirSemantics/Step/PlacesV2"
 description = "A move out of a field of a local deinitializes the field"
 anchor = '''
-          match deinitIndirectV2 mem1 leafTy leaf with
+          match deinitPlaceLeafAtV2 mem1 lt place.projection leafTy leaf with
           | .error k => .error k
           | .ok mem2 => .ok (leafTy, some v, locals1, mem2)
 '''

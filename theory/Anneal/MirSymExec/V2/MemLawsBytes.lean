@@ -635,7 +635,7 @@ so kernel-physics avoids `_sparseCasesOn`. -/
   | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
   | .tuple _ | .rawPtr _ _ | .slice _ | .str | .array _ _ | .vec _ | .box _
   | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .struct_ _ _
-  | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => false
+  | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => false
 
 /-- Exact `[.deref]` read operation matching the `.deref` arm of
 `Trusted.MirSemantics.readPlaceV2`:

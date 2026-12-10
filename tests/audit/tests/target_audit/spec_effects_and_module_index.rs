@@ -828,7 +828,7 @@ fn spec_preflight_module_index_scans_all_module_parts_and_duplicate_entries() {
         fs::write(p2, &saved[2]).unwrap();
     };
     let rewrite_parts =
-        |checker: &mut anneal_lean_host::Checker, label: &str, stem: &str, lean_body: &str| {
+        |checker: &mut cargo_anneal::Checker, label: &str, stem: &str, lean_body: &str| {
             let [p0, p1, p2] = part_paths(&stage, stem);
             let [t0, t1, t2] = [
                 stage.join(format!("lib/{stem}.tmp.olean")),

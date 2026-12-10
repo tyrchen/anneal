@@ -59,6 +59,43 @@ replacement = "                let _ = tag.width.mask();"
 unit_test_name = "extract::tests::body_constructor_rejects_storage_dead_return_place_and_invalid_constants"
 
 [[guards]]
+guard_id = "extract_ir_reject_intrinsic_assume_non_bool"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "ir::Body::try_new rejects Statement::IntrinsicAssume with a non-bool condition"
+anchor = """
+                    Statement::IntrinsicAssume { cond } => {
+                        let cond_ty = check_operand(&local_tys, cond)?;
+                        if cond_ty != Ty::Bool {
+                            return Err(format!(
+                                "IntrinsicAssume condition must be bool, got {cond_ty:?}"
+                            ));
+                        }
+                    }"""
+replacement = """
+                    Statement::IntrinsicAssume { cond } => {
+                        let _ = check_operand(&local_tys, cond)?;
+                    }"""
+unit_test_name = "ir::tests::body_places::intrinsic_statements_validate_operands_and_types"
+
+[[guards]]
+guard_id = "extract_ir_reject_intrinsic_copy_nonoverlapping_bad_types"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "ir::Body::try_new validates src/dst mutability, matching sized pointee, and usize count on IntrinsicCopyNonoverlapping"
+anchor = """
+                            ) if **s_pt == *elem
+                                && **d_pt == *elem
+                                && elem.is_sized()
+                                && elem.is_supported_v2_pointee()
+                                && count_ty == usize_ty => {}"""
+replacement = """
+                            ) if true => {
+                                let _ = (s_pt, d_pt, count_ty, usize_ty);
+                            }"""
+unit_test_name = "ir::tests::body_places::intrinsic_statements_validate_operands_and_types"
+
+[[guards]]
 guard_id = "extract_ir_reject_place_mention_unsized"
 target_file = "trusted/rustc-capture/src/ir/types.rs"
 mode = "unit"
@@ -148,6 +185,10 @@ target_file = "trusted/rustc-capture/src/ir/body.rs"
 mode = "capture"
 description = "Body::try_new checks a projected PlaceMention's place as a read operand, refusing an unsized deref"
 anchor = """
+                    Statement::PlaceMentionPlace { place } => {
+                        if place.projection.is_empty() {
+                            return Err("PlaceMentionPlace requires a projected place".into());
+                        }
                         check_place(
                             &local_tys,
                             place,
@@ -156,12 +197,14 @@ anchor = """
                             false,
                             promoted_locals.contains(&place.local),
                         )?;
-                    }
-                    Statement::Nop => {}"""
+                    }"""
 replacement = """
+                    Statement::PlaceMentionPlace { place } => {
+                        if place.projection.is_empty() {
+                            return Err("PlaceMentionPlace requires a projected place".into());
+                        }
                         let _ = place;
-                    }
-                    Statement::Nop => {}"""
+                    }"""
 negative_source = """
 pub fn selected(s: &[u8]) -> usize { let _ = *s; 0 }
 """
@@ -450,3 +493,117 @@ description = "ir::Ty::is_supported_v2_local admits Ty::FmtFormatter strictly be
 anchor = "                Self::FmtFormatter if *mutability == Mutability::Mut => true,"
 replacement = "                Self::FmtFormatter => true,"
 unit_test_name = "ir::tests::types_layout::fmt_formatter_ty_predicates_layout_and_fail_closed_matrix"
+[[guards]]
+guard_id = "extract_ir_coerce_shared_field_pointee_eq"
+target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
+mode = "unit"
+description = "is_coerce_shared_field_pair_v2 requires identical pointee types when downgrading &mut T to &T"
+anchor = """
+        ) => {
+            sp == dp
+                && src_field.is_ptr_or_ref_struct_field_v2()
+                && dst_field.is_ptr_or_ref_struct_field_v2()
+        }"""
+replacement = """
+        ) => {
+            let _ = (sp, dp);
+            src_field.is_ptr_or_ref_struct_field_v2()
+                && dst_field.is_ptr_or_ref_struct_field_v2()
+        }"""
+unit_test_name = "ir::tests::body_places::coerce_shared_struct_transmutes_admit_mut_to_shared_and_refuse_upgrades_or_mismatches"
+
+[[guards]]
+guard_id = "extract_ir_coerce_shared_field_offsets_match"
+target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
+mode = "unit"
+description = "is_coerce_shared_struct_pair_v2 requires identical struct field offsets"
+anchor = """
+        && s.layout().field_offsets() == d.layout().field_offsets()
+        && s.fields().len() == d.fields().len()
+        && s.fields()
+            .iter()
+            .zip(d.fields().iter())
+            .all(|(sf, df)| is_coerce_shared_field_pair_v2(sf, df))
+}
+
+/// Check static source, target, and destination typing for [`Rvalue::Cast`]."""
+replacement = """
+        && s.fields().len() == d.fields().len()
+        && s.fields()
+            .iter()
+            .zip(d.fields().iter())
+            .all(|(sf, df)| is_coerce_shared_field_pair_v2(sf, df))
+}
+
+/// Check static source, target, and destination typing for [`Rvalue::Cast`]."""
+unit_test_name = "ir::tests::body_places::coerce_shared_struct_transmutes_admit_mut_to_shared_and_refuse_upgrades_or_mismatches"
+
+[[guards]]
+guard_id = "extract_ir_float_not_refused"
+target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
+mode = "unit"
+description = "check_unary_types refuses UnOp::Not on floating-point types"
+anchor = """
+    match (op, op_ty) {
+        (UnOp::Not, Ty::Bool | Ty::Int(_)) => Ok(()),
+        (UnOp::Neg, Ty::Int(IntTy { signed: true, .. }) | Ty::Float { .. }) => Ok(()),"""
+replacement = """
+    match (op, op_ty) {
+        (UnOp::Not, Ty::Bool | Ty::Int(_) | Ty::Float { .. }) => Ok(()),
+        (UnOp::Neg, Ty::Int(IntTy { signed: true, .. }) | Ty::Float { .. }) => Ok(()),"""
+unit_test_name = "ir::tests::body_places::float_unary_and_binary_type_checks"
+
+[[guards]]
+guard_id = "extract_ir_float_cmp_same_width"
+target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
+mode = "unit"
+description = "check_binary_types requires matching operand types for float comparisons"
+anchor = """
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if l_ty == r_ty
+                && matches!(l_ty, Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float { .. })
+                && *dst_ty == Ty::Bool
+            {"""
+replacement = """
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if matches!(l_ty, Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Float { .. })
+                && *dst_ty == Ty::Bool
+            {"""
+unit_test_name = "ir::tests::body_places::float_unary_and_binary_type_checks"
+
+[[guards]]
+guard_id = "extract_ir_simd_admitted_size_divides_align"
+target_file = "trusted/rustc-capture/src/ir/types.rs"
+mode = "unit"
+description = "ir::simd_admitted rejects SIMD descriptors with trailing padding (size % align != 0)"
+anchor = """
+    let align_bytes = 1usize << align_log2;
+    size % align_bytes == 0"""
+replacement = """
+    let align_bytes = 1usize << align_log2;
+    let _ = (size, align_bytes);
+    true"""
+unit_test_name = "ir::tests::types_layout::simd_ty_predicates_layout_and_fail_closed_matrix"
+
+[[guards]]
+guard_id = "extract_ir_simd_splat_lane_match"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "CoreCallOp::SimdSplat requires operand type to equal elem.to_ty()"
+anchor = """
+                        (CoreCallOp::SimdSplat { ty }, [arg_ty])
+                            if matches!(
+                                ty,
+                                Ty::Simd { elem, lanes, align_log2 }
+                                    if super::simd_admitted(*elem, *lanes, *align_log2)
+                                        && *arg_ty == elem.to_ty()
+                            ) && dst_ty == *ty => {}"""
+replacement = """
+                        (CoreCallOp::SimdSplat { ty }, [arg_ty])
+                            if matches!(
+                                ty,
+                                Ty::Simd { elem, lanes, align_log2 }
+                                    if super::simd_admitted(*elem, *lanes, *align_log2)
+                                        && { let _ = arg_ty; true }
+                            ) && dst_ty == *ty => {}"""
+unit_test_name = "ir::tests::core_calls::simd_core_call_ops_validate_signatures"

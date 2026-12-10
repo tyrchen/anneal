@@ -263,7 +263,8 @@ private theorem liveUninitSlot_not_indirect (ty : MirTy) (mp : MemPlace) :
   | bool | int _ _ | char | ordering | unit | never | tuple _ | ref _ _
   | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
   | option _ | range _ | box _ | vec _ | struct_ _ _ | recAdt _ _
-  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
+  | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _
+  | fmtFormatter | simd _ _ _ | unsupported =>
     intro h; cases h
 
 private theorem localsHaveIndirect_initLocalsLoop (body : Body)
@@ -517,7 +518,7 @@ private theorem evalRvalue_preserves_noIndirect {tys : List MirTy}
           | ok _ => intro h; cases h; exact hSub
   | cast ck opnd castTy =>
     cases ck with
-    | ptrToPtr | intToPtr | unsize | unsupported | boxAsRef | transmute => intro h; cases h
+    | ptrToPtr | intToPtr | ptrToInt | unsize | unsupported | boxAsRef | transmute => intro h; cases h
     | intToInt =>
       dsimp only [evalRvalue]
       cases hOp : evalOperandToSlot tys ls entryMemory isIntLikeTy opnd with
@@ -627,7 +628,8 @@ private theorem evalRvalue_preserves_noIndirect {tys : List MirTy}
             | bool | int _ _ | char | unit | never | tuple _ | ref _ _
             | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
             | option _ | range _ | box _ | vec _ | struct_ _ _ | recAdt _ _
-            | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
+            | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _
+            | dynMetadata _ | fmtFormatter | simd _ _ _ | unsupported =>
               intro h; cases h
 
 private theorem evalStatement_step_shape {body : Body} {f : FrameState}
@@ -638,7 +640,8 @@ private theorem evalStatement_step_shape {body : Body} {f : FrameState}
       f'.defId = f.defId ∧ f'.sysrootOp? = f.sysrootOp? ∧
       localsHaveIndirect f'.locals = false := by
   cases stmt with
-  | placeMention _ | unsupported => intro h; cases h
+  | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+  | unsupported => intro h; cases h
   | nop => intro h; cases h; exact ⟨_, rfl, rfl, rfl, hNoInd⟩
   | storageLive l =>
     dsimp only [evalStatement]
@@ -1470,7 +1473,8 @@ private theorem evalStatement_ne_done (body : Body) (f : FrameState)
     (stmt : StatementKind) (o : TerminalOut) :
     evalStatement body f entryMemory ⟨[]⟩ stmt ≠ .done o := by
   cases stmt with
-  | nop | placeMention _ | unsupported => intro h; cases h
+  | nop | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+  | unsupported => intro h; cases h
   | storageLive l =>
     dsimp only [evalStatement]
     cases Trusted.MirSemantics.getElem? body.locals l with

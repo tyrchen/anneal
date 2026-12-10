@@ -35,6 +35,7 @@ inductive RefProjectionElem where
   | deref
   | field (fieldIdx : FieldIdx) (ty : TyId)
   | constantIndex (offset : Nat) (minLength : Nat) (fromEnd : Bool)
+  | subslice (fromIdx : Nat) (toIdx : Nat) (fromEnd : Bool)
   | downcast (variantIdx : Nat)
   | index (localId : LocalId)
   | unsupported
@@ -87,6 +88,9 @@ inductive RefStatementKind where
   | storageDead (localId : LocalId)
   | nop
   | placeMention (place : RefPlace)
+  | intrinsicAssume (cond : RefOperand)
+  | intrinsicCopyNonoverlapping (elemTy : TyId)
+      (src : RefOperand) (dst : RefOperand) (count : RefOperand)
   | unsupported
 
 /-- Reference MIR terminator (`Miri.MIR.TerminatorKind`). -/
@@ -246,6 +250,8 @@ mutual
     | .dynMetadata tid => insertTy (.dynMetadata tid) acc
     -- `core::fmt::Formatter<'_>` is Profile v2 only, likewise interned alone.
     | .fmtFormatter => insertTy .fmtFormatter acc
+    -- Packed SIMD vectors are Profile v2 only, likewise interned alone.
+    | .simd e n a => insertTy (.simd e n a) acc
 
   /-- Intern a list of `MirTy` descriptors left-to-right. -/
   noncomputable def collectTyList (acc : List MirTy) : List MirTy → List MirTy
@@ -278,7 +284,8 @@ noncomputable def mapOption {α β : Type} (f : α → Option β) :
 noncomputable def collectProjElem (acc : List MirTy) :
     ProjectionElem → List MirTy
   | .field _ ty => collectTy acc ty
-  | .deref | .constantIndex _ _ _ | .downcast _ | .index _ | .unsupported =>
+  | .deref | .constantIndex _ _ _ | .subslice _ _ _ | .downcast _ | .index _
+  | .unsupported =>
     acc
 
 /-- Intern all `MirTy` descriptors carried in `p.projection`. -/
@@ -322,6 +329,9 @@ noncomputable def collectRvalue (acc : List MirTy) : Rvalue → List MirTy
 noncomputable def collectStmt (acc : List MirTy) : StatementKind → List MirTy
   | .assign dst rv => collectRvalue (collectPlace acc dst) rv
   | .placeMention p => collectPlace acc p
+  | .intrinsicAssume cond => collectOperand acc cond
+  | .intrinsicCopyNonoverlapping elemTy src dst count =>
+    collectTy (collectOperand (collectOperand (collectOperand acc src) dst) count) elemTy
   | .storageLive _ | .storageDead _ | .nop | .unsupported => acc
 
 /-- Intern all `MirTy` descriptors carried in a `TerminatorKind`. -/
@@ -367,6 +377,7 @@ noncomputable def encodeProjElem (ts : List MirTy) :
   | .deref => .deref
   | .field idx ty => .field idx (lookupTyId ts ty)
   | .constantIndex off minLen fromEnd => .constantIndex off minLen fromEnd
+  | .subslice fromIdx toIdx fromEnd => .subslice fromIdx toIdx fromEnd
   | .downcast v => .downcast v
   | .index l => .index l
   | .unsupported => .unsupported
@@ -422,6 +433,10 @@ noncomputable def encodeStmt (ts : List MirTy) :
   | .storageDead id => .storageDead id
   | .nop => .nop
   | .placeMention p => .placeMention (encodePlace ts p)
+  | .intrinsicAssume cond => .intrinsicAssume (encodeOperand ts cond)
+  | .intrinsicCopyNonoverlapping elemTy src dst count =>
+    .intrinsicCopyNonoverlapping (lookupTyId ts elemTy)
+      (encodeOperand ts src) (encodeOperand ts dst) (encodeOperand ts count)
   | .unsupported => .unsupported
 
 /-- Encode a `TerminatorKind` against type table `ts`. -/
@@ -486,6 +501,8 @@ noncomputable def decodeProjElem (ts : List MirTy) :
     optMap (ProjectionElem.field idx) (MirSemantics.getElem? ts tyId)
   | .constantIndex off minLen fromEnd =>
     some (.constantIndex off minLen fromEnd)
+  | .subslice fromIdx toIdx fromEnd =>
+    some (.subslice fromIdx toIdx fromEnd)
   | .downcast v => some (.downcast v)
   | .index l => some (.index l)
   | .unsupported => some .unsupported
@@ -559,6 +576,13 @@ noncomputable def decodeStmt (ts : List MirTy) :
   | .storageDead id => some (.storageDead id)
   | .nop => some .nop
   | .placeMention p => optMap StatementKind.placeMention (decodePlace ts p)
+  | .intrinsicAssume cond => optMap StatementKind.intrinsicAssume (decodeOperand ts cond)
+  | .intrinsicCopyNonoverlapping tyId src dst count =>
+    match MirSemantics.getElem? ts tyId, decodeOperand ts src,
+        decodeOperand ts dst, decodeOperand ts count with
+    | some ty, some sOp, some dOp, some cOp =>
+      some (.intrinsicCopyNonoverlapping ty sOp dOp cOp)
+    | _, _, _, _ => none
   | .unsupported => some .unsupported
 
 /-- Decode a `RefTerminatorKind` against type table `ts`. -/

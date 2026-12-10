@@ -8,7 +8,7 @@
 
 //! Implements repository Pass 1 (`trusted/lean/` + `theory/`) and Pass 2
 //! (`vendor/lean-miri/` + `trusted/correspondence/` + `correspondence/`)
-//! boundary auditing atop `anneal_lean_host`'s Lean toolchain and staging
+//! boundary auditing atop `cargo_anneal`'s Lean toolchain and staging
 //! substrate.
 
 #[cfg(unix)]
@@ -22,14 +22,14 @@ use std::{
     time::Duration,
 };
 
-use anneal_lean_host::{
+use cargo_anneal::{
     AdmittedToolchain, Failure, ImportEdge, Json, OLEAN_PARTS, PARTS, ParallelDagPlan,
     PreflightResult, SafeFs, SandboxMode, TargetAuditRequest, default_compile_workers,
     is_lean_ident, regular, run_parallel_dag,
     sandbox::{SandboxRuntime, create_dir_mode},
     sha256_file, stage_regular_file, topo_sort_modules,
 };
-pub use anneal_lean_host::{CandidateFeature, TrustTier};
+pub use cargo_anneal::{CandidateFeature, TrustTier};
 use serde_json::json;
 use walkdir::WalkDir;
 
@@ -609,9 +609,9 @@ struct PreparedCorrespondence {
 }
 
 /// Audits repository trust boundaries across Pass 1 and Pass 2 while wrapping
-/// [`anneal_lean_host::Checker`] with synchronized stage and cache lifecycles.
+/// [`cargo_anneal::Checker`] with synchronized stage and cache lifecycles.
 pub struct Checker {
-    inner: anneal_lean_host::Checker,
+    inner: cargo_anneal::Checker,
     modules: BTreeMap<String, PathBuf>,
     theory_modules: BTreeMap<String, PathBuf>,
     compiled_theory_modules: Vec<String>,
@@ -638,7 +638,7 @@ impl Checker {
     /// optional `ANNEAL_MIRI_CACHE_DIR` / `ANNEAL_AUDIT_PREBUILT_DIR`
     /// discovery.
     pub fn new(checkout: &Path, lean: Option<&Path>) -> io::Result<Self> {
-        let mut inner = anneal_lean_host::Checker::new(checkout, lean)?;
+        let mut inner = cargo_anneal::Checker::new(checkout, lean)?;
         // Pass 1 (`trusted/lean/` + `theory/`) stays unsandboxed (which keeps
         // ambient `$XDG_CACHE_HOME`/`$HOME` disk caches disabled while
         // permitting verified v2 Merkle prebuilt `.olean` hits); Pass 2
@@ -683,7 +683,7 @@ impl Checker {
     where
         I: IntoIterator<Item = (String, String)>,
     {
-        let mut inner = anneal_lean_host::Checker::new_with_env(checkout, lean, ambient_env)?;
+        let mut inner = cargo_anneal::Checker::new_with_env(checkout, lean, ambient_env)?;
         inner.set_sandbox_mode(SandboxMode::Unsandboxed);
         inner.set_use_olean_cache(true);
         Ok(Self {
@@ -708,7 +708,7 @@ impl Checker {
     }
 
     /// Explicitly enable or disable `.olean` artifact caching on the underlying
-    /// [`anneal_lean_host::Checker`]. Enabled by default for verified v2 Merkle
+    /// [`cargo_anneal::Checker`]. Enabled by default for verified v2 Merkle
     /// `.olean` reuse (explicit prebuilt bundles and in-process inspector
     /// artifacts), with ambient disk caches remaining disabled during
     /// unsandboxed Pass 1 elaboration and `TrustedBoundary.lean` always
@@ -718,7 +718,7 @@ impl Checker {
         self.inner.set_use_olean_cache(enabled);
     }
 
-    /// Explicitly point the underlying [`anneal_lean_host::Checker`] at a
+    /// Explicitly point the underlying [`cargo_anneal::Checker`] at a
     /// read-only prebuilt v2 Merkle `.olean` bundle directory outside the
     /// repository checkout.
     pub fn set_prebuilt_olean_dir(&mut self, dir: Option<PathBuf>) {
@@ -807,7 +807,7 @@ impl Checker {
     }
 
     /// Run external target verification via
-    /// [`anneal_lean_host::Checker::run_target`] after clearing
+    /// [`cargo_anneal::Checker::run_target`] after clearing
     /// repository-stage maps and cached sysroot state.
     pub fn run_target(&mut self, request: &TargetAuditRequest) -> Result<Json, Failure> {
         self.modules.clear();
@@ -2279,7 +2279,7 @@ impl Checker {
                     } else {
                         (&[], &[])
                     };
-                anneal_lean_host::Checker::compile_lean_module_with_root_in_runtime(
+                cargo_anneal::Checker::compile_lean_module_with_root_in_runtime(
                     &runtime,
                     &stage,
                     run_ids[idx],
@@ -2364,7 +2364,7 @@ fn compile_and_verify_cold_miri_entry(
             &[]
         };
     let miri_lean_dirs = [miri_lib.to_path_buf()];
-    anneal_lean_host::Checker::compile_lean_module_with_root_in_runtime(
+    cargo_anneal::Checker::compile_lean_module_with_root_in_runtime(
         runtime,
         stage,
         run_id,

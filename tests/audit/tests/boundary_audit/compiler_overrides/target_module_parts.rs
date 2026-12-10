@@ -97,7 +97,7 @@ pub(super) fn target_audit_rejects_overrides_in_module_parts(
             specification_manifest_sha256: mod_h,
         },
     };
-    let mut mod_tgt_chk = anneal_lean_host::Checker::new(&target_dir, None).unwrap();
+    let mut mod_tgt_chk = cargo_anneal::Checker::new(&target_dir, None).unwrap();
     mod_tgt_chk.run_target(&mod_req).unwrap();
     let orig_mod_arts = mod_tgt_chk.admitted().unwrap().artifacts.clone();
     let mod_stage = mod_tgt_chk.stage().to_path_buf();

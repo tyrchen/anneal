@@ -412,8 +412,8 @@ fn ty_contains_raw_ptr(v: &Value) -> bool {
         Some("box") => v.get("pointee").is_some_and(ty_contains_raw_ptr),
         Some("rec_adt") => v.get("defn").is_some_and(ty_contains_raw_ptr),
         Some(
-            "bool" | "int" | "non_zero" | "float" | "overflow_pair" | "unit" | "never" | "char"
-            | "str" | "fmt_formatter" | "ordering" | "enum" | "ref" | "slice" | "rec_self",
+            "bool" | "int" | "non_zero" | "float" | "simd" | "overflow_pair" | "unit" | "never"
+            | "char" | "str" | "fmt_formatter" | "ordering" | "enum" | "ref" | "slice" | "rec_self",
         ) => false,
         _ => false,
     }
@@ -768,6 +768,34 @@ fn capture_ty_to_lean(v: &Value) -> Result<String, String> {
             Some("f64") => Ok(".float .f64".into()),
             other => Err(format!("unknown float width {other:?}")),
         },
+        "simd" => {
+            let elem = v.get("elem").ok_or_else(|| "simd type missing `elem`".to_string())?;
+            let elem_lean = match elem.get("kind").and_then(Value::as_str) {
+                Some("int") => {
+                    let w = parse_int_width(elem.get("width").unwrap_or(&Value::Null))?;
+                    let signed = elem
+                        .get("signed")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| "simd int elem missing `signed`".to_string())?;
+                    format!("(.int {w} {signed})")
+                }
+                Some("float") => match elem.get("width").and_then(Value::as_str) {
+                    Some("f32") => "(.float .f32)".into(),
+                    Some("f64") => "(.float .f64)".into(),
+                    other => return Err(format!("unknown simd float width {other:?}")),
+                },
+                other => return Err(format!("unknown simd elem kind {other:?}")),
+            };
+            let lanes = v
+                .get("lanes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "simd type missing `lanes`".to_string())?;
+            let align_log2 = v
+                .get("align_log2")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "simd type missing `align_log2`".to_string())?;
+            Ok(format!(".simd {elem_lean} {lanes} {align_log2}"))
+        }
         "overflow_pair" => {
             let w = parse_int_width(v.get("width").unwrap_or(&Value::Null))?;
             let signed = v

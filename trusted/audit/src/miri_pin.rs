@@ -19,11 +19,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anneal_lean_host::{
+use cargo_anneal::{
     Failure, ImportEdge, SafeFs, TOOLCHAIN, is_clean_relative_path, is_sha256_hex, sha256_bytes,
     sha256_file,
 };
-pub use anneal_lean_host::{LOCKED_SYSROOT_FOUNDATION_MANIFEST_SHA256, verify_sysroot_foundation_dir};
+pub use cargo_anneal::{LOCKED_SYSROOT_FOUNDATION_MANIFEST_SHA256, verify_sysroot_foundation_dir};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
@@ -1516,7 +1516,7 @@ fn verify_source_lock_bytes_against_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anneal_lean_host::{Json, TempFileGuard};
+    use cargo_anneal::{Json, TempFileGuard};
     use serde_json::json;
 
     #[test]

@@ -189,14 +189,14 @@ private theorem findAllocation_in_valid_prefix {ext : List Allocation} :
 private theorem extractCallerMemory_append_eq {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation}
     (hCM : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨nid', cm.allocations ++ ext⟩ = cm := by
+    extractCallerMemory cm ⟨nid', cm.allocations ++ ext, []⟩ = cm := by
   cases cm with
   | mk allocs =>
     have hFind := findAllocation_in_valid_prefix (ext := ext) [] allocs
       (fun _ hs => by cases hs) hCM
     have hLoop : ∀ xs : List Allocation,
         (∀ a ∈ xs, findAllocation a.allocId (allocs ++ ext) = some a) →
-        extractCallerAllocations ⟨nid', allocs ++ ext⟩ xs = xs := by
+        extractCallerAllocations ⟨nid', allocs ++ ext, []⟩ xs = xs := by
       intro xs hF
       induction xs with
       | nil => rfl
@@ -898,7 +898,9 @@ private theorem evalStepV2_assign_copy_deref_proj {p : Program}
     (hWp : writePlaceV2 body.locals frame.locals mem ⟨dst, []⟩ leafTy resVal =
       .ok (locals2, mem))
     (hHaz : checkAssignCopyHazardV2 body.locals frame.locals mem (.local dst)
-      leafTy (.use (.copy ⟨ptrLid, .deref :: projs⟩)) = .ok ()) :
+      leafTy (.use (.copy ⟨ptrLid, .deref :: projs⟩)) = .ok ())
+    (hNoUnder : underAlignedPlaceAlignV2 (.rawPtr .shared pt)
+      (.deref :: projs) = none := by rfl) :
     evalStepV2 p ⟨[frame], cm, mem⟩ =
       .step ⟨[{ frame with stmtIdx := frame.stmtIdx + 1, locals := locals2 }],
         cm, mem⟩ := by
@@ -916,7 +918,9 @@ private theorem evalStepV2_assign_copy_deref_proj {p : Program}
   rw [hLeafLay]; dsimp only
   rw [hAid]; dsimp only
   rw [hFind]; dsimp only
-  rw [ib_false _ hChk, hLoad]; dsimp only
+  rw [ib_false _ hChk]
+  unfold loadPlaceLeafAtV2; rw [hNoUnder]; dsimp only
+  rw [hLoad]; dsimp only
   rw [ib_false (!leafTy.beq leafTy) (by rw [hLeafBeq]; rfl)]
   dsimp only; rw [hWp]; dsimp only; rw [hHaz]
 

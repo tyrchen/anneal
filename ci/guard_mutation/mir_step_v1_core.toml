@@ -536,12 +536,14 @@ anchor = '''
               callerMem
               mem := memAfterWrite
             }
-  | .placeMention _ | .unsupported => .fault .unsupported'''
+  | .placeMention _ | .intrinsicAssume _ | .intrinsicCopyNonoverlapping _ _ _ _
+  | .unsupported => .fault .unsupported'''
 replacement = '''
               callerMem
               mem := memAfterWrite
             }
-  | .placeMention _ | .unsupported =>
+  | .placeMention _ | .intrinsicAssume _ | .intrinsicCopyNonoverlapping _ _ _ _
+  | .unsupported =>
     .step { frames := [{ frame with stmtIdx := frame.stmtIdx + 1 }], callerMem, mem }'''
 fixture_module = "StepV1Refutations"
 theorem_name = "refute_step_statement_unsupported_faults"

@@ -128,7 +128,7 @@ fn target_audit_phase1_enforces_whole_spec_opaque_effects_and_unsafe_rec_invaria
             let hdr_json = checker
                 .inspect_headers(&[(name.to_string(), staged_src.clone())])
                 .unwrap();
-            let hdrs: anneal_lean_host::PreflightResult = serde_json::from_value(hdr_json).unwrap();
+            let hdrs: cargo_anneal::PreflightResult = serde_json::from_value(hdr_json).unwrap();
             let header = hdrs.headers.into_iter().next().unwrap();
             let dest_olean = checker.stage().join("lib").join(format!("{name}.olean"));
             if dest_olean.exists() {

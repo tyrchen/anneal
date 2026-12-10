@@ -53,9 +53,9 @@ fn enforces_bundled_resources_parity_and_regular_files() {
         .chain(std::iter::once(THEORY_BUNDLE_MANIFEST))
         .chain(manifest.modules.iter().map(|entry| entry.path.as_str()))
         .chain([
-            "trusted/anneal-lean-host/build.rs",
-            "trusted/anneal-lean-host/src/trusted_bundle.rs",
-            "trusted/anneal-lean-host/src/theory_bundle.rs",
+            "trusted/cargo-anneal/build.rs",
+            "trusted/cargo-anneal/src/trusted_bundle.rs",
+            "trusted/cargo-anneal/src/theory_bundle.rs",
         ])
     {
         let dst = root.join(rel);
@@ -99,9 +99,9 @@ fn copy_canonical_bundle_tree(
     let extras = [
         CANDIDATE_LEAN_MANIFEST,
         "trusted/locks/cartridges.lock.json",
-        "trusted/anneal-lean-host/build.rs",
-        "trusted/anneal-lean-host/src/trusted_bundle.rs",
-        "trusted/anneal-lean-host/src/theory_bundle.rs",
+        "trusted/cargo-anneal/build.rs",
+        "trusted/cargo-anneal/src/trusted_bundle.rs",
+        "trusted/cargo-anneal/src/theory_bundle.rs",
     ];
     for rel in trusted_sources
         .iter()
@@ -130,8 +130,8 @@ fn verify_bundled_resources_rejects_io_dangling_symlinks_and_provenance_tampers(
     let e_rel = validate_bundle_source(&root, "trusted/lean/../lean/Trusted.lean").unwrap_err();
     assert!(matches!(e_rel, BundleError::Policy(ref m) if m.contains("invalid relative")));
 
-    // Symlinked parent dirs on anneal-lean-host mirror and `trusted/lean` fail.
-    for rel_dir in ["trusted/anneal-lean-host/src", "trusted/lean"] {
+    // Symlinked parent dirs on cargo-anneal mirror and `trusted/lean` fail.
+    for rel_dir in ["trusted/cargo-anneal/src", "trusted/lean"] {
         let dir_p = root.join(rel_dir);
         let outside = tmp.path().join("outside-dir");
         copy_dir_all(&dir_p, &outside).unwrap();
@@ -149,7 +149,7 @@ fn verify_bundled_resources_rejects_io_dangling_symlinks_and_provenance_tampers(
     for (p, needle) in [
         (root.join(LEGACY_BUNDLE_DESTINATION), "legacy checked-in bundled_resources.rs"),
         (root.join(LEGACY_THEORY_BUNDLE_DESTINATION), "legacy checked-in bundled_theory.json"),
-        (root.join("trusted/anneal-lean-host/packaged"), "transient packaged/ staging"),
+        (root.join("trusted/cargo-anneal/packaged"), "transient packaged/ staging"),
     ] {
         symlink(tmp.path().join("dangling-target"), &p).unwrap();
         let e = verify_bundled_resources(&root).unwrap_err();

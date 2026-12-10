@@ -442,7 +442,7 @@ impl rustc_driver::Callbacks for DriverCallbacks {
                     {
                         blk(r, TAINT_BLK);
                     }
-                    let exempt = classify::classify_body(tcx, b, r);
+                    let exempt = classify::classify_body(tcx, def, b, r);
                     walker::walk_body(tcx, def, b, r, &ctx, &exempt);
                 };
                 if st.is_stolen() {
@@ -474,7 +474,10 @@ impl rustc_driver::Callbacks for DriverCallbacks {
                 }
                 cur = g.parent;
             }
-            if matches!(k, DefKind::Closure) && !tcx.is_coroutine(did) {
+            if matches!(k, DefKind::Closure)
+                && !tcx.is_coroutine(did)
+                && !classify::is_static_closure_def(tcx, did)
+            {
                 blk(&mut rec, "ty_closure_or_fnptr");
             }
             self.raw_fns.push(rec);

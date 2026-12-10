@@ -51,7 +51,7 @@ RUN mkdir -p /opt/nix-cache \
       /tmp/anneal-seed/anneal/correspondence \
       /tmp/anneal-seed/anneal/theory \
       /tmp/anneal-seed/anneal/trusted/audit/TrustedBoundary \
-      /tmp/anneal-seed/anneal/trusted/anneal-lean-host/src \
+      /tmp/anneal-seed/anneal/trusted/cargo-anneal/src \
       /tmp/anneal-seed/anneal/trusted/correspondence \
       /tmp/anneal-seed/anneal/trusted/rustc-capture/src \
       /tmp/anneal-seed/anneal/vendor/lean-miri \
@@ -62,7 +62,7 @@ RUN mkdir -p /opt/nix-cache \
       /tmp/anneal-seed/anneal/trusted/audit/SpecPreflight.lean \
       /tmp/anneal-seed/anneal/trusted/audit/TrustedBoundary.lean \
       /tmp/anneal-seed/anneal/trusted/audit/library-lock.json \
-      /tmp/anneal-seed/anneal/trusted/anneal-lean-host/src/trusted_bundle.rs \
+      /tmp/anneal-seed/anneal/trusted/cargo-anneal/src/trusted_bundle.rs \
       /tmp/anneal-seed/anneal/trusted/rustc-capture/src/lib.rs \
       /tmp/anneal-seed/anneal/trusted/rustc-capture/src/main.rs \
       /tmp/anneal-seed/anneal/vendor/lean-miri/UPSTREAM_PIN.json \

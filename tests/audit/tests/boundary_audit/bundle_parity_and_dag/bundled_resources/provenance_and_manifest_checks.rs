@@ -62,7 +62,7 @@ pub(super) fn check_provenance_and_manifest(
     let orig_mir_wp = fs::read(&source).unwrap();
     let drifted_mir_wp = format!("{}\n-- drifted\n", String::from_utf8_lossy(&orig_mir_wp));
     fs::write(&source, drifted_mir_wp.as_bytes()).unwrap();
-    expect_policy("embedded anneal-lean-host EMBEDDED_THEORY_BUNDLE_JSON differs");
+    expect_policy("embedded cargo-anneal EMBEDDED_THEORY_BUNDLE_JSON differs");
     fs::write(&source, &orig_mir_wp).unwrap();
     verify_bundled_resources(root).unwrap();
 
@@ -136,14 +136,14 @@ pub(super) fn check_provenance_and_manifest(
     fs::write(&manifest_path, &original_manifest_bytes).unwrap();
     verify_bundled_resources(root).unwrap();
 
-    // 13. Drifted canonical trusted source vs compiled-in `anneal_lean_host`
+    // 13. Drifted canonical trusted source vs compiled-in `cargo_anneal`
     // bundle -> policy rejection (code 1). Pass 2 provenance sources are not
-    // compiled into `anneal-lean-host`, so editing them does not.
+    // compiled into `cargo-anneal`, so editing them does not.
     let trusted_entry = root.join("trusted/lean/Trusted.lean");
     let orig_trusted_entry = fs::read(&trusted_entry).unwrap();
     let drifted_entry = format!("{}\n-- drifted\n", String::from_utf8_lossy(&orig_trusted_entry));
     fs::write(&trusted_entry, drifted_entry).unwrap();
-    expect_policy("embedded anneal-lean-host BUNDLE entry trusted/lean/Trusted.lean differs");
+    expect_policy("embedded cargo-anneal BUNDLE entry trusted/lean/Trusted.lean differs");
     fs::write(&trusted_entry, &orig_trusted_entry).unwrap();
     verify_bundled_resources(root).unwrap();
 

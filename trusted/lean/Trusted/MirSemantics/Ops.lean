@@ -517,6 +517,123 @@ noncomputable def evalUnOp (op : UnOp) (v : Val) : Except FaultKind Val :=
       .error .unsupported
   | _, _ => .error .unsupported
 
+/-- Sign-bit mask as a `Nat` for IEEE 754 `f32` (`2^31 = 0x8000_0000`) and
+`f64` (`2^63 = 0x8000_0000_0000_0000`). -/
+noncomputable def floatSignBitNat : FloatWidth → Nat
+  | .f32 => 2147483648
+  | .f64 => 9223372036854775808
+
+/-- Magnitude bits (exponent + fraction, sign bit cleared) of IEEE 754
+infinity: `0x7f80_0000` (`255 * 2^23`) for `f32` and `0x7ff0_0000_0000_0000`
+(`2047 * 2^52`) for `f64`. Every bit pattern whose magnitude exceeds this
+value is a quiet or signaling NaN. -/
+noncomputable def floatInfMagnitude : FloatWidth → Nat
+  | .f32 => 2139095040
+  | .f64 => 9218868437227405312
+
+/-- Extract the `FloatWidth` of a `MirTy.float` type, or `none` for every
+other `MirTy`. -/
+noncomputable def floatWidthOfTy? : MirTy → Option FloatWidth
+  | .float w => some w
+  | _ => none
+
+/-- Return `true` when `op` is one of the six IEEE 754 comparison operators
+(`==`, `!=`, `<`, `<=`, `>`, `>=`) admitted on `f32` and `f64` in Profile v2.
+Arithmetic (`+`, `-`, `*`, `/`, `%`) and `BinOp.cmp` remain unsupported. -/
+noncomputable def isFloatCmpBinOp : BinOp → Bool
+  | .eq | .ne | .lt | .le | .gt | .ge => true
+  | _ => false
+
+/-- IEEE 754 partial ordering on raw `f32`/`f64` bit patterns (`lBits`,
+`rBits < 2^width`), matching `rustc_apfloat::Float::partial_cmp`
+(`compiler/rustc_const_eval/src/interpret/operator.rs`, `rust-lang/rust`
+`8144389c895da997dbdecaa635e41d6a50be6ffd`) and
+`Miri.Interpreter.FloatBits.partialCompare`
+(`vendor/lean-miri/Miri/Interpreter/Float.lean`):
+
+- Any quiet or signaling NaN operand yields `none` (unordered).
+- `+0.0` and `-0.0` both have magnitude `0` and yield `some .equal`.
+- All other values are ordered monotonically by sign and sign-magnitude bits
+  across subnormals, normals, and infinities without host-float or rational
+  approximation. -/
+noncomputable def floatPartialCompare (w : FloatWidth) (lBits rBits : Nat) :
+    Option OrderingVal :=
+  let sign := floatSignBitNat w
+  let infMag := floatInfMagnitude w
+  let lNeg := !Nat.blt lBits sign
+  let rNeg := !Nat.blt rBits sign
+  let lMag := if lNeg then lBits - sign else lBits
+  let rMag := if rNeg then rBits - sign else rBits
+  if Nat.blt infMag lMag || Nat.blt infMag rMag then
+    none
+  else if Nat.beq lMag 0 && Nat.beq rMag 0 then
+    some .equal
+  else if bne lNeg rNeg then
+    some (if lNeg then .less else .greater)
+  else if Nat.beq lMag rMag then
+    some .equal
+  else if lNeg then
+    some (if Nat.blt rMag lMag then .less else .greater)
+  else
+    some (if Nat.blt lMag rMag then .less else .greater)
+
+/-- Evaluate an IEEE 754 unary operator on `MirTy.float w` in lockstep with
+`UnOp::Neg` in `compiler/rustc_const_eval/src/interpret/operator.rs`
+(`rust-lang/rust` `8144389c895da997dbdecaa635e41d6a50be6ffd`) and
+`Miri.Interpreter.FloatBits.negate`
+(`vendor/lean-miri/Miri/Interpreter/Float.lean`):
+
+- Only `.neg` is admitted; it flips solely the IEEE 754 sign bit
+  (`xor (1 <<< 31)` for `f32`, `xor (1 <<< 63)` for `f64`), preserving
+  normals, subnormals, signed zeros, infinities, and quiet/signaling NaN
+  payloads with no rounding or NaN quieting.
+- Requires an unsigned well-formed scalar at `w.bitsWidth`; every other
+  operator or malformed value fails closed with `.unsupported`. -/
+noncomputable def evalFloatUnOp (op : UnOp) (w : FloatWidth) (v : Val) :
+    Except FaultKind Val :=
+  match op, v with
+  | .neg, .scalar sv =>
+    if !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let sign := floatSignBitNat w
+      let raw := sv.bits.toNat
+      let flipped := if Nat.blt raw sign then raw + sign else raw - sign
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 flipped⟩)
+  | _, _ => .error .unsupported
+
+/-- Evaluate an IEEE 754 binary comparison operator (`.eq`, `.ne`, `.lt`,
+`.le`, `.gt`, `.ge`) on same-width `MirTy.float w` operands in lockstep with
+`compiler/rustc_const_eval/src/interpret/operator.rs` (`rust-lang/rust`
+`8144389c895da997dbdecaa635e41d6a50be6ffd`) and
+`Miri.Interpreter.FloatBits.comparison`
+(`vendor/lean-miri/Miri/Interpreter/Float.lean`):
+
+- Unordered (NaN) comparisons return `false` for `eq`/`lt`/`le`/`gt`/`ge` and
+  `true` for `ne`; `-0.0` compares equal to `+0.0`.
+- Float arithmetic (`.add`, `.sub`, `.mul`, `.div`, `.rem`), `.cmp`, and
+  malformed operands fail closed with `.unsupported`. -/
+noncomputable def evalFloatBinOp (op : BinOp) (w : FloatWidth)
+    (lhs rhs : Val) : Except FaultKind Val :=
+  match lhs, rhs with
+  | .scalar l, .scalar r =>
+    if !(IntWidth.beq l.width w.bitsWidth && !l.signed && ScalarVal.wf l &&
+         IntWidth.beq r.width w.bitsWidth && !r.signed && ScalarVal.wf r) then
+      .error .unsupported
+    else
+      let ord := floatPartialCompare w l.bits.toNat r.bits.toNat
+      match op with
+      | .eq => .ok (.bool (match ord with | some .equal => true | _ => false))
+      | .ne => .ok (.bool (match ord with | some .equal => false | _ => true))
+      | .lt => .ok (.bool (match ord with | some .less => true | _ => false))
+      | .le =>
+        .ok (.bool (match ord with | some .less | some .equal => true | _ => false))
+      | .gt => .ok (.bool (match ord with | some .greater => true | _ => false))
+      | .ge =>
+        .ok (.bool (match ord with | some .greater | some .equal => true | _ => false))
+      | _ => .error .unsupported
+  | _, _ => .error .unsupported
+
 end Trusted.MirSemantics
 
 end

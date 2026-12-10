@@ -351,7 +351,7 @@ fn target_audit_recheck_fallback_preserves_proof_failed_on_bad_decide() {
 
 #[test]
 fn target_audit_in_place_fallback_reuses_admission_preflight_and_non_proof_oleans() {
-    use anneal_lean_host::TargetProgress;
+    use cargo_anneal::TargetProgress;
 
     // 1. Failing `decide +kernel` proof under `skipKernelTC=true`: fallback
     //    retries in-place with `allow_skip_kernel_tc = false`, fires

@@ -116,11 +116,15 @@ theorem refute_layout_v2_struct_overlap :
       none :=
   rfl
 
-/-- Guard `layout_v2_struct_misaligned`: a struct layout placing a `u16` field
-at an odd offset has no Profile v2 layout. -/
+/-- Guard `layout_v2_struct_misaligned`: a struct layout placing a field at an
+offset not divisible by `2^(min field.alignLog2 struct.alignLog2)` (such as a
+`u16` or `u32` at an odd offset in an `align(2)` / `packed(2)` struct) has no
+Profile v2 layout. -/
 theorem refute_layout_v2_struct_misaligned :
-    layoutOfTyV2 (.struct_ ⟨1, 4, 1, [1]⟩ [.int .i16 false]) = none :=
-  rfl
+    layoutOfTyV2 (.struct_ ⟨1, 4, 1, [1]⟩ [.int .i16 false]) = none ∧
+    layoutOfTyV2 (.struct_ ⟨2, 6, 1, [0, 1]⟩
+      [.int .i8 false, .int .i32 false]) = none :=
+  ⟨rfl, rfl⟩
 
 /-- Guard `layout_v2_rec_self_none`: an inline `.recSelf` (which
 `recTyWfV2` rejects) has no layout. -/
@@ -259,5 +263,34 @@ theorem refute_layout_adt_align_max :
       (.adtEnum ⟨71, 0, 29, .isize, true, [0], 0, .i8, false, 0, 0, .single⟩
         [.struct_ ⟨711, 0, 29, []⟩ []]) = some ⟨0, 29⟩ :=
   ⟨rfl, rfl, rfl⟩
+
+/-- Guard `layout_adt_empty_forbids_inhabited`: an `.empty`-encoded payload enum
+rejects any inhabited variant while admitting a 0-variant overaligned enum. -/
+theorem refute_layout_adt_empty_forbids_inhabited :
+    layoutOfTyV2
+      (.adtEnum ⟨72, 0, 0, .isize, true, [0], 0, .i8, false, 0, 0, .empty⟩
+        [.struct_ ⟨721, 0, 0, []⟩ []]) = none ∧
+    layoutOfTyV2
+      (.adtEnum ⟨73, 0, 4, .isize, true, [], 0, .i8, false, 0, 0, .empty⟩
+        []) = some ⟨0, 4⟩ :=
+  ⟨rfl, rfl⟩
+
+/-- Guard `layout_adt_single_selected_inhabited`: a `.single`-encoded payload
+enum rejects an uninhabited selected variant. -/
+theorem refute_layout_adt_single_selected_inhabited :
+    layoutOfTyV2
+      (.adtEnum ⟨74, 0, 0, .isize, true, [0], 0, .i8, false, 0, 0, .single⟩
+        [.struct_ ⟨741, 0, 0, [0]⟩ [.never]]) = none :=
+  rfl
+
+/-- Guard `layout_adt_niche_untagged_inhabited`: a `.niche`-encoded payload enum
+rejects an uninhabited untagged variant. -/
+theorem refute_layout_adt_niche_untagged_inhabited :
+    layoutOfTyV2
+      (.adtEnum ⟨75, 1, 0, .isize, true, [0, 1], 0, .i8, false, 0, 2,
+          .niche 0 1 1 2⟩
+        [.struct_ ⟨751, 1, 0, [0]⟩ [.never],
+         .struct_ ⟨752, 1, 0, []⟩ []]) = none :=
+  rfl
 
 end GuardMutation

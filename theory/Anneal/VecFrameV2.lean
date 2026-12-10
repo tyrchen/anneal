@@ -186,6 +186,155 @@ theorem or3_false :
   | true, false, _, h => by cases h
   | true, true, false, h => by cases h
 
+private theorem recOwnedWalkV2_vec_eq (m : MemoryState) (isMut : Bool)
+    (heapRec : List AllocId → MirTy → Val → Except FaultKind (List AllocId))
+    (vis : List AllocId) (elem : MirTy) (bp : PtrVal) (c l : UInt64) :
+    recOwnedWalkV2 m isMut heapRec none vis (.vec elem) (.vec bp c l) =
+      match recResolveV2 none elem with
+      | none => .error .unsupported
+      | some e' =>
+        if !Nat.blt c.toNat isizeMaxBytes then .error .undefined
+        else recEnterBufV2 m isMut heapRec vis e' bp c l := by
+  unfold recOwnedWalkV2
+  rfl
+
+private theorem recOwnedWalkV2_vec_nonvec (m : MemoryState) (isMut : Bool)
+    (heapRec : List AllocId → MirTy → Val → Except FaultKind (List AllocId))
+    (vis : List AllocId) (elem : MirTy) (d : Val)
+    (hNotVec : ∀ bp c l, d ≠ .vec bp c l) :
+    recOwnedWalkV2 m isMut heapRec none vis (.vec elem) d = .error .undefined := by
+  cases d with
+  | vec bp c l => exact absurd rfl (hNotVec bp c l)
+  | _ => rfl
+
+private theorem recOwnedValidFromV2_vec_eq (m : MemoryState) (isMut : Bool)
+    (vis : List AllocId) (elem : MirTy) (bp : PtrVal) (c l : UInt64) :
+    recOwnedValidFromV2 m isMut vis (.vec elem) (.vec bp c l) =
+      match recResolveV2 none elem with
+      | none => .error .unsupported
+      | some e' =>
+        if !Nat.blt c.toNat isizeMaxBytes then .error .undefined
+        else
+          match recEnterBufV2 m isMut
+              (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
+              vis e' bp c l with
+          | .ok _ => .ok ()
+          | .error k => .error k := by
+  unfold recOwnedValidFromV2
+  change (match recOwnedWalkV2 m isMut
+      (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
+      none vis (.vec elem) (.vec bp c l) with
+    | Except.ok _ => Except.ok ()
+    | Except.error k => Except.error k) = _
+  rw [recOwnedWalkV2_vec_eq]
+  cases recResolveV2 none elem with
+  | none => rfl
+  | some e' =>
+    cases Nat.blt c.toNat isizeMaxBytes with
+    | false => rfl
+    | true => rfl
+
+private theorem recOwnedValidFromV2_vec_nonvec (m : MemoryState) (isMut : Bool)
+    (vis : List AllocId) (elem : MirTy) (d : Val)
+    (hNotVec : ∀ bp c l, d ≠ .vec bp c l) :
+    recOwnedValidFromV2 m isMut vis (.vec elem) d = .error .undefined := by
+  unfold recOwnedValidFromV2
+  change (match recOwnedWalkV2 m isMut
+      (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
+      none vis (.vec elem) d with
+    | Except.ok _ => Except.ok ()
+    | Except.error k => Except.error k) = _
+  rw [recOwnedWalkV2_vec_nonvec m isMut _ vis elem d hNotVec]
+
+private theorem recEnterBufV2_congr_noHeap {m m' : MemoryState} {isMut : Bool}
+    (heapRec1 heapRec2 : List AllocId → MirTy → Val → Except FaultKind (List AllocId))
+    {vis : List AllocId} {elem : MirTy} {bp : PtrVal} {c l : UInt64}
+    (hNH : tyHasHeapHandleV2 elem = false)
+    (hB : SameAtPtr m m' bp) :
+    recEnterBufV2 m' isMut heapRec1 vis elem bp c l =
+      recEnterBufV2 m isMut heapRec2 vis elem bp c l := by
+  unfold recEnterBufV2
+  dsimp only
+  rw [ownedHeapBufValidInMem_congr hB]
+  cases bp.allocId with
+  | none =>
+    cases ownedHeapBufValidInMem m isMut elem bp c l with
+    | error k => rfl
+    | ok u => cases u; rw [hNH]; rfl
+  | some bid =>
+    dsimp only
+    cases allocIdListContains bid vis with
+    | true => rfl
+    | false =>
+      cases ownedHeapBufValidInMem m isMut elem bp c l with
+      | error k => rfl
+      | ok u => cases u; rw [hNH]; rfl
+
+private theorem recOwnedValidFromV2_vec_eq_wf_false (m : MemoryState) (isMut : Bool)
+    (vis : List AllocId) (elem : MirTy) (bp : PtrVal) (c l : UInt64)
+    (hWf : recTyWfV2 none elem = false) :
+    recOwnedValidFromV2 m isMut vis (.vec elem) (.vec bp c l) = .error .unsupported := by
+  rw [recOwnedValidFromV2_vec_eq]
+  unfold recResolveV2
+  rw [iteF _ hWf]
+
+private theorem recOwnedValidFromV2_vec_eq_cap_false (m : MemoryState) (isMut : Bool)
+    (vis : List AllocId) (elem : MirTy) (bp : PtrVal) (c l : UInt64)
+    (hWf : recTyWfV2 none elem = true)
+    (hCap : Nat.blt c.toNat isizeMaxBytes = false) :
+    recOwnedValidFromV2 m isMut vis (.vec elem) (.vec bp c l) = .error .undefined := by
+  rw [recOwnedValidFromV2_vec_eq]
+  unfold recResolveV2
+  rw [iteT _ hWf]
+  dsimp only
+  rw [hCap]
+  rfl
+
+private theorem recOwnedValidFromV2_vec_eq_ok (m : MemoryState) (isMut : Bool)
+    (vis : List AllocId) (elem : MirTy) (bp : PtrVal) (c l : UInt64)
+    (hWf : recTyWfV2 none elem = true)
+    (hCap : Nat.blt c.toNat isizeMaxBytes = true) :
+    recOwnedValidFromV2 m isMut vis (.vec elem) (.vec bp c l) =
+      match recEnterBufV2 m isMut
+          (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
+          vis elem bp c l with
+      | .ok _ => .ok ()
+      | .error k => .error k := by
+  rw [recOwnedValidFromV2_vec_eq]
+  unfold recResolveV2
+  rw [iteT _ hWf]
+  dsimp only
+  rw [hCap]
+  rfl
+
+private theorem recOwnedValidFromV2_vec_congr_vec {m m' : MemoryState}
+    {isMut : Bool} {vis : List AllocId} {elem : MirTy}
+    (hNH : tyHasHeapHandleV2 elem = false)
+    (bp : PtrVal) (c l : UInt64) (hB : SameAtPtr m m' bp) :
+    recOwnedValidFromV2 m' isMut vis (.vec elem) (.vec bp c l) =
+      recOwnedValidFromV2 m isMut vis (.vec elem) (.vec bp c l) := by
+  cases hWf : recTyWfV2 none elem with
+  | false =>
+    rw [recOwnedValidFromV2_vec_eq_wf_false m' isMut vis elem bp c l hWf,
+      recOwnedValidFromV2_vec_eq_wf_false m isMut vis elem bp c l hWf]
+  | true =>
+    cases hCap : Nat.blt c.toNat isizeMaxBytes with
+    | false =>
+      rw [recOwnedValidFromV2_vec_eq_cap_false m' isMut vis elem bp c l hWf hCap,
+        recOwnedValidFromV2_vec_eq_cap_false m isMut vis elem bp c l hWf hCap]
+    | true =>
+      rw [recOwnedValidFromV2_vec_eq_ok m' isMut vis elem bp c l hWf hCap,
+        recOwnedValidFromV2_vec_eq_ok m isMut vis elem bp c l hWf hCap]
+      exact congrArg
+        (fun r : Except FaultKind (List AllocId) =>
+          (match r with
+           | .ok _ => Except.ok ()
+           | .error k => Except.error k : Except FaultKind Unit))
+        (recEnterBufV2_congr_noHeap
+          (recOwnedValidAtV2 m' isMut (m'.allocations.length + 1))
+          (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
+          hNH hB)
+
 private theorem recOwnedValidFromV2_vec_congr_val {m m' : MemoryState}
     {isMut : Bool} {vis : List AllocId} {elem : MirTy}
     (hNH : tyHasHeapHandleV2 elem = false)
@@ -193,95 +342,10 @@ private theorem recOwnedValidFromV2_vec_congr_val {m m' : MemoryState}
     recOwnedValidFromV2 m' isMut vis (.vec elem) d =
       recOwnedValidFromV2 m isMut vis (.vec elem) d := by
   cases d with
-  | vec bp c l =>
-    unfold recOwnedValidFromV2
-    change (match recOwnedWalkV2 m' isMut
-        (recOwnedValidAtV2 m' isMut (m'.allocations.length + 1))
-        none vis (.vec elem) (.vec bp c l) with
-      | Except.ok _ => Except.ok ()
-      | Except.error k => Except.error k) =
-      (match recOwnedWalkV2 m isMut
-        (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
-        none vis (.vec elem) (.vec bp c l) with
-      | Except.ok _ => Except.ok ()
-      | Except.error k => Except.error k)
-    unfold recOwnedWalkV2 recResolveV2
-    dsimp only
-    cases recTyWfV2 none elem with
-    | false => rfl
-    | true =>
-      cases Nat.blt c.toNat isizeMaxBytes with
-      | false => rfl
-      | true =>
-        change (match recEnterBufV2 m' isMut
-            (recOwnedValidAtV2 m' isMut (m'.allocations.length + 1))
-            vis elem bp c l with
-          | Except.ok _ => Except.ok ()
-          | Except.error k => Except.error k) =
-          (match recEnterBufV2 m isMut
-            (recOwnedValidAtV2 m isMut (m.allocations.length + 1))
-            vis elem bp c l with
-          | Except.ok _ => Except.ok ()
-          | Except.error k => Except.error k)
-        unfold recEnterBufV2
-        dsimp only
-        rw [ownedHeapBufValidInMem_congr (hB bp c l rfl)]
-        cases bp.allocId with
-        | none =>
-          cases ownedHeapBufValidInMem m isMut elem bp c l with
-          | error k => rfl
-          | ok u => cases u; rw [hNH]; rfl
-        | some bid =>
-          have hStep :
-              ∀ (b : Bool),
-                (match (if b = true then (none : Option (List AllocId))
-                        else some (bid :: vis)) with
-                 | none => Except.error FaultKind.undefined
-                 | some vis' =>
-                   match ownedHeapBufValidInMem m isMut elem bp c l with
-                   | Except.error k => Except.error k
-                   | Except.ok PUnit.unit =>
-                     if (!tyHasHeapHandleV2 elem) = true then Except.ok vis'
-                     else
-                       match heapElemsOfV2 m' elem bp l.toNat with
-                       | Except.error k => Except.error k
-                       | Except.ok vs =>
-                         recAllValsV2
-                           (fun vs' v =>
-                             recOwnedValidAtV2 m' isMut
-                               (m'.allocations.length + 1) vs' elem v)
-                           vis' vs) =
-                (match (if b = true then (none : Option (List AllocId))
-                        else some (bid :: vis)) with
-                 | none => Except.error FaultKind.undefined
-                 | some vis' =>
-                   match ownedHeapBufValidInMem m isMut elem bp c l with
-                   | Except.error k => Except.error k
-                   | Except.ok PUnit.unit =>
-                     if (!tyHasHeapHandleV2 elem) = true then Except.ok vis'
-                     else
-                       match heapElemsOfV2 m elem bp l.toNat with
-                       | Except.error k => Except.error k
-                       | Except.ok vs =>
-                         recAllValsV2
-                           (fun vs' v =>
-                             recOwnedValidAtV2 m isMut
-                               (m.allocations.length + 1) vs' elem v)
-                           vis' vs) := by
-            intro b
-            cases b with
-            | true => rfl
-            | false =>
-              cases ownedHeapBufValidInMem m isMut elem bp c l with
-              | error k => rfl
-              | ok u => cases u; rw [hNH]; rfl
-          exact congrArg
-            (fun r : Except FaultKind (List AllocId) =>
-              match r with
-              | Except.ok _ => Except.ok ()
-              | Except.error k => Except.error k)
-            (hStep (allocIdListContains bid vis))
-  | _ => rfl
+  | vec bp c l => exact recOwnedValidFromV2_vec_congr_vec hNH bp c l (hB bp c l rfl)
+  | _ =>
+    rw [recOwnedValidFromV2_vec_nonvec m' isMut vis elem _ (by intro _ _ _ h; cases h),
+      recOwnedValidFromV2_vec_nonvec m isMut vis elem _ (by intro _ _ _ h; cases h)]
 
 private theorem refValidInMem_vec_unfold (m : MemoryState) (r : Mutability)
     (elem : MirTy) (p : PtrVal) (aid : AllocId) (hp : p.allocId = some aid) :
@@ -762,7 +826,7 @@ theorem find_append_cases {id : AllocId} {R : List Allocation}
 /-- The memory after `allocHeapBuffer`. -/
 abbrev allocMem (m : MemoryState) (size al : Nat) : MemoryState :=
   ⟨m.nextAllocId + 1, m.allocations ++
-    [⟨m.nextAllocId, al, .mut, List.replicate size .uninit, true⟩]⟩
+    [⟨m.nextAllocId, al, .mut, List.replicate size .uninit, true⟩], m.exposedAllocs⟩
 
 theorem allocHeapBuffer_eq (m : MemoryState) (size al : Nat) :
     allocHeapBuffer m size al =

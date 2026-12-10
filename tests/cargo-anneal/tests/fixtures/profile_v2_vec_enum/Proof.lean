@@ -148,14 +148,14 @@ private theorem findAllocation_in_valid_prefix {ext : List Allocation} :
 private theorem extractCallerMemory_append_eq {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation}
     (hCM : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨nid', cm.allocations ++ ext⟩ = cm := by
+    extractCallerMemory cm ⟨nid', cm.allocations ++ ext, []⟩ = cm := by
   cases cm with
   | mk allocs =>
     have hFind := findAllocation_in_valid_prefix (ext := ext) [] allocs
       (fun _ hs => by cases hs) hCM
     have hLoop : ∀ xs : List Allocation,
         (∀ a ∈ xs, findAllocation a.allocId (allocs ++ ext) = some a) →
-        extractCallerAllocations ⟨nid', allocs ++ ext⟩ xs = xs := by
+        extractCallerAllocations ⟨nid', allocs ++ ext, []⟩ xs = xs := by
       intro xs hF
       induction xs with
       | nil => rfl

@@ -15,12 +15,14 @@ public import Init.Data.Nat.Basic
 public import Init.Data.Int.Basic
 public import Trusted
 public import Trusted.MirAst
+public import Trusted.MirModel
+public import Trusted.MirSemantics
 
 @[expose] public section
 
 namespace Anneal.Generics.ConstSkel
 
-open Trusted.MirAst
+open Trusted.MirAst Trusted.MirSemantics
 
 /-!
 # Zero-TCB Const-Skeleton Evaluator (`Anneal.Generics.ConstSkel`)
@@ -79,6 +81,7 @@ structure SkelPlace where
 /-- Binary operators supported by the const-skeleton evaluator. -/
 inductive SkelBinOp where
   | add | sub | mul | div | rem
+  | addWithOverflow | subWithOverflow | mulWithOverflow
   | wrappingAdd | wrappingSub | wrappingMul
   | checkedAdd | checkedSub | checkedMul
   | divCeil | nextMultipleOf | isMultipleOf
@@ -109,6 +112,8 @@ inductive SkelExpr where
   | mkStruct (fields : List SkelOperand)
   | mkEnum (variant : Nat) (fields : List SkelOperand)
   | discriminant (p : SkelPlace)
+  | sizeOf (ty : MirTy)
+  | alignOf (ty : MirTy)
 
 /-- Statement inside a const-skeleton basic block. -/
 inductive SkelStmt where
@@ -303,10 +308,17 @@ def evalSkelBinOp (ptrBits : Nat) (op : SkelBinOp) (lhs rhs : SkelVal) :
         .ok (.intVal w s (wrapInt ptrBits w s x))
       let mkChecked (x : Int) : SkelEvalResult :=
         if intInRange ptrBits w s x then .ok (.intVal w s x) else .fail
+      let mkOverflowPair (x : Int) : SkelEvalResult :=
+        .ok (.struct_
+          [ .intVal w s (wrapInt ptrBits w s x),
+            .bool (!intInRange ptrBits w s x) ])
       match op with
       | .add => mkChecked (a + b)
       | .sub => mkChecked (a - b)
       | .mul => mkChecked (a * b)
+      | .addWithOverflow => mkOverflowPair (a + b)
+      | .subWithOverflow => mkOverflowPair (a - b)
+      | .mulWithOverflow => mkOverflowPair (a * b)
       | .div =>
         if b == 0 then .fail
         else if s
@@ -459,6 +471,29 @@ noncomputable def evalSkelExpr (ptrBits : Nat)
       | some (.optionInt _ _ (some _)) => .ok (.intVal .isize true 1)
       | _ => .unsupported
     | _ => .unsupported
+  | .sizeOf ty =>
+    if !Nat.beq ptrBits 64 || isUnsizedTy ty || !isSupportedV2LocalTy ty ||
+        isOverflowPairTy ty then
+      .unsupported
+    else
+      match layoutOfTyV2 ty with
+      | none => .unsupported
+      | some lay =>
+        if !Nat.blt lay.size isizeMaxBytes then .unsupported
+        else .ok (.intVal .isize false (Int.ofNat lay.size))
+  | .alignOf ty =>
+    if !Nat.beq ptrBits 64 || isUnsizedTy ty || !isSupportedV2LocalTy ty ||
+        isOverflowPairTy ty then
+      .unsupported
+    else
+      match layoutOfTyV2 ty with
+      | none => .unsupported
+      | some lay =>
+        let alignBytes := Nat.pow 2 lay.alignLog2
+        if !Nat.blt lay.size isizeMaxBytes ||
+            !Nat.blt alignBytes isizeMaxBytes then
+          .unsupported
+        else .ok (.intVal .isize false (Int.ofNat alignBytes))
 
 /-- Execute a sequence of `SkelStmt`s against `locals`. -/
 noncomputable def evalSkelStmts (ptrBits : Nat) :
@@ -763,6 +798,80 @@ theorem canary_constSkel_optionInt_downcastField :
     stepProjVal (.optionInt .isize false (some 42)) (.downcastField 1 1) =
       none :=
   ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Positive canaries for `SkelExpr.sizeOf` and `SkelExpr.alignOf` on
+primitives, unit, and a `#[repr(C)]` struct layout under `ptrBits = 64`. -/
+theorem canary_constSkel_sizeOf_alignOf_ok :
+    let pairStruct : MirTy :=
+      .struct_ { id := 1, size := 16, alignLog2 := 3, fieldOffsets := [0, 8] }
+        [.int .i8 false, .int .i64 false]
+    evalSkelExpr 64 [] (.sizeOf (.int .i32 false)) =
+      .ok (.intVal .isize false 4) ∧
+    evalSkelExpr 64 [] (.alignOf (.int .i32 false)) =
+      .ok (.intVal .isize false 4) ∧
+    evalSkelExpr 64 [] (.sizeOf .unit) = .ok (.intVal .isize false 0) ∧
+    evalSkelExpr 64 [] (.alignOf .unit) = .ok (.intVal .isize false 1) ∧
+    evalSkelExpr 64 [] (.sizeOf pairStruct) = .ok (.intVal .isize false 16) ∧
+    evalSkelExpr 64 [] (.alignOf pairStruct) = .ok (.intVal .isize false 8) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Negative canaries for `SkelExpr.sizeOf` and `SkelExpr.alignOf`: 32-bit
+`ptrBits`, unsized types (`.str`, `.slice`), `.unsupported`, and unverified
+overflow-pair tuples all fail closed as `.unsupported`. -/
+theorem canary_constSkel_sizeOf_alignOf_unsupported :
+    evalSkelExpr 32 [] (.sizeOf (.int .i32 false)) = .unsupported ∧
+    evalSkelExpr 32 [] (.alignOf (.int .i32 false)) = .unsupported ∧
+    evalSkelExpr 64 [] (.sizeOf .str) = .unsupported ∧
+    evalSkelExpr 64 [] (.alignOf (.slice (.int .i8 false))) = .unsupported ∧
+    evalSkelExpr 64 [] (.sizeOf .unsupported) = .unsupported ∧
+    evalSkelExpr 64 []
+      (.sizeOf (.tuple [.int .i32 false, .bool])) = .unsupported :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Positive and overflow canaries for `addWithOverflow`, `subWithOverflow`,
+and `mulWithOverflow`. -/
+theorem canary_constSkel_withOverflow :
+    evalSkelBinOp 64 .addWithOverflow
+      (.intVal .i8 false 200) (.intVal .i8 false 50) =
+      .ok (.struct_ [.intVal .i8 false 250, .bool false]) ∧
+    evalSkelBinOp 64 .addWithOverflow
+      (.intVal .i8 false 200) (.intVal .i8 false 100) =
+      .ok (.struct_ [.intVal .i8 false 44, .bool true]) ∧
+    evalSkelBinOp 64 .subWithOverflow
+      (.intVal .i8 false 3) (.intVal .i8 false 5) =
+      .ok (.struct_ [.intVal .i8 false 254, .bool true]) ∧
+    evalSkelBinOp 64 .mulWithOverflow
+      (.intVal .i8 false 20) (.intVal .i8 false 20) =
+      .ok (.struct_ [.intVal .i8 false 144, .bool true]) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- End-to-end `ConstOk` canary combining `SkelExpr.sizeOf`,
+`SkelExpr.alignOf`, and `addWithOverflow` in a parameterized const assertion
+(`size_of::<T>() >= align_of::<U>()`). -/
+def progSizeGeAlign (t u : MirTy) : SkelProgram := {
+  ptrBits := 64
+  fns := [{
+    argCount := 0
+    localCount := 4
+    blocks := [
+      { stmts :=
+          [ .assign 1 (.sizeOf t),
+            .assign 2 (.alignOf u),
+            .assign 3 (.binOp .ge (.place ⟨1, []⟩) (.place ⟨2, []⟩)) ]
+        term := .switchInt (.place ⟨3, []⟩) [(0, 2)] 1 },
+      { stmts := [.assign 0 (.use (.constVal .unit))]
+        term := .return_ },
+      { stmts := [], term := .panicFail }
+    ]
+  }]
+  entryFn := 0
+}
+
+theorem canary_constSkel_sizeGeAlign_ok_and_fail :
+    ConstOk 8 (progSizeGeAlign (.int .i64 false) (.int .i32 false)) [] ∧
+    evalSkel 8 (progSizeGeAlign (.int .i8 false) (.int .i32 false)) [] =
+      .fail :=
+  ⟨rfl, rfl⟩
 
 end Anneal.Generics.ConstSkel
 

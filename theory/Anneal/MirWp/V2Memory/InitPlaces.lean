@@ -53,9 +53,9 @@ private theorem ownedHeapBufValidInMem_allocations_eq {m1 m2 : MemoryState}
     ownedHeapBufValidInMem m1 isMut elem p cap len =
       ownedHeapBufValidInMem m2 isMut elem p cap len := by
   cases m1 with
-  | mk n1 a1 =>
+  | mk n1 a1 _ =>
     cases m2 with
-    | mk n2 a2 =>
+    | mk n2 a2 _ =>
       dsimp only at hEq
       subst hEq
       rfl
@@ -216,7 +216,7 @@ mutual
         unfold recOwnedWalkV2
         exact recOwnedWalkNthV2_allocations_eq hEq isMut hr self vis p i ts
       | _ => rfl
-    | _, _, .bool, _ | _, _, .int _ _, _ | _, _, .nonZero _ _, _ | _, _, .float _, _ | _, _, .unit, _ | _, _, .never, _
+    | _, _, .bool, _ | _, _, .int _ _, _ | _, _, .nonZero _ _, _ | _, _, .float _, _ | _, _, .simd _ _ _, _ | _, _, .unit, _ | _, _, .never, _
     | _, _, .char, _ | _, _, .ordering, _ | _, _, .enum _, _
     | _, _, .rawPtr _ _, _ | _, _, .slice _, _ | _, _, .rangeTo _, _
     | _, _, .rangeFrom _, _ | _, _, .range _, _ | _, _, .unsupported, _
@@ -299,9 +299,9 @@ private theorem sliceRefRawCheck_allocations_eq {m1 m2 : MemoryState}
     sliceRefRawCheck m1 isMut sz al p len =
       sliceRefRawCheck m2 isMut sz al p len := by
   cases m1 with
-  | mk n1 a1 =>
+  | mk n1 a1 _ =>
     cases m2 with
-    | mk n2 a2 =>
+    | mk n2 a2 _ =>
       dsimp only at hEq
       subst hEq
       rfl
@@ -312,9 +312,9 @@ private theorem sliceFromRawPartsCheck_allocations_eq {m1 m2 : MemoryState}
     sliceFromRawPartsCheck m1 isMut sz al p len =
       sliceFromRawPartsCheck m2 isMut sz al p len := by
   cases m1 with
-  | mk n1 a1 =>
+  | mk n1 a1 _ =>
     cases m2 with
-    | mk n2 a2 =>
+    | mk n2 a2 _ =>
       dsimp only at hEq
       subst hEq
       rfl
@@ -325,9 +325,9 @@ private theorem sharedIntRefValidInMem_allocations_eq {m1 m2 : MemoryState}
     (hEq : m1.allocations = m2.allocations) (w : IntWidth) (sg : Bool) :
     sharedIntRefValidInMem m1 w sg = sharedIntRefValidInMem m2 w sg := by
   cases m1 with
-  | mk n1 a1 =>
+  | mk n1 a1 _ =>
     cases m2 with
-    | mk n2 a2 =>
+    | mk n2 a2 _ =>
       dsimp only at hEq
       subst hEq
       rfl
@@ -608,33 +608,34 @@ private theorem refValidInMem_allocations_eq {m1 m2 : MemoryState}
             dsimp only
             rw [hEq, sharedIntRefValidInMem_allocations_eq hEq]
           | false =>
-            cases hSStr : isSharedStrRef (.ref innerMut innerPt) with
+            cases hStr : isStrTy innerPt with
             | true =>
-              let ⟨hMutEq, hPtEq⟩ := eq_shared_str_ref_of_isSharedStrRef hSStr
-              subst hMutEq; subst hPtEq
-              unfold refValidInMem
-              dsimp only
-              rw [hEq]
-              cases p.allocId with
-              | none => rfl
-              | some aid =>
+              have hPtEq := eq_str_of_isStrTy hStr
+              subst hPtEq
+              cases innerMut <;> (
+                unfold refValidInMem
                 dsimp only
-                cases findAllocation aid m2.allocations with
+                rw [hEq]
+                cases p.allocId with
                 | none => rfl
-                | some a =>
+                | some aid =>
                   dsimp only
-                  cases decodeValV2 profileV2TargetEndian (.ref .shared .str)
-                      ((a.bytes.drop p.offsetBytes.toNat).take 16) with
-                  | error k => rfl
-                  | ok o =>
-                    cases o with
-                    | none => rfl
-                    | some w =>
-                      cases w with
-                      | slicePtr innerP len =>
-                        dsimp only
-                        rw [sliceFromRawPartsCheck_allocations_eq hEq]
-                      | _ => rfl
+                  cases findAllocation aid m2.allocations with
+                  | none => rfl
+                  | some a =>
+                    dsimp only
+                    cases decodeValV2 profileV2TargetEndian (.ref _ .str)
+                        ((a.bytes.drop p.offsetBytes.toNat).take 16) with
+                    | error k => rfl
+                    | ok o =>
+                      cases o with
+                      | none => rfl
+                      | some w =>
+                        cases w with
+                        | slicePtr innerP len =>
+                          dsimp only
+                          rw [sliceFromRawPartsCheck_allocations_eq hEq]
+                        | _ => rfl)
             | false =>
               cases hSl : isSliceTy innerPt with
               | true =>
@@ -665,8 +666,8 @@ private theorem refValidInMem_allocations_eq {m1 m2 : MemoryState}
                             rw [sliceValidInMemFromV2_allocations_eq hEq]
                           | _ => rfl)
               | false =>
-                rw [refValidInMem_nestedRef_eq m1 reqMut innerMut innerPt p hSR hSStr hSl,
-                    refValidInMem_nestedRef_eq m2 reqMut innerMut innerPt p hSR hSStr hSl]
+                rw [refValidInMem_nestedRef_eq m1 reqMut innerMut innerPt p hSR hStr hSl,
+                    refValidInMem_nestedRef_eq m2 reqMut innerMut innerPt p hSR hStr hSl]
                 exact refNestedRefBody_allocations_eq hEq reqMut innerMut innerPt p
     | inr hSp =>
       let ⟨p, len, hsp⟩ := hSp
@@ -775,7 +776,7 @@ mutual
     | .recAdt _ _, v => by
       unfold refsValidInMem
       rw [ownedValidInMem_allocations_eq hEq]
-    | .bool, v | .int _ _, v | .nonZero _ _, v | .float _, v | .unit, v | .never, v | .char, v | .str, v
+    | .bool, v | .int _ _, v | .nonZero _ _, v | .float _, v | .simd _ _ _, v | .unit, v | .never, v | .char, v | .str, v
     | .ordering, v | .enum _, v | .rawPtr _ _, v | .slice _, v
     | .rangeTo _, v | .rangeFrom _, v | .range _, v | .recSelf _, v
     | .dynTrait _, v | .dynMetadata _, v | .fmtFormatter, v
@@ -1034,7 +1035,7 @@ mutual
         exact nestedOwnedWalkSpansNthV2_allocations_eq hEq hr inHeap isMut
           self p i ts
       | _ => rfl
-    | _, _, _, .bool, _ | _, _, _, .int _ _, _ | _, _, _, .nonZero _ _, _ | _, _, _, .float _, _ | _, _, _, .unit, _
+    | _, _, _, .bool, _ | _, _, _, .int _ _, _ | _, _, _, .nonZero _ _, _ | _, _, _, .float _, _ | _, _, _, .simd _ _ _, _ | _, _, _, .unit, _
     | _, _, _, .never, _ | _, _, _, .char, _ | _, _, _, .ordering, _
     | _, _, _, .enum _, _ | _, _, _, .rawPtr _ _, _ | _, _, _, .slice _, _
     | _, _, _, .rangeTo _, _ | _, _, _, .rangeFrom _, _ | _, _, _, .range _, _
@@ -2273,7 +2274,7 @@ mutual
       | range _ _ | vec _ _ _ | boxPtr _ _ | adtVal _ _ => rfl
       | optionVal optV => cases optV <;> rfl
     | .ref _ pt, v, _ => by cases pt <;> cases v <;> rfl
-    | .int _ _, v, _ | .nonZero _ _, v, _ | .float _, v, _ | .bool, v, _ | .char, v, _ | .ordering, v, _
+    | .int _ _, v, _ | .nonZero _ _, v, _ | .float _, v, _ | .simd _ _ _, v, _ | .bool, v, _ | .char, v, _ | .ordering, v, _
     | .unit, v, _ | .slice _, v, _ | .str, v, _ | .enum _, v, _ | .rangeTo _, v, _
     | .rangeFrom _, v, _ | .unsupported, v, _ | .never, v, _
     | .range _, v, _ | .vec _, v, _ | .box _, v, _ | .recAdt _ _, v, _

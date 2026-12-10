@@ -26,6 +26,7 @@ pub(crate) use body::{
 pub use rvalues::{
     AliasingMode, BinOp, CastKind, Operand, Place, PlaceElem, Rvalue, Statement, UnOp,
 };
+pub(crate) use rvalues::is_coerce_shared_struct_pair_v2;
 pub use serialize::{
     CensusItem, Compiler, Configuration, CrateType, DriverIdentity, DriverLinkage, ExcludedTrait,
     Instantiation, Manifest, PanicStrategy, Program, Scope, SelectedBody, SourceFile, StdlibCrate,
@@ -37,9 +38,10 @@ pub use terminators::{
 };
 pub use types::{
     AdtEnumTy, AdtTagEncoding, ConstLit, EnumTagRepr, EnumTy, FloatWidth, IntTy, IntWidth,
-    KeyedEnum, Mutability, OptionHandleNicheKind, RodataByte, StructTy, TbFreezeSpan,
-    TbLocalFacts, Ty, check_enum_instance_ids, check_niche_option_handle_layout,
-    check_synthetic_struct_ids, check_vec_layout, synthetic_struct_id, validate_constant,
+    KeyedEnum, MAX_SIMD_LANES, Mutability, OptionHandleNicheKind, RodataByte, SimdElemTy,
+    StructTy, TbFreezeSpan, TbLocalFacts, Ty, check_enum_instance_ids,
+    check_niche_option_handle_layout, check_synthetic_struct_ids, check_vec_layout, simd_admitted,
+    synthetic_struct_id, validate_constant,
 };
 #[cfg(test)]
 pub use types::check_use_retag;

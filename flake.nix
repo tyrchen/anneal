@@ -342,7 +342,7 @@
             targetInspector = ./trusted/audit/TrustedBoundary.lean;
             targetInspectorDir = ./trusted/audit/TrustedBoundary;
             targetLibraryLock = ./trusted/audit/library-lock.json;
-            trustedBundleSource = ./trusted/anneal-lean-host/src/trusted_bundle.rs;
+            trustedBundleSource = ./trusted/cargo-anneal/src/trusted_bundle.rs;
             upstreamPin = ./vendor/lean-miri/UPSTREAM_PIN.json;
             minirustUpstreamPin = ./vendor/minirust/UPSTREAM_PIN.json;
             correspondenceAdapters = ./trusted/correspondence;

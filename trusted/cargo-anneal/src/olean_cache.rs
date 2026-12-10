@@ -483,7 +483,8 @@ pub fn validate_prebuilt_dir_safety(
 /// sticky-parent child-UID rules on every lexical ancestor, every intermediate
 /// symlink entry, and every symlink target directory traversed, while refusing
 /// any symlink at or below `no_symlink_from`.
-pub fn validate_installed_prebuilt_lexical_safety(
+#[cfg(any(feature = "setup", test))]
+pub(crate) fn validate_installed_prebuilt_lexical_safety(
     lexical_prebuilt: &Path,
     no_symlink_from: &Path,
 ) -> Result<(), Failure> {

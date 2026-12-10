@@ -344,10 +344,10 @@ fn core_panic_ops_validate_diverging_signatures() {
     assert!(str_ref_ty.is_profile_v2());
     assert!(mut_str_ref_ty.is_sized());
     assert_eq!(mut_str_ref_ty.v2_layout(), Some((16, 3)));
-    assert!(!mut_str_ref_ty.is_supported_v2_local());
+    assert!(mut_str_ref_ty.is_supported_v2_local());
+    assert!(mut_str_ref_ty.is_ptr_or_ref_struct_field_v2());
     // Raw `str` pointers of both mutabilities are admitted wide locals and
-    // raw-pointer struct fields
-    // (`Trusted.MirSemantics.isPtrOrRefStructFieldTyV2`).
+    // struct fields (`Trusted.MirSemantics.isPtrOrRefStructFieldTyV2`).
     for raw_str_ptr_ty in [&const_str_ptr_ty, &mut_str_ptr_ty] {
         assert!(raw_str_ptr_ty.is_sized());
         assert_eq!(raw_str_ptr_ty.v2_layout(), Some((16, 3)));
@@ -372,7 +372,8 @@ fn core_panic_ops_validate_diverging_signatures() {
     assert!(check_unary_types(UnOp::PtrMetadata, &str_ref_ty, &usize_ty).is_ok());
     assert!(check_unary_types(UnOp::PtrMetadata, &str_ref_ty, &u64_ty).is_err());
     assert!(check_unary_types(UnOp::PtrMetadata, &str_ref_ty, &Ty::Unit).is_err());
-    assert!(check_unary_types(UnOp::PtrMetadata, &mut_str_ref_ty, &usize_ty).is_err());
+    assert!(check_unary_types(UnOp::PtrMetadata, &mut_str_ref_ty, &usize_ty).is_ok());
+    assert!(check_unary_types(UnOp::PtrMetadata, &mut_str_ref_ty, &u64_ty).is_err());
     assert!(check_unary_types(UnOp::PtrMetadata, &mut_str_ref_ty, &Ty::Unit).is_err());
     assert!(check_unary_types(UnOp::PtrMetadata, &const_str_ptr_ty, &usize_ty).is_ok());
     assert!(check_unary_types(UnOp::PtrMetadata, &const_str_ptr_ty, &u64_ty).is_err());
@@ -2796,5 +2797,79 @@ fn fmt_write_str_ir_validation_matrix() {
         ("non_zst_err_dst", non_zst_err_result, vec![mut_fmt, shared_str]),
     ] {
         assert!(mk(dst, args).is_err(), "FmtWriteStr must reject {label}");
+    }
+}
+
+#[test]
+fn simd_core_call_ops_validate_signatures() {
+    let u32_elem = SimdElemTy::Int(IntTy { width: IntWidth::I32, signed: false });
+    let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
+    let i32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: true });
+    let simd4 = Ty::Simd { elem: u32_elem, lanes: 4, align_log2: 4 };
+    let arr4 = Ty::Array { elem: Box::new(u32_ty.clone()), len: 4 };
+    let arr3 = Ty::Array { elem: Box::new(u32_ty.clone()), len: 3 };
+    let bad_simd = Ty::Simd { elem: u32_elem, lanes: 3, align_log2: 4 };
+
+    let mk = |dst: Ty, args: Vec<Ty>, op: CoreCallOp| {
+        let mut locals = vec![dst];
+        let ops: Vec<_> = (1..=args.len() as u32).map(|i| Operand::Move { local: i }).collect();
+        locals.extend(args);
+        Body::try_new(
+            locals.len() - 1,
+            false,
+            locals,
+            vec![
+                Block {
+                    statements: vec![],
+                    terminator: Terminator::CoreCall {
+                        op,
+                        args: ops,
+                        dst: Place { local: 0, projection: vec![] },
+                        target: Some(1),
+                        unwind: UnwindAction::Unreachable,
+                    },
+                },
+                Block { statements: vec![], terminator: Terminator::Ret },
+            ],
+            "test::simd_core_call".into(),
+        )
+    };
+
+    assert!(mk(simd4.clone(), vec![u32_ty.clone()], CoreCallOp::SimdSplat { ty: simd4.clone() }).is_ok());
+    assert!(
+        mk(simd4.clone(), vec![arr4.clone()], CoreCallOp::SimdFromArray { ty: simd4.clone() })
+            .is_ok()
+    );
+    assert!(
+        mk(arr4.clone(), vec![simd4.clone()], CoreCallOp::SimdToArray { ty: simd4.clone() }).is_ok()
+    );
+
+    for (label, dst, args, op) in [
+        (
+            "splat_wrong_lane_signedness",
+            simd4.clone(),
+            vec![i32_ty],
+            CoreCallOp::SimdSplat { ty: simd4.clone() },
+        ),
+        (
+            "splat_unadmitted_simd",
+            bad_simd.clone(),
+            vec![u32_ty],
+            CoreCallOp::SimdSplat { ty: bad_simd },
+        ),
+        (
+            "from_array_wrong_len",
+            simd4.clone(),
+            vec![arr3.clone()],
+            CoreCallOp::SimdFromArray { ty: simd4.clone() },
+        ),
+        (
+            "to_array_wrong_dst_len",
+            arr3,
+            vec![simd4.clone()],
+            CoreCallOp::SimdToArray { ty: simd4 },
+        ),
+    ] {
+        assert!(mk(dst, args, op).is_err(), "SIMD CoreCallOp must reject {label}");
     }
 }

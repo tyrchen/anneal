@@ -38,12 +38,10 @@ class HarnessAndStagingCases:
                 ["git", "init", "-q", "--initial-branch=main", str(workspace)],
                 check=True,
             )
-            (workspace / "trusted/anneal-lean-host").mkdir(parents=True)
             (workspace / "trusted/cargo-anneal").mkdir(parents=True)
             (workspace / "ci").mkdir(parents=True)
             (workspace / ".github").mkdir(parents=True)
             for rel in (
-                "trusted/anneal-lean-host/Cargo.toml",
                 "trusted/cargo-anneal/Cargo.toml",
                 "Cargo.lock",
             ):

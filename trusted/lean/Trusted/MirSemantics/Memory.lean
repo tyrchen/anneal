@@ -41,11 +41,14 @@ the whole execution. A deallocated allocation stays in `allocations` with
 -/
 
 /-- Memory of $M_{\text{anneal}}$: every stack allocation made so far
-(including deallocated ones, with `live = false`) and the next unused
-allocation id. -/
+(including deallocated ones, with `live = false`), the next unused
+allocation id, and the exposed allocations recorded by
+`CastKind.ptrToInt` (`CastKind::PointerExposeProvenance`) paired with the
+strongest pointer mutability exposed (`.mut` dominates `.shared`). -/
 structure MemoryState where
   nextAllocId : AllocId
   allocations : List Allocation
+  exposedAllocs : List (AllocId × Mutability) := []
 
 /-- Memory with no allocations. Allocation ids start at `1`, matching
 `rustc`'s `AllocId(NonZero<u64>)` and `Miri.Memory.MemoryState.empty`. -/
@@ -380,9 +383,9 @@ mutual
     | .recAdt _ defn => tyHasRawPtrV2 defn
     -- A back edge stands for its enclosing binder, whose `defn` is scanned by
     -- the `.recAdt` arm.
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .unit | .never | .char | .str
-    | .fmtFormatter | .ordering | .enum _ | .ref _ _ | .slice _ | .recSelf _
-    | .dynTrait _ | .dynMetadata _ | .unsupported => false
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .unit | .never
+    | .char | .str | .fmtFormatter | .ordering | .enum _ | .ref _ _ | .slice _
+    | .recSelf _ | .dynTrait _ | .dynMetadata _ | .unsupported => false
 
   noncomputable def tyListHasRawPtrV2 : List MirTy → Bool
     | [] => false
@@ -406,7 +409,8 @@ mutual
     | .vec elem => tyHasRawPtrTb elem
     | .box pointee => tyHasRawPtrTb pointee
     | .recAdt _ defn => tyHasRawPtrTb defn
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .fmtFormatter | .unit | .never | .char | .str | .ordering | .enum _
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter
+    | .unit | .never | .char | .str | .ordering | .enum _
     | .recSelf _ | .dynTrait _ | .dynMetadata _ | .unsupported => false
 
   noncomputable def tyListHasRawPtrTb : List MirTy → Bool
@@ -426,7 +430,8 @@ mutual
     | .rangeTo elem | .rangeFrom elem | .range elem => tyHasHeapHandleTb elem
     | .tuple fs | .struct_ _ fs | .adtEnum _ fs => tyListHasHeapHandleTb fs
     | .recAdt _ defn => tyHasHeapHandleTb defn
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .fmtFormatter | .unit | .never | .char | .str | .ordering | .enum _
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter
+    | .unit | .never | .char | .str | .ordering | .enum _
     | .recSelf _ | .dynTrait _ | .dynMetadata _ | .unsupported => false
 
   noncomputable def tyListHasHeapHandleTb : List MirTy → Bool
@@ -828,6 +833,65 @@ noncomputable def tbClearAllocTags (aid : AllocId) (tags : List MemPtrTag) :
     List MemPtrTag :=
   tags.filter (fun m => !Nat.beq m.allocId aid)
 
+/-- Stride separating synthetic 64-bit allocation base addresses (`2^32`,
+4 GiB). Every representable allocation `a` (`0 < a.allocId < 2^32` and
+`a.bytes.length < 2^32`) occupies a disjoint, `Align::MAX`-aligned (`2^29`)
+closed footprint `[base, base + size]` strictly below `2^64`. -/
+noncomputable def allocBaseAddrStride : Nat :=
+  Nat.pow 2 32
+
+/-- Synthetic 64-bit base address assigned to allocation `aid`. -/
+noncomputable def allocBaseAddr (aid : AllocId) : Nat :=
+  aid * allocBaseAddrStride
+
+/-- Return `true` when allocation `a` fits within its disjoint 4 GiB address
+window below `2^64`. -/
+noncomputable def allocAddrRepresentable (a : Allocation) : Bool :=
+  !Nat.beq a.allocId 0 &&
+    Nat.blt a.allocId allocBaseAddrStride &&
+    Nat.blt a.bytes.length allocBaseAddrStride
+
+/-- Record that `aid` was exposed by `CastKind.ptrToInt` with pointer
+mutability `m` (`.mut` dominates `.shared` so exposing `*const` then `*mut`
+preserves mutable exposure). -/
+noncomputable def markAllocExposed (aid : AllocId) (m : Mutability) :
+    List (AllocId × Mutability) → List (AllocId × Mutability)
+  | [] => [(aid, m)]
+  | (id, oldM) :: rest =>
+    if Nat.beq id aid then
+      let merged : Mutability :=
+        match oldM, m with
+        | .mut, _ | _, .mut => .mut
+        | .shared, .shared => .shared
+      (id, merged) :: rest
+    else
+      (id, oldM) :: markAllocExposed aid m rest
+
+/-- Find a live exposed allocation in `allocs` whose closed footprint
+`[base, base + size]` (in-bounds or one-past-end) contains `addr`, returning
+`(allocId, byteOffset, exposedMut)`. Reduces definitionally to `none` when
+the exposed list is `[]`. -/
+noncomputable def findExposedAllocAtLoop (allocs : List Allocation)
+    (addr : Nat) :
+    List (AllocId × Mutability) → Option (AllocId × Nat × Mutability)
+  | [] => none
+  | (aid, expMut) :: rest =>
+    match findAllocation aid allocs with
+    | some a =>
+      let base := allocBaseAddr aid
+      if a.live && allocAddrRepresentable a &&
+          Nat.ble base addr && Nat.ble addr (base + a.bytes.length) then
+        some (aid, addr - base, expMut)
+      else
+        findExposedAllocAtLoop allocs addr rest
+    | none => findExposedAllocAtLoop allocs addr rest
+
+/-- Resolve exposed provenance for integer address `addr` in `m`. Reduces
+definitionally to `none` when `m.exposedAllocs = []`. -/
+noncomputable def findExposedAllocAt (m : MemoryState) (addr : Nat) :
+    Option (AllocId × Nat × Mutability) :=
+  findExposedAllocAtLoop m.allocations addr m.exposedAllocs
+
 /-- Lookup stored pointer provenance tag at `(aid, off)`. -/
 noncomputable def tbLookupMemTag (aid off : Nat) :
     List MemPtrTag → Option Nat
@@ -835,6 +899,19 @@ noncomputable def tbLookupMemTag (aid off : Nat) :
   | m :: rest =>
     if Nat.beq m.allocId aid && Nat.beq m.byteOffset off then Option.some m.tag
     else tbLookupMemTag aid off rest
+
+/-- Record exposed Tree Borrows tag `tag` for allocation `aid` (most recent
+exposure first). -/
+noncomputable def tbRecordExposedTag (aid : AllocId) (tag : Nat)
+    (tags : List (AllocId × Nat)) : List (AllocId × Nat) :=
+  (aid, tag) :: tags
+
+/-- Lookup the exposed Tree Borrows tag recorded for allocation `aid`. -/
+noncomputable def tbLookupExposedTag (aid : AllocId) :
+    List (AllocId × Nat) → Option Nat
+  | [] => Option.none
+  | (a, t) :: rest =>
+    if Nat.beq a aid then Option.some t else tbLookupExposedTag aid rest
 
 end Trusted.MirSemantics
 

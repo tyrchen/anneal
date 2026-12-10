@@ -540,6 +540,69 @@ a.toc-entry:focus-visible .toc-title {
   font-size: 0.84em;
 }
 
+.prose-page pre {
+  box-sizing: border-box;
+  margin: 1.15em 0;
+  padding: 0.75em 1em;
+  border-left: 2px solid currentColor;
+  background: rgba(17, 17, 17, 0.035);
+  font-size: 0.84em;
+  line-height: 1.58;
+  overflow-x: auto;
+}
+
+.prose-page pre code {
+  font-size: inherit;
+}
+
+.prose-page blockquote {
+  margin: 1.15em 0;
+  padding: 0.25em 1rem;
+  border-left: 2px solid rgba(17, 17, 17, 0.35);
+  font-style: italic;
+}
+
+.subpage-subtitle,
+.blog-meta {
+  margin: 0.65rem 0 0;
+  font-style: italic;
+  font-size: 1rem;
+  color: rgba(17, 17, 17, 0.72);
+}
+
+.feed-links {
+  margin-left: 0.6rem;
+  font-style: normal;
+  font-size: 0.9rem;
+}
+
+.feed-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.blog-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.blog-entry + .blog-entry {
+  margin-top: 1.35rem;
+}
+
+.blog-entry-desc {
+  margin: 0.25rem 0 0;
+  font-size: 0.96rem;
+  color: rgba(17, 17, 17, 0.74);
+  font-style: italic;
+}
+
+.blog-empty {
+  color: rgba(17, 17, 17, 0.8);
+}
+
 @media (max-width: 60rem) {
   .chapter {
     grid-template-columns: minmax(0, 38rem);
@@ -559,6 +622,13 @@ a.toc-entry:focus-visible .toc-title {
   .intro {
     grid-template-columns: minmax(0, 1fr);
     align-content: center;
+  }
+}
+
+@media (max-width: 36rem) {
+  .guidebook {
+    --library-unit: 0.36px;
+    margin-inline: 3px;
   }
 }
 

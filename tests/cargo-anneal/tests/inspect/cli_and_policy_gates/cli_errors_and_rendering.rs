@@ -45,6 +45,31 @@ pub(super) fn cli_help_argument_conflicts_and_strict_json_errors() {
     symlink(&r_path, &sym_receipt).unwrap();
     let sym_out = run_inspect(&[sym_receipt.to_str().unwrap()], None);
     assert_eq!(sym_out.status.code(), Some(2), "{sym_out:?}");
+
+    // Legacy Receipt v3 missing `specification_manifest_version` exits 2 with a
+    // version-skew `Hint:` on stderr (suppressed by `-q`).
+    let mut legacy = valid.clone();
+    legacy.as_object_mut().unwrap().remove("specification_manifest_version");
+    let legacy_path = tmp.path().join("legacy.json");
+    fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_out = run_inspect(&[legacy_path.to_str().unwrap()], None);
+    assert_eq!(legacy_out.status.code(), Some(2), "{legacy_out:?}");
+    assert!(legacy_out.stdout.is_empty(), "{legacy_out:?}");
+    let legacy_stderr = String::from_utf8_lossy(&legacy_out.stderr);
+    assert!(legacy_stderr.contains("specification_manifest_version"), "{legacy_stderr}");
+    assert!(legacy_stderr.contains("Hint:"), "{legacy_stderr}");
+    assert!(legacy_stderr.contains("version skew"), "{legacy_stderr}");
+    assert!(legacy_stderr.contains("cargo anneal verify"), "{legacy_stderr}");
+
+    let legacy_quiet = run_inspect(&["-q", legacy_path.to_str().unwrap()], None);
+    assert_eq!(legacy_quiet.status.code(), Some(2), "{legacy_quiet:?}");
+    assert!(legacy_quiet.stdout.is_empty(), "{legacy_quiet:?}");
+    let legacy_quiet_stderr = String::from_utf8_lossy(&legacy_quiet.stderr);
+    assert!(
+        legacy_quiet_stderr.contains("specification_manifest_version"),
+        "{legacy_quiet_stderr}"
+    );
+    assert!(!legacy_quiet_stderr.contains("Hint:"), "{legacy_quiet_stderr}");
 }
 
 pub(super) fn strict_gates_extensions_sanitization_and_ledger(tmp: &Path) {

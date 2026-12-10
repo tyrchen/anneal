@@ -1,0 +1,65 @@
+{#-
+Copyright 2026 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+-#}
+{% extends "base.html" %}
+{% block title %}{{ section.title }} &middot; {{ config.title }}{% endblock %}
+{% block og_title %}{{ section.title }} · {{ config.title }}{% endblock %}
+{% block twitter_title %}{{ section.title }} · {{ config.title }}{% endblock %}
+{% block body %}
+  <header class="subpage-header">
+    <a class="back-link" href="{{ get_url(path='@/_index.md') }}">&larr; anneal</a>
+    <h1>{{ section.title }}</h1>
+    <p class="subpage-subtitle">
+      {{ section.description }}
+      <span class="feed-links">
+        <a class="feed-link" href="{{ get_url(path='blog/atom.xml') }}">Atom</a>
+        <span aria-hidden="true">&middot;</span>
+        <a class="feed-link" href="{{ get_url(path='blog/rss.xml') }}">RSS</a>
+      </span>
+    </p>
+  </header>
+  <main class="prose-page">
+    {% if section.content %}
+    <div class="section-intro">
+      {{ section.content | safe }}
+    </div>
+    {% endif %}
+    {% if section.pages | length > 0 %}
+    <ol class="blog-list">
+      {% for post in section.pages %}
+      <li class="blog-entry">
+        <a class="toc-entry" href="{{ post.permalink }}">
+          <span class="toc-title">{{ post.title }}</span>
+          <span class="toc-leader" aria-hidden="true"></span>
+          {% if post.date %}
+          <time class="toc-page" datetime="{{ post.date }}">{{ post.date | date(format="%Y-%m-%d") }}</time>
+          {% endif %}
+        </a>
+        {% if post.description %}
+        <p class="blog-entry-desc">{{ post.description }}</p>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <div class="blog-empty">
+      <p>
+        No posts published yet &mdash; technical notes and field reports are coming soon.
+      </p>
+      <p>
+        Subscribe via
+        <a href="{{ get_url(path='blog/atom.xml') }}">Atom</a> or
+        <a href="{{ get_url(path='blog/rss.xml') }}">RSS</a>
+        to receive new posts automatically as they are published.
+      </p>
+    </div>
+    {% endif %}
+  </main>
+  {% include "partials/colophon.html" %}
+{% endblock %}

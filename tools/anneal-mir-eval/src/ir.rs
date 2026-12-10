@@ -232,6 +232,25 @@ impl FloatWidth {
     }
 }
 
+/// Element scalar type of a fixed-width packed SIMD vector (`Ty::Simd`),
+/// matching `Trusted.MirAst.SimdElemTy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SimdElemTy {
+    Int(IntTy),
+    Float { width: FloatWidth },
+}
+
+impl SimdElemTy {
+    /// Canonical Rust scalar element type name.
+    pub const fn rust_name(self) -> &'static str {
+        match self {
+            Self::Int(ity) => ity.width.rust_name(ity.signed),
+            Self::Float { width } => width.rust_name(),
+        }
+    }
+}
+
 /// Integer type descriptor `(width, signed)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IntTy {
@@ -344,6 +363,12 @@ pub enum Ty {
     Float {
         width: FloatWidth,
     },
+    /// Packed fixed-width `#[repr(simd)]` vector; captured, not yet evaluated.
+    Simd {
+        elem: SimdElemTy,
+        lanes: usize,
+        align_log2: u32,
+    },
     AdtEnum(Box<AdtEnumTy>),
     Unsupported,
 }
@@ -433,6 +458,7 @@ impl Ty {
             | Self::Int(_)
             | Self::NonZero(_)
             | Self::Float { .. }
+            | Self::Simd { .. }
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::RawPtr { .. }
@@ -470,6 +496,7 @@ impl Ty {
             | Self::Int(_)
             | Self::NonZero(_)
             | Self::Float { .. }
+            | Self::Simd { .. }
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::Ref { .. }
@@ -508,6 +535,7 @@ impl Ty {
             | Self::Int(_)
             | Self::NonZero(_)
             | Self::Float { .. }
+            | Self::Simd { .. }
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::RawPtr { .. }
@@ -542,6 +570,7 @@ impl Ty {
             | Self::Int(_)
             | Self::NonZero(_)
             | Self::Float { .. }
+            | Self::Simd { .. }
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::Ref { .. }
@@ -585,6 +614,12 @@ pub enum ProjectionElem {
     ConstantIndex {
         offset: u64,
         min_length: u64,
+        from_end: bool,
+    },
+    /// `ProjectionElem::Subslice` (`PlaceElem::Subslice`).
+    Subslice {
+        from: u64,
+        to: u64,
         from_end: bool,
     },
     /// `ProjectionElem::Downcast`; Profile v2 evaluates only the `Option`
@@ -705,6 +740,7 @@ pub enum CastKind {
     IntToInt,
     PtrToPtr,
     IntToPtr,
+    PtrToInt,
     /// `PointerCoercion::Unsize`; captured, but not yet evaluated.
     Unsize,
     BoxAsRawPtr,
@@ -1148,6 +1184,18 @@ pub enum CoreCallOp {
     },
     /// `core::mem::zeroed`; captured, but not yet evaluated.
     MemZeroed {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_splat` / `Simd::splat`; not yet evaluated.
+    SimdSplat {
+        ty: Ty,
+    },
+    /// `core::simd::Simd::from_array`; not yet evaluated.
+    SimdFromArray {
+        ty: Ty,
+    },
+    /// `core::simd::Simd::to_array`; not yet evaluated.
+    SimdToArray {
         ty: Ty,
     },
     /// `core::mem::size_of_val`; captured, but not yet evaluated.

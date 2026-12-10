@@ -91,6 +91,25 @@ pub(super) fn lean_ty(ty: &Value) -> Result<String, String> {
             Some(w @ ("f32" | "f64")) => format!("(MirTy.float FloatWidth.{w})"),
             _ => return Err("float has no valid width".into()),
         },
+        "simd" => {
+            let elem = ty.get("elem").ok_or("simd has no elem")?;
+            let elem_rendered = match elem.get("kind").and_then(Value::as_str) {
+                Some("int") => format!(
+                    "(SimdElemTy.int IntWidth.{} {})",
+                    int_width(elem, "width")?,
+                    json_bool(elem, "signed")?
+                ),
+                Some("float") => match elem.get("width").and_then(Value::as_str) {
+                    Some(w @ ("f32" | "f64")) => format!("(SimdElemTy.float FloatWidth.{w})"),
+                    _ => return Err("simd float elem has no valid width".into()),
+                },
+                _ => return Err("simd elem has no valid kind".into()),
+            };
+            let lanes = ty.get("lanes").and_then(Value::as_u64).ok_or("simd has no lanes")?;
+            let align_log2 =
+                ty.get("align_log2").and_then(Value::as_u64).ok_or("simd has no align_log2")?;
+            format!("(MirTy.simd {elem_rendered} {lanes} {align_log2})")
+        }
         "overflow_pair" => format!(
             "(MirTy.tuple [(MirTy.int IntWidth.{} {}), MirTy.bool])",
             int_width(ty, "width")?,
@@ -205,6 +224,7 @@ pub(super) fn lean_ty(ty: &Value) -> Result<String, String> {
                 .collect::<Result<Vec<_>, _>>()?;
             let enc = l.get("encoding").ok_or("adt_enum layout has no encoding")?;
             let encoding = match enc.get("kind").and_then(Value::as_str) {
+                Some("empty") => "AdtTagEncoding.empty".to_owned(),
                 Some("single") => "AdtTagEncoding.single".to_owned(),
                 Some("direct") => "AdtTagEncoding.direct".to_owned(),
                 Some("niche") => {

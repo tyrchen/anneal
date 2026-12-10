@@ -559,3 +559,92 @@ fixture_module = "StepAssignRefutations"
 theorem_name = "refute_step_v2_moved_enum_discr_overwrite"
 sanity_module = "StepAssignSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_intrinsic_assume_false_ub"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "evalStatementV2 faults .undefined when .intrinsicAssume receives false"
+anchor = "    | .ok (.bool, some (.bool false), _, _) => .fault .undefined"
+replacement = '''
+    | .ok (.bool, some (.bool false), locals1, mem1) =>
+      .step {
+        frames := [{ frame with stmtIdx := frame.stmtIdx + 1, locals := locals1 }]
+        callerMem
+        mem := mem1
+      }'''
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_step_v2_intrinsic_assume_false_ub"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_intrinsic_copy_nonoverlapping_elem_match"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "evalStatementV2 rejects mismatched elem/pointee types in .intrinsicCopyNonoverlapping"
+anchor = '''
+      if !MirTy.beq elem sPt || !MirTy.beq elem dPt ||
+          countSv.signed || !countSv.wf ||
+          !IntWidth.beq countSv.width .isize then
+        .fault .unsupported'''
+replacement = '''
+      if false then
+        .fault .unsupported'''
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_step_v2_intrinsic_copy_nonoverlapping_elem_match"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_intrinsic_assume_false_ub"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "evalStatementTb faults .undefined when .intrinsicAssume receives false"
+anchor = "    | .ok (.bool, Option.some (.bool false), _, _, _, _) => .fault .undefined"
+replacement = '''
+    | .ok (.bool, Option.some (.bool false), _, locals1, lTags1, st1) =>
+      .step { st1 with
+        frames := { f with
+          frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1, locals := locals1 }
+          localTags := lTags1 } :: rest }'''
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_tb_intrinsic_assume_false_ub"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_intrinsic_copy_nonoverlapping_checks_tb_access"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "evalStatementTb enforces Tree Borrows read/write accesses on non-zero .intrinsicCopyNonoverlapping statements"
+anchor = '''
+              match tbAccessMem st1 srcPtr.allocId (tbExtractPtrTag? tSrc)
+                  srcPtr.offsetBytes.toNat totalBytes .read with
+              | .error k => .fault k
+              | .ok st2 =>
+                match tbAccessMem st2 dstPtr.allocId (tbExtractPtrTag? tDst)
+                    dstPtr.offsetBytes.toNat totalBytes .write with
+                | .error k => .fault k
+                | .ok st3 =>
+                  let tags3 :=
+                    match dstPtr.allocId with
+                    | Option.some dAid =>
+                      tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st3.memTags
+                    | Option.none => st3.memTags
+                  .step { st3 with
+                    mem := mem2
+                    memTags := tags3
+                    frames := { f with
+                      frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1, locals := locals1 }
+                      localTags := lTags1 } :: rest }'''
+replacement = '''
+              .step { st1 with
+                mem := mem2
+                frames := { f with
+                  frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1, locals := locals1 }
+                  localTags := lTags1 } :: rest }'''
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_tb_intrinsic_copy_nonoverlapping_checks_tb_access"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false

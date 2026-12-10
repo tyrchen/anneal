@@ -1638,3 +1638,204 @@ fn sharding_orders_generic_instance_callees_first() {
     assert!(shard_of("::helper::<u8>") <= shard_of("::mid"), "{shards_manifest}");
     assert!(shard_of("::mid") <= shard_of("::top"), "{shards_manifest}");
 }
+
+/// Concrete generic-impl dispatch for `CallNe` (`a != b`) and `CallVia`
+/// (`&a == &b`, `&a != &b`, `a < b`, `Box::new(w).clone()`): captures each
+/// monomorphic impl instance once, binds terminators to those instance body
+/// indices, orders callee shards first under sharding, admits pure
+/// `#[track_caller]` generic impl methods, and fails closed when a
+/// `#[track_caller]` generic impl observes `Location::caller()` or when a
+/// generic instantiation violates its bounds.
+#[test]
+fn profile_v2_captures_generic_impl_call_ne_call_via_and_refuses_bad_instances() {
+    let source = b"\
+        extern crate alloc;\n\
+        use alloc::boxed::Box;\n\
+        use core::cmp::Ordering;\n\
+        pub trait Key { fn key(&self) -> u32; }\n\
+        impl Key for u32 { fn key(&self) -> u32 { *self } }\n\
+        impl Key for u16 { fn key(&self) -> u32 { *self as u32 } }\n\
+        pub struct Wrap<T>(pub T);\n\
+        impl<T: Key> PartialEq for Wrap<T> {\n\
+            #[track_caller]\n\
+            fn eq(&self, other: &Self) -> bool { self.0.key() == other.0.key() }\n\
+        }\n\
+        impl<T: Key> PartialOrd for Wrap<T> {\n\
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {\n\
+                let (a, b) = (self.0.key(), other.0.key());\n\
+                if a < b { Some(Ordering::Less) }\n\
+                else if a == b { Some(Ordering::Equal) }\n\
+                else { Some(Ordering::Greater) }\n\
+            }\n\
+        }\n\
+        impl<T: Clone> Clone for Wrap<T> {\n\
+            fn clone(&self) -> Self { Self(self.0.clone()) }\n\
+        }\n\
+        pub fn generic_ne(a: Wrap<u32>, b: Wrap<u32>) -> bool { a != b }\n\
+        pub fn generic_ref_eq(a: &Wrap<u32>, b: &Wrap<u32>) -> bool { a == b && a != b }\n\
+        pub fn generic_ord(a: Wrap<u16>, b: Wrap<u16>) -> bool { a < b }\n\
+        pub fn generic_box_clone(x: u32) -> u32 {\n\
+            let b = Box::new(Wrap(x));\n\
+            let c = b.clone();\n\
+            let r: &Wrap<u32> = &*c;\n\
+            r.0\n\
+        }\n";
+    let fixture = Capture::new(source);
+    let out = fixture
+        .command()
+        .args([
+            "--select=generic_ne",
+            "--select=generic_ref_eq",
+            "--select=generic_ord",
+            "--select=generic_box_clone",
+            "--panic=abort",
+            "--shard-min-bodies=2",
+            "--shard-max-bodies=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let manifest = fixture.manifest();
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let identities: Vec<&str> = bodies.iter().map(|b| b["identity"].as_str().unwrap()).collect();
+    for expected in [
+        "rust-path-v1::<Wrap<u32> as core::cmp::PartialEq>::eq",
+        "rust-path-v1::<Wrap<u16> as core::cmp::PartialOrd>::partial_cmp",
+        "rust-path-v1::<Wrap<u32> as core::clone::Clone>::clone",
+    ] {
+        assert_eq!(
+            identities.iter().filter(|id| **id == expected).count(),
+            1,
+            "missing or duplicate {expected} in {identities:?}"
+        );
+    }
+    let idx_of = |id: &str| {
+        bodies
+            .iter()
+            .position(|b| b["identity"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing body {id} in {identities:?}"))
+    };
+    let eq_u32_idx = idx_of("rust-path-v1::<Wrap<u32> as core::cmp::PartialEq>::eq") as u64;
+    let pcmp_u16_idx =
+        idx_of("rust-path-v1::<Wrap<u16> as core::cmp::PartialOrd>::partial_cmp") as u64;
+    let clone_u32_idx = idx_of("rust-path-v1::<Wrap<u32> as core::clone::Clone>::clone") as u64;
+    let has_term = |fn_id: &str, kind: &str, field: &str, target: u64| {
+        bodies[idx_of(fn_id)]["blocks"].as_array().unwrap().iter().any(|blk| {
+            blk["terminator"]["kind"] == kind && blk["terminator"][field].as_u64() == Some(target)
+        })
+    };
+    assert!(has_term("rust-path-v1::generic_ne", "call_ne", "eq_callee", eq_u32_idx));
+    assert!(has_term("rust-path-v1::generic_ref_eq", "call_via", "callee", eq_u32_idx));
+    assert!(has_term("rust-path-v1::generic_ord", "call_via", "callee", pcmp_u16_idx));
+    assert!(has_term("rust-path-v1::generic_box_clone", "call_via", "callee", clone_u32_idx));
+
+    // Sharding must place monomorphic `CallNe`/`CallVia` instances before
+    // or alongside their callers.
+    let shards_manifest: Value =
+        serde_json::from_slice(&std::fs::read(fixture.output.join("capture_shards.json")).unwrap())
+            .unwrap();
+    let shards = shards_manifest["shards"].as_array().unwrap();
+    let shard_of = |id: &str| {
+        shards
+            .iter()
+            .position(|s| {
+                s["identities"].as_array().unwrap().iter().any(|v| v.as_str() == Some(id))
+            })
+            .unwrap_or_else(|| panic!("missing shard for {id}: {shards_manifest}"))
+    };
+    assert!(
+        shard_of("rust-path-v1::<Wrap<u32> as core::cmp::PartialEq>::eq")
+            <= shard_of("rust-path-v1::generic_ne"),
+        "{shards_manifest}"
+    );
+    assert!(
+        shard_of("rust-path-v1::<Wrap<u32> as core::cmp::PartialEq>::eq")
+            <= shard_of("rust-path-v1::generic_ref_eq"),
+        "{shards_manifest}"
+    );
+    assert!(
+        shard_of("rust-path-v1::<Wrap<u16> as core::cmp::PartialOrd>::partial_cmp")
+            <= shard_of("rust-path-v1::generic_ord"),
+        "{shards_manifest}"
+    );
+    assert!(
+        shard_of("rust-path-v1::<Wrap<u32> as core::clone::Clone>::clone")
+            <= shard_of("rust-path-v1::generic_box_clone"),
+        "{shards_manifest}"
+    );
+
+    // Negative: `#[track_caller]` generic impl calling `Location::caller()`
+    // through `CallNe`, `RefPartialEq`, `PartialOrd`, or `BoxClone` fails
+    // closed.
+    let tc_location_cases: &[(&str, &str)] = &[
+        (
+            "call_ne_track_caller_location",
+            "pub trait Key { fn key(&self) -> u32; }\n\
+             impl Key for u32 { fn key(&self) -> u32 { *self } }\n\
+             pub struct Wrap<T>(pub T);\n\
+             impl<T: Key> PartialEq for Wrap<T> {\n\
+                 #[track_caller]\n\
+                 fn eq(&self, other: &Self) -> bool {\n\
+                     let _ = core::panic::Location::caller();\n\
+                     self.0.key() == other.0.key()\n\
+                 }\n\
+             }\n\
+             pub fn selected(a: Wrap<u32>, b: Wrap<u32>) -> bool { a != b }\n",
+        ),
+        (
+            "box_clone_track_caller_location",
+            "extern crate alloc;\n\
+             use alloc::boxed::Box;\n\
+             pub struct Wrap<T>(pub T);\n\
+             impl<T: Clone> Clone for Wrap<T> {\n\
+                 #[track_caller]\n\
+                 fn clone(&self) -> Self {\n\
+                     let _ = core::panic::Location::caller();\n\
+                     Self(self.0.clone())\n\
+                 }\n\
+             }\n\
+             pub fn selected(x: u32) -> u32 {\n\
+                 let b = Box::new(Wrap(x));\n\
+                 let c = b.clone();\n\
+                 let r: &Wrap<u32> = &*c;\n\
+                 r.0\n\
+             }\n",
+        ),
+    ];
+    for (name, src) in tc_location_cases {
+        let cap = Capture::new(src.as_bytes());
+        let out = cap.selected_command().arg("--panic=abort").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        let failure = status(&out);
+        assert_eq!(failure["status"], "unsupported", "{name}: {failure}");
+        assert!(failure.to_string().contains("Location"), "{name}: {failure}");
+        cap.assert_no_capture_artifacts();
+    }
+
+    // Negative: explicit instantiation of a generic caller using `CallNe` /
+    // `CallVia` with a type that fails the impl's trait bound fails closed.
+    let bound_src = b"\
+        pub trait Key { fn key(&self) -> u32; }\n\
+        impl Key for u32 { fn key(&self) -> u32 { *self } }\n\
+        pub struct NoKey(pub u32);\n\
+        pub struct Wrap<T>(pub T);\n\
+        impl<T: Key> PartialEq for Wrap<T> {\n\
+            fn eq(&self, other: &Self) -> bool { self.0.key() == other.0.key() }\n\
+        }\n\
+        pub fn cmp_ne<T: Key>(a: Wrap<T>, b: Wrap<T>) -> bool { a != b }\n";
+    let cap = Capture::new(bound_src);
+    let out = cap
+        .command()
+        .arg("--instantiate")
+        .arg(r#"{"path":"cmp_ne","args":["NoKey"]}"#)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "unsatisfied bound: {out:?}");
+    let failure = status(&out);
+    assert_eq!(failure["status"], "unsupported", "{failure}");
+    assert!(
+        failure.to_string().contains("trait or well-formedness predicates unsatisfied"),
+        "{failure}"
+    );
+    cap.assert_no_capture_artifacts();
+}

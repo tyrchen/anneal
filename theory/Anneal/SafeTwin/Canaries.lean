@@ -272,7 +272,7 @@ with accumulator `acc`, remaining scalar iterations `rem`, and `entryMemory`
       stmtIdx := 0
     }]
     callerMem := ⟨[]⟩
-    mem := ⟨2, []⟩ }
+    mem := ⟨2, [], []⟩ }
 
 /-- Reachable loop-header state of `progCandSimdTile4x` at `(val = 7,
 tiles = 2)` with accumulator `acc`, remaining vector tiles `rem`, and
@@ -291,7 +291,7 @@ tiles = 2)` with accumulator `acc`, remaining vector tiles `rem`, and
       stmtIdx := 0
     }]
     callerMem := ⟨[]⟩
-    mem := ⟨2, []⟩ }
+    mem := ⟨2, [], []⟩ }
 
 /-- Canary 1b (`[propext]` only): chains `initState` -> prologue (`3` vs. `4`
 steps) -> terminating `MirBiAlignBoundedTileSpec` +
@@ -336,7 +336,7 @@ theorem canary1_mir_bounded_biAlign_terminating_tiles :
         stmtIdx := 0
       }]
       callerMem := ⟨[]⟩
-      mem := ⟨2, []⟩ }
+      mem := ⟨2, [], []⟩ }
   let t₀ : State :=
     { frames := [{
         defId := 0
@@ -351,7 +351,7 @@ theorem canary1_mir_bounded_biAlign_terminating_tiles :
         stmtIdx := 0
       }]
       callerMem := ⟨[]⟩
-      mem := ⟨2, []⟩ }
+      mem := ⟨2, [], []⟩ }
   let sRet : State :=
     { frames := [{
         defId := 0
@@ -365,7 +365,7 @@ theorem canary1_mir_bounded_biAlign_terminating_tiles :
         stmtIdx := 0
       }]
       callerMem := ⟨[]⟩
-      mem := ⟨2, []⟩ }
+      mem := ⟨2, [], []⟩ }
   let tRet : State :=
     { frames := [{
         defId := 0
@@ -380,7 +380,7 @@ theorem canary1_mir_bounded_biAlign_terminating_tiles :
         stmtIdx := 0
       }]
       callerMem := ⟨[]⟩
-      mem := ⟨2, []⟩ }
+      mem := ⟨2, [], []⟩ }
   have hInitS : initState progSafeScalar4x q₂ = .ok s₀ := rfl
   have hInitT : initState progCandSimdTile4x q₂ = .ok t₀ := rfl
   have hProS :
@@ -567,7 +567,7 @@ returning `0` when `y == 0` and `x / y` otherwise. -/
       stmtIdx := 0
     }]
     callerMem := ⟨[]⟩
-    mem := ⟨2, []⟩ }
+    mem := ⟨2, [], []⟩ }
 
 /-- Canary 2 (`[propext]` only): refutes `ReturnOnlyMirEquiv` (`L1` div-by-zero
 UB & `L2` `unreachable` UB) and `PartialMirEquiv` (`L3` silent non-termination)
@@ -660,7 +660,7 @@ logical cycle vs. `progLoopSelf1`'s 1 MIR step per cycle). -/
       stmtIdx := 0
     }]
     callerMem := ⟨[]⟩
-    mem := ⟨2, []⟩ }
+    mem := ⟨2, [], []⟩ }
 
 /-- Next-step function on `progLoopPingPong2` states. -/
 @[expose] def nextPingPong (s : State) : State :=

@@ -22,8 +22,11 @@ use rustc_hir::LangItem;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::def_id::DefId;
 
-use super::ir::{ConstParamKind, FamilyTy};
-use crate::extract::{core_def_path, sysroot_core_crate};
+use super::ir::{ConstParamKind, FamilyConstVal, FamilyTy};
+use crate::{
+    extract::{core_def_path, sysroot_core_crate},
+    ir::IntWidth,
+};
 
 /// Mirrors `Anneal.Generics.HypClass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,12 +70,155 @@ pub struct ConstBoundHyp {
     pub kind: ConstParamKind,
 }
 
+/// Runtime literal value inside a lowered `0`-TCB `Anneal.Generics.ConstSkel`
+/// assertion skeleton.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilySkelVal {
+    Unit,
+    Bool(bool),
+    IntVal { width: IntWidth, signed: bool, val: FamilyConstVal },
+    NonZero { width: IntWidth, val: u128 },
+    OptionInt { width: IntWidth, signed: bool, val: Option<FamilyConstVal> },
+}
+
+/// Place projection step inside a const-skeleton frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilySkelProj {
+    Field(usize),
+    DowncastField { variant: usize, idx: usize },
+}
+
+/// Place addressing a local slot and optional projections inside a const
+/// skeleton.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilySkelPlace {
+    pub local_id: u32,
+    pub projs: Vec<FamilySkelProj>,
+}
+
+/// Operand inside a const-skeleton expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilySkelOperand {
+    Place(FamilySkelPlace),
+    ConstVal(FamilySkelVal),
+    ConstParam { slot: usize, kind: ConstParamKind },
+}
+
+/// Binary operator mirroring `Anneal.Generics.ConstSkel.SkelBinOp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilySkelBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    AddWithOverflow,
+    SubWithOverflow,
+    MulWithOverflow,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    DivCeil,
+    NextMultipleOf,
+    IsMultipleOf,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Unary operator mirroring `Anneal.Generics.ConstSkel.SkelUnOp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilySkelUnOp {
+    Not,
+    Neg,
+}
+
+/// Expression mirroring `Anneal.Generics.ConstSkel.SkelExpr`, with `SizeOf`
+/// and `AlignOf` parameterized by open [`FamilyTy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilySkelExpr {
+    Use(FamilySkelOperand),
+    BinOp { op: FamilySkelBinOp, lhs: FamilySkelOperand, rhs: FamilySkelOperand },
+    UnOp { op: FamilySkelUnOp, opnd: FamilySkelOperand },
+    CastInt { width: IntWidth, signed: bool, opnd: FamilySkelOperand },
+    MkNonZero { width: IntWidth, opnd: FamilySkelOperand },
+    NonZeroGet(FamilySkelOperand),
+    MkOptionNone { width: IntWidth, signed: bool },
+    MkOptionSome { width: IntWidth, signed: bool, opnd: FamilySkelOperand },
+    OptionIsSome(FamilySkelOperand),
+    OptionIsNone(FamilySkelOperand),
+    OptionUnwrap(FamilySkelOperand),
+    MkStruct(Vec<FamilySkelOperand>),
+    MkEnum { variant: usize, fields: Vec<FamilySkelOperand> },
+    Discriminant(FamilySkelPlace),
+    SizeOf(FamilyTy),
+    AlignOf(FamilyTy),
+}
+
+/// Statement mirroring `Anneal.Generics.ConstSkel.SkelStmt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilySkelStmt {
+    Assign { dst_local: u32, expr: FamilySkelExpr },
+    Nop,
+}
+
+/// Terminator mirroring `Anneal.Generics.ConstSkel.SkelTerm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilySkelTerm {
+    Goto(u32),
+    SwitchInt { discr: FamilySkelOperand, branches: Vec<(FamilyConstVal, u32)>, otherwise: u32 },
+    Assert { cond: FamilySkelOperand, expected: bool, target: u32 },
+    Call { fn_idx: usize, args: Vec<FamilySkelOperand>, dst_local: u32, target: u32 },
+    Return,
+    PanicFail,
+}
+
+/// Basic block mirroring `Anneal.Generics.ConstSkel.SkelBlock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilySkelBlock {
+    pub stmts: Vec<FamilySkelStmt>,
+    pub term: FamilySkelTerm,
+}
+
+/// Function mirroring `Anneal.Generics.ConstSkel.SkelFn`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilySkelFn {
+    pub arg_count: usize,
+    pub local_count: usize,
+    pub blocks: Vec<FamilySkelBlock>,
+}
+
+/// Complete const-skeleton program mirroring
+/// `Anneal.Generics.ConstSkel.SkelProgram`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilySkelProgram {
+    pub ptr_bits: u32,
+    pub fns: Vec<FamilySkelFn>,
+    pub entry_fn: usize,
+}
+
+/// Lowered pure generic `required_consts` assertion mapped onto
+/// `HypClass::ConstAssertion` (`Anneal.Generics.ConstSkel.ConstOk`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstAssertionHyp {
+    pub def_path: String,
+    pub fuel: u32,
+    pub program: FamilySkelProgram,
+}
+
 /// Complete classified hypothesis obligations for a [`super::ir::FamilyBody`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HypSpec {
     pub predicates: Vec<ClassifiedPredicate>,
     pub builtins: Vec<BuiltinHyp>,
     pub const_bounds: Vec<ConstBoundHyp>,
+    pub const_assertions: Vec<ConstAssertionHyp>,
 }
 
 fn is_sysroot_core_item(tcx: TyCtxt<'_>, def_id: DefId) -> bool {

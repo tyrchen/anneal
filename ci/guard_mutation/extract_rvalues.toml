@@ -8,29 +8,122 @@
 # rustc-capture extraction guards (extract_rvalues).
 
 [[guards]]
-guard_id = "extract_reject_statement_intrinsic_assume"
+guard_id = "extract_reject_unsupported_statement_default_deny"
 target_file = "trusted/rustc-capture/src/extract/rvalues.rs"
-mode = "capture"
-description = "statement() default-deny refuses StatementKind::Intrinsic(Assume)"
-anchor = "        other => return Err(format!(\"unsupported statement: {other:?}\")),"
+mode = "unit"
+description = "reject_unsupported_statement default-deny refuses unmodeled StatementKind variants"
+anchor = """
+pub(super) fn reject_unsupported_statement(stmt: &mir::StatementKind<'_>) -> Result<ir::Statement> {
+    Err(format!("unsupported statement: {stmt:?}"))
+}"""
 replacement = """
-        mir::StatementKind::Intrinsic(_) => ir::Statement::Nop,
-        other => return Err(format!("unsupported statement: {other:?}")),"""
-negative_source = """
-#![feature(no_core, lang_items, intrinsics)]
-#![allow(internal_features)]
-#![no_core]
-#[lang = "pointee_sized"] pub trait PointeeSized {}
-#[lang = "meta_sized"] pub trait MetaSized: PointeeSized {}
-#[lang = "sized"] pub trait Sized: MetaSized {}
-#[lang = "copy"] pub trait Copy {}
-impl Copy for bool {}
-#[rustc_intrinsic]
-pub unsafe fn assume(b: bool);
-pub unsafe fn selected(b: bool) -> u8 {
-    unsafe { assume(b) };
-    0
-}
-"""
-expected_baseline_diagnostic = "unsupported statement"
-stdlib_crate = "core"
+pub(super) fn reject_unsupported_statement(_stmt: &mir::StatementKind<'_>) -> Result<ir::Statement> {
+    Ok(ir::Statement::Nop)
+}"""
+unit_test_name = "extract::tests::unsupported_statement_default_deny_fails_closed"
+
+[[guards]]
+guard_id = "extract_reject_projection_opaque_cast"
+target_file = "trusted/rustc-capture/src/extract/places.rs"
+mode = "unit"
+description = "place() explicitly refuses analysis-only ProjectionElem::OpaqueCast"
+anchor = """
+            mir::ProjectionElem::OpaqueCast(target) => {
+                return Err(format!(
+                    "unsupported place projection `OpaqueCast({target:?})` in `{place:?}`: \\
+                     analysis-only projection removed by PostAnalysisNormalize before \\
+                     Runtime(PostCleanup)"
+                ));
+            }"""
+replacement = """
+            mir::ProjectionElem::OpaqueCast(_) => {}"""
+unit_test_name = "extract::tests::projection_extractors_refuse_opaque_cast_and_unwrap_unsafe_binder"
+
+[[guards]]
+guard_id = "extract_reject_projection_unwrap_unsafe_binder"
+target_file = "trusted/rustc-capture/src/extract/places.rs"
+mode = "unit"
+description = "place() explicitly refuses incomplete ProjectionElem::UnwrapUnsafeBinder"
+anchor = """
+            mir::ProjectionElem::UnwrapUnsafeBinder(inner) => {
+                return Err(format!(
+                    "unsupported place projection `UnwrapUnsafeBinder({inner:?})` in \\
+                     `{place:?}`: #![feature(unsafe_binders)] is incomplete and unvalidated \\
+                     in rustc_const_eval"
+                ));
+            }"""
+replacement = """
+            mir::ProjectionElem::UnwrapUnsafeBinder(_) => {}"""
+unit_test_name = "extract::tests::projection_extractors_refuse_opaque_cast_and_unwrap_unsafe_binder"
+
+[[guards]]
+guard_id = "extract_reject_rvalue_copy_for_deref"
+target_file = "trusted/rustc-capture/src/extract/rvalues.rs"
+mode = "unit"
+description = "rvalue() explicitly refuses pre-runtime Rvalue::CopyForDeref"
+anchor = """
+        mir::Rvalue::CopyForDeref(p) => {
+            return Err(format!(
+                "unsupported rvalue CopyForDeref({p:?}): pre-runtime rvalue removed by \\
+                 EraseDerefTemps before Runtime(PostCleanup)"
+            ));
+        }"""
+replacement = """
+        mir::Rvalue::CopyForDeref(p) => ir::Rvalue::Use {
+            operand: ir::Operand::Copy {
+                local: p.local.as_u32(),
+            },
+            with_retag: false,
+        },"""
+unit_test_name = "extract::tests::rvalue_extractors_handle_reborrow_subtype_and_refuse_copy_for_deref_and_wrap_binder"
+
+[[guards]]
+guard_id = "extract_reject_rvalue_wrap_unsafe_binder"
+target_file = "trusted/rustc-capture/src/extract/rvalues.rs"
+mode = "unit"
+description = "rvalue() explicitly refuses incomplete Rvalue::WrapUnsafeBinder"
+anchor = """
+        mir::Rvalue::WrapUnsafeBinder(_, binder_ty) => {
+            return Err(format!(
+                "unsupported rvalue WrapUnsafeBinder({binder_ty:?}): \\
+                 #![feature(unsafe_binders)] is incomplete and unvalidated in \\
+                 rustc_const_eval"
+            ));
+        }"""
+replacement = """
+        mir::Rvalue::WrapUnsafeBinder(op, _) => ir::Rvalue::Use {
+            operand: operand(tcx, typing_env, op)?,
+            with_retag: false,
+        },"""
+unit_test_name = "extract::tests::rvalue_extractors_handle_reborrow_subtype_and_refuse_copy_for_deref_and_wrap_binder"
+
+[[guards]]
+guard_id = "extract_subtype_cast_distinct_ir_types"
+target_file = "trusted/rustc-capture/src/extract/rvalues.rs"
+mode = "unit"
+description = "rvalue() refuses CastKind::Subtype when source and target lower to distinct ir::Ty values"
+anchor = """
+            if src_ir != dst_ir {
+                return Err(format!(
+                    "unsupported CastKind::Subtype with distinct lowered types \\
+                     {src_ir:?} -> {dst_ir:?}"
+                ));
+            }"""
+replacement = """
+            if false && src_ir != dst_ir {
+                return Err(String::new());
+            }"""
+unit_test_name = "extract::tests::rvalue_extractors_handle_reborrow_subtype_and_refuse_copy_for_deref_and_wrap_binder"
+
+[[guards]]
+guard_id = "extract_reborrow_shared_requires_coerce_shared_pair"
+target_file = "trusted/rustc-capture/src/extract/rvalues.rs"
+mode = "unit"
+description = "rvalue() admits shared Reborrow (CoerceShared) only for plain-data or is_coerce_shared_struct_pair_v2 pairs"
+anchor = """
+                    } else if (src_ir.is_transmute_data_v2() && dst_ir.is_transmute_data_v2())
+                        || ir::is_coerce_shared_struct_pair_v2(&src_ir, &dst_ir)
+                    {"""
+replacement = """
+                    } else if true {"""
+unit_test_name = "extract::tests::rvalue_extractors_handle_reborrow_subtype_and_refuse_copy_for_deref_and_wrap_binder"

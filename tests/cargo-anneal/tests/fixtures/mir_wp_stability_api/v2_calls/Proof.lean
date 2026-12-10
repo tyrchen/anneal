@@ -474,6 +474,10 @@ private theorem readDerefWrapField0 {locals : List LocalSlot} {m : MemoryState}
       !Nat.blt (pv.offsetBytes.toNat + 0) (Nat.pow 2 64)) = false := by
     rw [hAl, hLive, hBnd, hLt64]; rfl
   rw [ite_bool_false hG]
+  unfold loadPlaceLeafAtV2
+  rw [show underAlignedPlaceAlignV2 (.rawPtr .shared wrapTy)
+      [.deref, .field 0 u32Ty] = none from rfl]
+  dsimp only
   rw [Nat.add_zero, hLoad]
 
 private theorem readPlaceV2_deref_wrap_field0 {bodyLocals : List MirTy}
@@ -890,7 +894,7 @@ private theorem evalRvalueV2_ref_local_of_store
     (hLay : layoutOfTyV2 localTy = some lay)
     (hStore : storeIndirectV2
       ⟨m.nextAllocId + 1, m.allocations ++
-        [⟨m.nextAllocId, lay.alignLog2, .mut, List.replicate lay.size .uninit, true⟩]⟩
+        [⟨m.nextAllocId, lay.alignLog2, .mut, List.replicate lay.size .uninit, true⟩], m.exposedAllocs⟩
       localTy ⟨m.nextAllocId, 0⟩ v = .ok m1)
     (hSet : setElem? locals localId (.indirect ⟨m.nextAllocId, 0⟩) = some locals1)
     (hRef : refValidInMem m1 .shared localTy
@@ -920,9 +924,9 @@ private theorem store_refWrap_fresh {pref : List Allocation} {nidX : AllocId}
     {pIn : PtrVal} (hLt : ∀ a ∈ pref, a.allocId < nidX)
     (hW : pIn.width = .isize) :
     storeIndirectV2
-      ⟨nidX + 1, pref ++ [⟨nidX, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+      ⟨nidX + 1, pref ++ [⟨nidX, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
       refWrapTy ⟨nidX, 0⟩ (.ptr pIn) =
-      .ok ⟨nidX + 1, pref ++ [⟨nidX, 3, .mut, ptrBytes pIn, true⟩]⟩ := by
+      .ok ⟨nidX + 1, pref ++ [⟨nidX, 3, .mut, ptrBytes pIn, true⟩], []⟩ := by
   unfold storeIndirectV2
   rw [lay_refWrap, encodeValV2_refWrap pIn hW]
   dsimp only
@@ -1011,8 +1015,8 @@ private theorem eqRef_correct (q : Query)
   let nid := m0.nextAllocId
   let a1 : Allocation := ⟨nid, 3, .mut, ptrBytes pa, true⟩
   let a2 : Allocation := ⟨nid + 1, 3, .mut, ptrBytes pb, true⟩
-  let m1 : MemoryState := ⟨nid + 1, cm.allocations ++ [a1]⟩
-  let m2 : MemoryState := ⟨nid + 1 + 1, cm.allocations ++ [a1, a2]⟩
+  let m1 : MemoryState := ⟨nid + 1, cm.allocations ++ [a1], []⟩
+  let m2 : MemoryState := ⟨nid + 1 + 1, cm.allocations ++ [a1, a2], []⟩
   let p1 : PtrVal := ⟨some nid, UInt64.ofNat 0, .isize⟩
   let p2 : PtrVal := ⟨some (nid + 1), UInt64.ofNat 0, .isize⟩
   let prg := entryProgForBody Captured.program 2
@@ -1022,7 +1026,7 @@ private theorem eqRef_correct (q : Query)
   have hStore1 := store_refWrap_fresh hLt0 hWa
   have hStore2 : storeIndirectV2
       ⟨nid + 1 + 1, m1.allocations ++
-        [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+        [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
       refWrapTy ⟨nid + 1, 0⟩ (.ptr pb) = .ok m2 := by
     refine (store_refWrap_fresh hLt1 hWb).trans ?_
     rw [List.append_assoc]; rfl
@@ -1202,9 +1206,9 @@ private theorem store_wrap_fresh {pref : List Allocation} {nidX : AllocId}
     {b : BitVec 128} (hLt : ∀ a ∈ pref, a.allocId < nidX)
     (hT : truncateBits .i32 b = b) :
     storeIndirectV2
-      ⟨nidX + 1, pref ++ [⟨nidX, 2, .mut, List.replicate 4 .uninit, true⟩]⟩
+      ⟨nidX + 1, pref ++ [⟨nidX, 2, .mut, List.replicate 4 .uninit, true⟩], []⟩
       wrapTy ⟨nidX, 0⟩ (.tuple [.scalar ⟨.i32, false, b⟩]) =
-      .ok ⟨nidX + 1, pref ++ [⟨nidX, 2, .mut, u32Bytes b, true⟩]⟩ := by
+      .ok ⟨nidX + 1, pref ++ [⟨nidX, 2, .mut, u32Bytes b, true⟩], []⟩ := by
   unfold storeIndirectV2
   rw [lay_wrap, encodeValV2_wrap hT]
   dsimp only
@@ -1251,8 +1255,8 @@ private theorem neVal_correct (q : Query)
   let nid := m0.nextAllocId
   let a1 : Allocation := ⟨nid, 2, .mut, u32Bytes ba, true⟩
   let a2 : Allocation := ⟨nid + 1, 2, .mut, u32Bytes bb, true⟩
-  let m1 : MemoryState := ⟨nid + 1, cm.allocations ++ [a1]⟩
-  let m2 : MemoryState := ⟨nid + 1 + 1, cm.allocations ++ [a1, a2]⟩
+  let m1 : MemoryState := ⟨nid + 1, cm.allocations ++ [a1], []⟩
+  let m2 : MemoryState := ⟨nid + 1 + 1, cm.allocations ++ [a1, a2], []⟩
   let p1 : PtrVal := ⟨some nid, UInt64.ofNat 0, .isize⟩
   let p2 : PtrVal := ⟨some (nid + 1), UInt64.ofNat 0, .isize⟩
   let prg := entryProgForBody Captured.program 3
@@ -1262,7 +1266,7 @@ private theorem neVal_correct (q : Query)
   have hStore1 := store_wrap_fresh hLt0 hTa
   have hStore2 : storeIndirectV2
       ⟨nid + 1 + 1, m1.allocations ++
-        [⟨nid + 1, 2, .mut, List.replicate 4 .uninit, true⟩]⟩
+        [⟨nid + 1, 2, .mut, List.replicate 4 .uninit, true⟩], []⟩
       wrapTy ⟨nid + 1, 0⟩ wbV = .ok m2 := by
     refine (store_wrap_fresh hLt1 hTb).trans ?_
     rw [List.append_assoc]; rfl
@@ -1936,8 +1940,8 @@ private theorem dupBox_correct (q : Query)
   let A0 : Allocation := ⟨nid, 2, .mut, List.replicate 4 .uninit, true⟩
   let A1 : Allocation := ⟨nid, 2, .mut,
     [.init x0 none, .init x1 none, .init x2 none, .init x3 none], true⟩
-  let m2 : MemoryState := ⟨nid + 1, cm.allocations ++ [A0]⟩
-  let m3 : MemoryState := ⟨nid + 1, cm.allocations ++ [A1]⟩
+  let m2 : MemoryState := ⟨nid + 1, cm.allocations ++ [A0], []⟩
+  let m3 : MemoryState := ⟨nid + 1, cm.allocations ++ [A1], []⟩
   let prg := entryProgForBody Captured.program 5
   let L1 : List LocalSlot :=
     [.immediate none, .immediate (some (.ptr r)), .immediate none]
@@ -2018,7 +2022,7 @@ private theorem dupBox_correct (q : Query)
       [.init x0 none, .init x1 none, .init x2 none, .init x3 none] = .ok m3 := by
     rw [writeBytes_nonempty_ok_of_alloc rfl hFA0 rfl rfl rfl rfl]
     dsimp only [List.take, List.drop, List.nil_append, List.append_nil]
-    change Except.ok ⟨nid + 1, replaceAllocation A1 (cm.allocations ++ [A0])⟩ = .ok m3
+    change Except.ok ⟨nid + 1, replaceAllocation A1 (cm.allocations ++ [A0]), []⟩ = .ok m3
     rw [replaceAllocation_append_of_lt hLt0,
       replaceAllocation_cons_eq (Nat.beq_refl nid)]
   have hChkRet : checkValV2 (.tuple [.scalar ⟨.i32, false, xBits x0 x1 x2 x3⟩])

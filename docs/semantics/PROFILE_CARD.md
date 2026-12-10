@@ -99,7 +99,7 @@ and `trusted/lean/Trusted/MirModel.lean`:
 | `MirTy` | 29 | `bool`, `int`, `unit`, `never`, `char`, `ordering`, `enum`, `tuple`, `ref`, `rawPtr`, `slice`, `str`, `array`, `vec`, `box`, `rangeTo`, `rangeFrom`, `range`, `option`, `struct_`, `recAdt`, `recSelf`, `adtEnum`, `nonZero`, `float`, `dynTrait`, `dynMetadata`, `fmtFormatter`, `unsupported` |
 | `UnOp` | 3 | `not`, `neg`, `ptrMetadata` |
 | `BinOp` | 26 | `add`, `addUnchecked`, `addWithOverflow`, `sub`, `subUnchecked`, `subWithOverflow`, `mul`, `mulUnchecked`, `mulWithOverflow`, `div`, `rem`, `bitXor`, `bitAnd`, `bitOr`, `shl`, `shlUnchecked`, `shr`, `shrUnchecked`, `eq`, `lt`, `le`, `ne`, `ge`, `gt`, `cmp`, `offset` |
-| `CastKind` | 7 | `intToInt`, `ptrToPtr`, `intToPtr`, `unsize`, `boxAsRef`, `transmute`, `unsupported` |
+| `CastKind` | 8 | `intToInt`, `ptrToPtr`, `intToPtr`, `ptrToInt`, `unsize`, `boxAsRef`, `transmute`, `unsupported` |
 | `Rvalue` | 20 | `use`, `binaryOp`, `unaryOp`, `cast`, `discriminant`, `useRetag`, `ref`, `addressOf`, `fakeAddressOf`, `aggregateTuple`, `aggregateArray`, `repeat_`, `aggregateRangeTo`, `aggregateRangeFrom`, `aggregateRange`, `aggregateOption`, `aggregateStruct`, `aggregateAdtEnum`, `aggregateOrdering`, `unsupported` |
 | `StatementKind` | 6 | `assign`, `storageLive`, `storageDead`, `nop`, `placeMention`, `unsupported` |
 | `AssertKind` | 8 | `overflow`, `overflowNeg`, `divByZero`, `remByZero`, `boundsCheck`, `misalignedPtrDeref`, `nullPtrDeref`, `unsupported` |

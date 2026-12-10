@@ -22,7 +22,7 @@ use self::{checker::*, lexer::*};
 
 #[test]
 fn enforce_pure_core_has_no_os_io() {
-    let src_dir = anneal_root().join("trusted/anneal-lean-host/src");
+    let src_dir = anneal_root().join("trusted/cargo-anneal/src");
     let core_dir = src_dir.join("core");
     let core_mod = fs::read_to_string(core_dir.join("mod.rs")).unwrap();
     assert!(core_mod.contains("#![forbid(unsafe_code)]"));

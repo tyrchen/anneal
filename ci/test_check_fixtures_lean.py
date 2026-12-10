@@ -123,7 +123,7 @@ class TestCheckFixturesLean(unittest.TestCase):
         repo = base / "repo"
         (repo / "trusted/lean/Trusted").mkdir(parents=True)
         (repo / "trusted/audit").mkdir(parents=True)
-        (repo / "trusted/anneal-lean-host/src").mkdir(parents=True)
+        (repo / "trusted/cargo-anneal/src").mkdir(parents=True)
         (repo / "theory/Anneal").mkdir(parents=True)
         (repo / "trusted/lean/lean-toolchain").write_text(
             "leanprover/lean4:v4.35.0\n", encoding="utf-8"
@@ -156,7 +156,7 @@ class TestCheckFixturesLean(unittest.TestCase):
         mir_ast.write_text(
             "module\nprelude\npublic import Init.Core\n", encoding="utf-8"
         )
-        (repo / "trusted/anneal-lean-host/src/trusted_bundle.rs").write_text(
+        (repo / "trusted/cargo-anneal/src/trusted_bundle.rs").write_text(
             'pub const TRUSTED_BOUNDARY_SUBMODULES: &[&str] = &[\n'
             '    "trusted/audit/TrustedBoundary/Types.lean",\n'
             '    "trusted/audit/TrustedBoundary/Preflight.lean",\n'

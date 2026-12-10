@@ -560,9 +560,9 @@ fn crate_named_core_cannot_spoof_trusted_core_items() {
     // unkillable by construction, as a local `#[lang = "Range" | "Option"]`
     // fails with E0152 when sysroot `core` is linked and hits the crate-local
     // lang-item refusal under `#![no_core]`).
-    let sysroot_range_inclusive = b"\
-        pub fn selected(r: ::core::ops::RangeInclusive<usize>) -> bool {\n\
-            let _ = r;\n\
+    let sysroot_ops_bound = b"\
+        pub fn selected(b: ::core::ops::Bound<usize>) -> bool {\n\
+            let _ = b;\n\
             true\n\
         }\n";
     let sysroot_new_range = b"\
@@ -576,8 +576,8 @@ fn crate_named_core_cannot_spoof_trusted_core_items() {
         }\n";
     for (name, source, extra_args, expected) in [
         (
-            "sysroot RangeInclusive<usize>",
-            &sysroot_range_inclusive[..],
+            "sysroot core::ops::Bound<usize>",
+            &sysroot_ops_bound[..],
             &[][..],
             "unsupported type",
         ),

@@ -38,7 +38,7 @@ pub(super) fn target_audit_rejects_spliced_overrides(
         "trusted/lean/lean-toolchain",
     ]
     .into_iter()
-    .chain(anneal_lean_host::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
+    .chain(cargo_anneal::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
     {
         fs::create_dir_all(target_dir.join(rel).parent().unwrap()).unwrap();
         fs::copy(checkout.join(rel), target_dir.join(rel)).unwrap();
@@ -105,7 +105,7 @@ pub(super) fn target_audit_rejects_spliced_overrides(
             specification_manifest_sha256: h,
         },
     };
-    let mut tgt_chk = anneal_lean_host::Checker::new(&target_dir, None).unwrap();
+    let mut tgt_chk = cargo_anneal::Checker::new(&target_dir, None).unwrap();
     tgt_chk.run_target(&request).unwrap();
 
     let tstage = tgt_chk.stage().to_path_buf();
@@ -173,7 +173,7 @@ pub(super) fn target_audit_rejects_spliced_overrides(
     );
 
     let replace_artifact =
-        |chk: &mut anneal_lean_host::Checker, mod_name: &str, dest: &Path, src: &Path| {
+        |chk: &mut cargo_anneal::Checker, mod_name: &str, dest: &Path, src: &Path| {
             #[cfg(unix)]
             if dest.exists() {
                 let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));

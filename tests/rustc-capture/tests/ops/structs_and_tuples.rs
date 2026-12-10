@@ -241,12 +241,6 @@ fn profile_v2_refuses_unsupported_structs_and_calls() {
             "unsupported type: R",
         ),
         (
-            "packed-struct",
-            "#[repr(packed)] pub struct P { pub a: u8, pub b: u32 }\n\
-             pub fn selected(p: P) -> u8 { p.a }\n",
-            "packed",
-        ),
-        (
             "unsafecell-struct",
             "pub struct C(pub core::cell::UnsafeCell<u8>);\npub fn selected(c: C) -> u8 { 0 }\n",
             "interior-mutable",
@@ -278,6 +272,69 @@ fn profile_v2_captures_bounded_local_generic_struct() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let captured = status(&output);
     assert_eq!(captured["status"], "captured", "{captured}");
+}
+
+#[test]
+fn profile_v2_admits_packed_structs() {
+    let fixture = Capture::new(
+        b"#[repr(packed)]\n\
+          pub struct PackedRust { pub a: u8, pub b: u32 }\n\
+          #[repr(C, packed)]\n\
+          pub struct PackedC { pub a: u8, pub b: u32 }\n\
+          #[repr(C, packed(2))]\n\
+          pub struct Packed2 { pub a: u8, pub b: u32 }\n\
+          pub fn selected(mut p: PackedC, p2: &mut Packed2, pr: PackedRust, s: &[PackedC]) -> u32 {\n\
+              p.b = p.b.wrapping_add(p.a as u32);\n\
+              let pa: &u8 = &p.a;\n\
+              p2.b = p2.b.wrapping_add(p2.a as u32);\n\
+              let head = if s.len() == 0 { 0 } else { s[0].b };\n\
+              p.b.wrapping_add(p2.b).wrapping_add(pr.b).wrapping_add(*pa as u32).wrapping_add(head)\n\
+          }\n\
+          pub unsafe fn raw_packed(p: *mut PackedC) -> u32 {\n\
+              let b_ptr: *mut u32 = unsafe { &raw mut (*p).b };\n\
+              let v = unsafe { core::ptr::read_unaligned(b_ptr) };\n\
+              unsafe { core::ptr::write_unaligned(b_ptr, v.wrapping_add(1)) };\n\
+              unsafe { (*p).b }\n\
+          }\n\
+          pub fn mut_packed_slice(s: &mut [PackedC], idx: usize) -> u32 {\n\
+              s[idx].b = s[idx].b.wrapping_add(s[idx].a as u32);\n\
+              s[idx].b\n\
+          }\n",
+    );
+    let output = fixture.command().arg("--scope=crate").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let manifest = fixture.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2);
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let selected =
+        bodies.iter().find(|b| b["identity"] == "rust-path-v1::selected").expect("selected body");
+    let local_tys = selected["local_tys"].as_array().unwrap();
+    // Argument 1: `PackedC` (`size = 5`, `align_log2 = 0`, offsets `[0, 1]`).
+    assert_eq!(local_tys[1]["kind"], "struct");
+    assert_eq!(local_tys[1]["layout"]["size"], 5);
+    assert_eq!(local_tys[1]["layout"]["align_log2"], 0);
+    assert_eq!(local_tys[1]["layout"]["field_offsets"], serde_json::json!([0, 1]));
+    // Argument 2: `&mut Packed2` (`size = 6`, `align_log2 = 1`,
+    // `field_offsets = [0, 2]`).
+    assert_eq!(local_tys[2]["kind"], "ref");
+    assert_eq!(local_tys[2]["pointee"]["kind"], "struct");
+    assert_eq!(local_tys[2]["pointee"]["layout"]["size"], 6);
+    assert_eq!(local_tys[2]["pointee"]["layout"]["align_log2"], 1);
+    assert_eq!(local_tys[2]["pointee"]["layout"]["field_offsets"], serde_json::json!([0, 2]));
+    // Argument 3: `PackedRust` (`size = 5`, `align_log2 = 0`).
+    assert_eq!(local_tys[3]["kind"], "struct");
+    assert_eq!(local_tys[3]["layout"]["size"], 5);
+    assert_eq!(local_tys[3]["layout"]["align_log2"], 0);
+    assert!(
+        bodies.iter().any(|b| b["identity"] == "rust-path-v1::raw_packed"),
+        "missing raw_packed body: {manifest}"
+    );
+    assert!(
+        bodies.iter().any(|b| b["identity"] == "rust-path-v1::mut_packed_slice"),
+        "missing mut_packed_slice body: {manifest}"
+    );
+    let lean = std::fs::read_to_string(fixture.output.join("Captured.lean")).unwrap();
+    assert!(lean.contains("Trusted.MirAst.MirTy.struct_"), "{lean}");
 }
 
 #[test]

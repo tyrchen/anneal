@@ -343,7 +343,6 @@ fn enforces_two_zone_monotonic_cargo_boundary_lattice() {
 resolver = \"2\"
 members = [
     \"trusted/rustc-capture\",
-    \"trusted/anneal-lean-host\",
     \"trusted/cargo-anneal\",
     \"trusted/audit\",
     \"tests/testkit\",
@@ -358,18 +357,13 @@ members = [
         )
         .unwrap();
         ws.write_work_file(
-            "trusted/anneal-lean-host/Cargo.toml",
-            b"[package]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        ws.write_work_file(
             "trusted/cargo-anneal/Cargo.toml",
-            b"[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nanneal-lean-host = { path = \"../anneal-lean-host\" }\n",
+            b"[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
         ws.write_work_file(
             "trusted/audit/Cargo.toml",
-            b"[package]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nanneal-lean-host = { path = \"../anneal-lean-host\" }\n",
+            b"[package]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncargo-anneal = { path = \"../cargo-anneal\", default-features = false }\n",
         )
         .unwrap();
         ws.write_work_file(
@@ -382,12 +376,11 @@ members = [
             b"[package]\nname = \"anneal-audit-tests\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n[dependencies]\nanneal-audit = { path = \"../../trusted/audit\" }\nanneal-testkit = { path = \"../testkit\" }\n",
         )
         .unwrap();
-        ws.write_work_file("trusted/anneal-lean-host/build.rs", b"fn main() {}\n").unwrap();
+        ws.write_work_file("trusted/cargo-anneal/build.rs", b"fn main() {}\n").unwrap();
         ws.write_work_file(
             "Cargo.lock",
             b"version = 4\n\
 [[package]]\nname = \"anneal-rustc-capture\"\nversion = \"0.1.0\"\n\
-[[package]]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-testkit\"\nversion = \"0.1.0\"\n\
@@ -1426,7 +1419,7 @@ fn copies_excluded_tool_workspace_members_dynamically() {
     write(
         src.path(),
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/anneal-lean-host\",\n    \"trusted/cargo-anneal\",\n    \"tests/audit\",\n]\nexclude = [\n    \"crates/exocrate\",\n    \"tools/sample-ws\",\n    \"tools/anneal-mir-eval\",\n]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/cargo-anneal\",\n    \"tests/audit\",\n]\nexclude = [\n    \"crates/exocrate\",\n    \"tools/sample-ws\",\n    \"tools/anneal-mir-eval\",\n]\n",
     );
     write(
         src.path(),
@@ -1435,15 +1428,10 @@ fn copies_excluded_tool_workspace_members_dynamically() {
     );
     write(
         src.path(),
-        "trusted/anneal-lean-host/Cargo.toml",
-        "[package]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    );
-    write(src.path(), "trusted/anneal-lean-host/build.rs", "fn main() {}\n");
-    write(
-        src.path(),
         "trusted/cargo-anneal/Cargo.toml",
         "[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
+    write(src.path(), "trusted/cargo-anneal/build.rs", "fn main() {}\n");
     write(
         src.path(),
         "tests/audit/Cargo.toml",
@@ -1513,7 +1501,6 @@ fn copies_excluded_tool_workspace_members_dynamically() {
         "Cargo.lock",
         "version = 4\n\
 [[package]]\nname = \"anneal-rustc-capture\"\nversion = \"0.1.0\"\n\
-[[package]]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-audit-tests\"\nversion = \"0.1.0\"\n",
     );
@@ -1705,13 +1692,12 @@ fn trusted_and_tests_hygiene_and_symlink_containment_fail_closed() {
         };
         write(
             "Cargo.toml",
-            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/anneal-lean-host\",\n    \"trusted/cargo-anneal\",\n    \"trusted/audit\",\n    \"tests/audit\",\n]\nexclude = [\"tools/helper\"]\n",
+            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/cargo-anneal\",\n    \"trusted/audit\",\n    \"tests/audit\",\n]\nexclude = [\"tools/helper\"]\n",
         );
         write(
             "Cargo.lock",
             b"version = 4\n\
 [[package]]\nname = \"anneal-rustc-capture\"\nversion = \"0.1.0\"\n\
-[[package]]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-audit-tests\"\nversion = \"0.1.0\"\n",
@@ -1721,14 +1707,10 @@ fn trusted_and_tests_hygiene_and_symlink_containment_fail_closed() {
             b"[package]\nname = \"anneal-rustc-capture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
         write(
-            "trusted/anneal-lean-host/Cargo.toml",
-            b"[package]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        );
-        write("trusted/anneal-lean-host/build.rs", b"fn main() {}\n");
-        write(
             "trusted/cargo-anneal/Cargo.toml",
             b"[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
+        write("trusted/cargo-anneal/build.rs", b"fn main() {}\n");
         write(
             "trusted/audit/Cargo.toml",
             b"[package]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"src/lib.rs\"\n",
@@ -1796,7 +1778,7 @@ fn trusted_and_tests_hygiene_and_symlink_containment_fail_closed() {
         let dir = make_ws();
         fs::write(
             dir.path().join("Cargo.toml"),
-            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/anneal-lean-host\",\n    \"trusted/cargo-anneal\",\n    \"trusted/audit\",\n    \"tests/audit\",\n    \"tests/foo\",\n]\nexclude = [\"tools/helper\"]\n",
+            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/rustc-capture\",\n    \"trusted/cargo-anneal\",\n    \"trusted/audit\",\n    \"tests/audit\",\n    \"tests/foo\",\n]\nexclude = [\"tools/helper\"]\n",
         )
         .unwrap();
         symlink(Path::new("../tools/helper"), dir.path().join("tests/foo")).unwrap();
@@ -2123,11 +2105,11 @@ fn operational_probe_errors_on_trusted_and_member_dirs_fail_closed() {
 }
 
 /// Verifies strict Ring-0 -> Ring-1 Cargo monotonicity:
-/// - `TrustedRing0` (`trusted/anneal-lean-host`, `trusted/audit`,
-///   `trusted/cargo-anneal`, `trusted/core-verified`, and any new unlisted
-///   `trusted/*` crate) must NEVER path-depend on `TrustedRing1`
-///   (`trusted/mir-ir`, `trusted/rustc-capture`) across `[dependencies]`,
-///   `[dev-dependencies]`, `[build-dependencies]`, or `[target.<cfg>.*]`.
+/// - `TrustedRing0` (`trusted/audit`, `trusted/cargo-anneal`,
+///   `trusted/core-verified`, and any new unlisted `trusted/*` crate) must
+///   NEVER path-depend on `TrustedRing1` (`trusted/mir-ir`,
+///   `trusted/rustc-capture`) across `[dependencies]`, `[dev-dependencies]`,
+///   `[build-dependencies]`, or `[target.<cfg>.*]`.
 /// - `TrustedRing1 -> TrustedRing0` (`trusted/mir-ir -> trusted/core-verified`)
 ///   and `TrustedRing1 -> TrustedRing1`
 ///   (`trusted/rustc-capture -> trusted/mir-ir`) pass cleanly.
@@ -2144,25 +2126,20 @@ fn enforces_ring0_to_ring1_monotonic_cargo_boundary() {
     let reset = |ws: &mut anneal_testkit::WorkspaceBuilder| {
         ws.write_work_file(
             "Cargo.toml",
-            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/anneal-lean-host\",\n    \"trusted/audit\",\n    \"trusted/cargo-anneal\",\n    \"trusted/core-verified\",\n    \"trusted/mir-ir\",\n    \"trusted/rustc-capture\",\n]\n",
+            b"[workspace]\nresolver = \"2\"\nmembers = [\n    \"trusted/audit\",\n    \"trusted/cargo-anneal\",\n    \"trusted/core-verified\",\n    \"trusted/mir-ir\",\n    \"trusted/rustc-capture\",\n]\n",
         )
         .unwrap();
-        ws.write_work_file(
-            "trusted/anneal-lean-host/Cargo.toml",
-            b"[package]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        ws.write_work_file("trusted/anneal-lean-host/build.rs", b"fn main() {}\n").unwrap();
         ws.write_work_file(
             "trusted/audit/Cargo.toml",
-            b"[package]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nanneal-lean-host = { path = \"../anneal-lean-host\" }\n",
+            b"[package]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncargo-anneal = { path = \"../cargo-anneal\", default-features = false }\n",
         )
         .unwrap();
         ws.write_work_file(
             "trusted/cargo-anneal/Cargo.toml",
-            b"[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nanneal-lean-host = { path = \"../anneal-lean-host\" }\n",
+            b"[package]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
+        ws.write_work_file("trusted/cargo-anneal/build.rs", b"fn main() {}\n").unwrap();
         ws.write_work_file(
             "trusted/core-verified/Cargo.toml",
             b"[package]\nname = \"anneal-core-verified\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -2181,7 +2158,6 @@ fn enforces_ring0_to_ring1_monotonic_cargo_boundary() {
         ws.write_work_file(
             "Cargo.lock",
             b"version = 4\n\
-[[package]]\nname = \"anneal-lean-host\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-audit\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"cargo-anneal\"\nversion = \"0.1.0\"\n\
 [[package]]\nname = \"anneal-core-verified\"\nversion = \"0.1.0\"\n\
@@ -2193,14 +2169,12 @@ fn enforces_ring0_to_ring1_monotonic_cargo_boundary() {
 
     // Baseline: Ring-1 -> Ring-0 (`trusted/mir-ir -> trusted/core-verified`),
     // Ring-1 -> Ring-1 (`trusted/rustc-capture -> trusted/mir-ir`), and
-    // Ring-0 -> Ring-0 (`trusted/{audit,cargo-anneal}` ->
-    // `trusted/anneal-lean-host`) all pass.
+    // Ring-0 -> Ring-0 (`trusted/audit -> trusted/cargo-anneal`) all pass.
     reset(&mut ws);
     check_cargo_boundary(ws.work_dir()).unwrap();
 
     // Negative cases: Ring-0 -> Ring-1 rejected across every dependency table.
     for (ring0_member, ring0_name) in [
-        ("trusted/anneal-lean-host", "anneal-lean-host"),
         ("trusted/audit", "anneal-audit"),
         ("trusted/cargo-anneal", "cargo-anneal"),
     ] {
@@ -2216,7 +2190,7 @@ fn enforces_ring0_to_ring1_monotonic_cargo_boundary() {
             ] {
                 reset(&mut ws);
                 ws.write_work_file(
-                    &format!("{ring0_member}/Cargo.toml"),
+                    format!("{ring0_member}/Cargo.toml"),
                     format!(
                         "[package]\nname = \"{ring0_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[{section}]\n{ring1_pkg} = {{ path = \"{ring1_path}\" }}\n"
                     )
@@ -2237,4 +2211,391 @@ fn enforces_ring0_to_ring1_monotonic_cargo_boundary() {
     }
 
     ws.stage().unwrap().finish(Ok(())).unwrap();
+}
+
+/// Static 2-layer import guard enforcing the logical host/CLI boundary within
+/// the consolidated `cargo-anneal` crate and across `trusted/audit`:
+/// 1. Zero files under `trusted/audit/src/**/*.rs` may reference `cargo_anneal`
+///    CLI modules or symbols (`cli`, `verify`, `init`, `inspect`, `output`,
+///    `diagnostics`, `setup`, `shard`, `cargo_config`, `unstable`,
+///    `check_bundled_model_audit`) or `exocrate`.
+/// 2. Zero files under the 11 host modules in `trusted/cargo-anneal/src/`
+///    (`bundle.rs`, `core/**`, `ndjson_comparator.rs`, `olean_cache.rs`,
+///    `sandbox.rs`, `stage.rs`, `sys_util.rs`, `target.rs`, `theory_bundle.rs`,
+///    `toolchain.rs`, `trusted_bundle.rs`) may import CLI modules, `clap`, or
+///    `exocrate`.
+#[test]
+fn enforces_static_two_layer_host_and_audit_cli_import_guard() {
+    const CLI_ITEMS: &[&str] = &[
+        "cli",
+        "verify",
+        "init",
+        "inspect",
+        "output",
+        "diagnostics",
+        "setup",
+        "shard",
+        "cargo_config",
+        "unstable",
+        "check_bundled_model_audit",
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Tok<'a> {
+        Ident(&'a str),
+        ColonColon,
+        LBrace,
+        RBrace,
+        Comma,
+        Other,
+    }
+
+    fn tokenize_rust(src: &str) -> Vec<Tok<'_>> {
+        let b = src.as_bytes();
+        let mut i = 0;
+        let mut out = Vec::new();
+        while i < b.len() {
+            // Line comments.
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Nested block comments.
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                i += 2;
+                let mut depth = 1usize;
+                while i < b.len() && depth > 0 {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`).
+            let raw_prefix = if b[i] == b'r' {
+                Some(1)
+            } else if matches!(b[i], b'b' | b'c') && b.get(i + 1) == Some(&b'r') {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(off) = raw_prefix {
+                let mut j = i + off;
+                while j < b.len() && b[j] == b'#' {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'"') {
+                    let hashes = j - (i + off);
+                    i = j + 1;
+                    while i < b.len() {
+                        if b[i] == b'"'
+                            && i + 1 + hashes <= b.len()
+                            && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push(Tok::Other);
+                    continue;
+                }
+            }
+            // Normal / byte / c strings.
+            let str_start = if b[i] == b'"' {
+                Some(i + 1)
+            } else if matches!(b[i], b'b' | b'c') && b.get(i + 1) == Some(&b'"') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = str_start {
+                while j < b.len() {
+                    if b[j] == b'\\' {
+                        j += 2;
+                    } else if b[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = j;
+                out.push(Tok::Other);
+                continue;
+            }
+            // Char / byte char literals (skip lifetimes like `'a`).
+            if b[i] == b'\'' || (b[i] == b'b' && b.get(i + 1) == Some(&b'\'')) {
+                let start = if b[i] == b'b' { i + 2 } else { i + 1 };
+                if start < b.len() && b[start] == b'\\' {
+                    let mut j = start + 2;
+                    while j < b.len() && b[j] != b'\'' {
+                        j += 1;
+                    }
+                    if j < b.len() {
+                        i = j + 1;
+                        out.push(Tok::Other);
+                        continue;
+                    }
+                } else if start + 1 < b.len() && b[start + 1] == b'\'' {
+                    i = start + 2;
+                    out.push(Tok::Other);
+                    continue;
+                }
+            }
+            if b[i] == b':' && b.get(i + 1) == Some(&b':') {
+                out.push(Tok::ColonColon);
+                i += 2;
+            } else if b[i] == b'{' {
+                out.push(Tok::LBrace);
+                i += 1;
+            } else if b[i] == b'}' {
+                out.push(Tok::RBrace);
+                i += 1;
+            } else if b[i] == b',' {
+                out.push(Tok::Comma);
+                i += 1;
+            } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(&src[start..i]));
+            } else if b[i].is_ascii_whitespace() {
+                i += 1;
+            } else {
+                out.push(Tok::Other);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn check_grouped_members(
+        toks: &[Tok<'_>],
+        mut idx: usize,
+        forbidden: &[&str],
+        label: &str,
+        root_desc: &str,
+    ) -> Result<usize, String> {
+        // Expects `toks[idx]` just after `{`. Checks each top-level entry in
+        // the brace group for a forbidden leading identifier.
+        let mut depth = 1usize;
+        let mut at_entry_start = true;
+        while idx < toks.len() && depth > 0 {
+            match toks[idx] {
+                Tok::LBrace => {
+                    depth += 1;
+                    at_entry_start = false;
+                }
+                Tok::RBrace => {
+                    depth -= 1;
+                    at_entry_start = false;
+                }
+                Tok::Comma if depth == 1 => {
+                    at_entry_start = true;
+                }
+                Tok::Ident(name) if depth == 1 && at_entry_start => {
+                    if forbidden.contains(&name) {
+                        return Err(format!("{label}: forbidden import `{root_desc}::{name}`"));
+                    }
+                    at_entry_start = false;
+                }
+                _ => {
+                    if depth == 1 {
+                        at_entry_start = false;
+                    }
+                }
+            }
+            idx += 1;
+        }
+        Ok(idx)
+    }
+
+    fn check_source(
+        src: &str,
+        label: &str,
+        root_ident: &str,
+        super_depth_to_crate: Option<usize>,
+        forbidden_crates: &[&str],
+    ) -> Result<(), String> {
+        let toks = tokenize_rust(src);
+        let mut i = 0;
+        while i < toks.len() {
+            // Check bare crate imports/paths (`use clap`, `extern crate clap`,
+            // `clap::...`).
+            if let Tok::Ident(name) = toks[i]
+                && forbidden_crates.contains(&name)
+            {
+                let prev_is_use_or_crate = matches!(
+                    toks.get(i.wrapping_sub(1)),
+                    Some(Tok::Ident("use" | "crate"))
+                );
+                let prev_is_colon = matches!(toks.get(i.wrapping_sub(1)), Some(Tok::ColonColon));
+                let next_is_colon = matches!(toks.get(i + 1), Some(Tok::ColonColon));
+                let prev_is_root_colon = prev_is_colon
+                    && !matches!(toks.get(i.wrapping_sub(2)), Some(Tok::Ident(_)));
+                if prev_is_use_or_crate || prev_is_root_colon || (next_is_colon && !prev_is_colon) {
+                    return Err(format!("{label}: forbidden crate reference `{name}`"));
+                }
+            }
+
+            // Check `<root_ident>::<item>` and `<root_ident>::{<item>, ...}`.
+            if toks[i] == Tok::Ident(root_ident) && toks.get(i + 1) == Some(&Tok::ColonColon) {
+                match toks.get(i + 2) {
+                    Some(Tok::Ident(item)) if CLI_ITEMS.contains(item) => {
+                        return Err(format!("{label}: forbidden import `{root_ident}::{item}`"));
+                    }
+                    Some(Tok::LBrace) => {
+                        check_grouped_members(&toks, i + 3, CLI_ITEMS, label, root_ident)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            // For host modules, also check `super::...` chains reaching the
+            // crate root.
+            if let Some(depth) = super_depth_to_crate
+                && toks[i] == Tok::Ident("super")
+                && !matches!(toks.get(i.wrapping_sub(1)), Some(Tok::ColonColon))
+            {
+                let mut k = i;
+                let mut supers = 0usize;
+                while toks.get(k) == Some(&Tok::Ident("super"))
+                    && toks.get(k + 1) == Some(&Tok::ColonColon)
+                {
+                    supers += 1;
+                    k += 2;
+                }
+                if supers == depth {
+                    match toks.get(k) {
+                        Some(Tok::Ident(item)) if CLI_ITEMS.contains(item) => {
+                            return Err(format!("{label}: forbidden `super` import of `{item}`"));
+                        }
+                        Some(Tok::LBrace) => {
+                            check_grouped_members(&toks, k + 1, CLI_ITEMS, label, "super")?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            i += 1;
+        }
+        Ok(())
+    }
+
+    let checkout = repo_root();
+
+    // Layer 1: `trusted/audit/src/**/*.rs` must never reference `cargo_anneal`
+    // CLI modules or `exocrate`.
+    let mut audit_files = 0usize;
+    for entry in walkdir::WalkDir::new(checkout.join("trusted/audit/src")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            let src = fs::read_to_string(entry.path()).unwrap();
+            let rel = entry.path().strip_prefix(&checkout).unwrap().display().to_string();
+            check_source(&src, &rel, "cargo_anneal", None, &["exocrate"]).unwrap_or_else(|e| {
+                panic!("Layer-1 audit CLI-isolation guard violated: {e}");
+            });
+            audit_files += 1;
+        }
+    }
+    assert!(audit_files >= 4, "expected trusted/audit/src Rust files, got {audit_files}");
+
+    // Layer 2: the 11 host modules in `trusted/cargo-anneal/src/` must never
+    // import CLI modules, `clap`, or `exocrate`.
+    let host_root = checkout.join("trusted/cargo-anneal/src");
+    let host_single_files = [
+        "bundle.rs",
+        "ndjson_comparator.rs",
+        "olean_cache.rs",
+        "sandbox.rs",
+        "stage.rs",
+        "sys_util.rs",
+        "target.rs",
+        "theory_bundle.rs",
+        "toolchain.rs",
+        "trusted_bundle.rs",
+    ];
+    let mut host_files = 0usize;
+    for rel_file in host_single_files {
+        let path = host_root.join(rel_file);
+        let src = fs::read_to_string(&path).unwrap();
+        check_source(
+            &src,
+            &format!("trusted/cargo-anneal/src/{rel_file}"),
+            "crate",
+            Some(1),
+            &["clap", "exocrate"],
+        )
+        .unwrap_or_else(|e| panic!("Layer-2 host CLI-isolation guard violated: {e}"));
+        host_files += 1;
+    }
+    for entry in walkdir::WalkDir::new(host_root.join("core")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            let src = fs::read_to_string(entry.path()).unwrap();
+            let rel_in_src = entry.path().strip_prefix(&host_root).unwrap();
+            let depth = if rel_in_src.file_name().is_some_and(|n| n == "mod.rs") {
+                rel_in_src.components().count() - 1
+            } else {
+                rel_in_src.components().count()
+            };
+            let rel = entry.path().strip_prefix(&checkout).unwrap().display().to_string();
+            check_source(&src, &rel, "crate", Some(depth), &["clap", "exocrate"]).unwrap_or_else(
+                |e| panic!("Layer-2 host CLI-isolation guard violated: {e}"),
+            );
+            host_files += 1;
+        }
+    }
+    assert!(host_files >= 15, "expected 11 host modules (+ core submodules), got {host_files}");
+
+    // Negative controls: verify the guard rejects direct, grouped, `super::`,
+    // and crate-level CLI / `clap` / `exocrate` imports, while allowing
+    // `crate::core::inspect` and comments/strings.
+    for bad_audit in [
+        "use cargo_anneal::cli::Args;",
+        "use cargo_anneal::{Checker, verify};",
+        "fn f() { let _ = cargo_anneal::check_bundled_model_audit; }",
+        "use exocrate::Archive;",
+    ] {
+        assert!(
+            check_source(bad_audit, "neg_audit.rs", "cargo_anneal", None, &["exocrate"]).is_err(),
+            "Layer-1 guard failed to reject `{bad_audit}`"
+        );
+    }
+    for bad_host in [
+        "use crate::cli::Args;",
+        "use crate::{bundle, output};",
+        "use super::verify::run;",
+        "use clap::Parser;",
+        "fn f() { let _ = clap::Command::new(\"x\"); }",
+        "use exocrate::Error;",
+    ] {
+        assert!(
+            check_source(bad_host, "neg_host.rs", "crate", Some(1), &["clap", "exocrate"]).is_err(),
+            "Layer-2 guard failed to reject `{bad_host}`"
+        );
+    }
+    assert!(
+        check_source(
+            "use crate::core::inspect::schema; // use crate::cli::Args; clap::Parser\n\
+             const S: &str = \"use exocrate::X;\";",
+            "clean_host.rs",
+            "crate",
+            Some(1),
+            &["clap", "exocrate"],
+        )
+        .is_ok()
+    );
 }

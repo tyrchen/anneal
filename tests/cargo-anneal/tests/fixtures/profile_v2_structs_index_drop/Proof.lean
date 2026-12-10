@@ -656,6 +656,10 @@ private theorem pair_tag_correct (q : Query)
               rw [hFind]
               dsimp only
               rw [ite_bool_false]; rotate_left; (rw [hLive, hInB, hAl, hOffLt]; rfl)
+              unfold loadPlaceLeafAtV2
+              rw [show underAlignedPlaceAlignV2 (.rawPtr .shared pairTy)
+                  [.deref, .field 0 (.int .i8 false)] = none from rfl]
+              dsimp only
               rw [hLoad]
               dsimp only
               rw [ite_bool_false]; rotate_left; decide
@@ -684,6 +688,23 @@ local notation "u8x4" => MirTy.array (MirTy.int IntWidth.i8 false) 4
 local notation "digestTy" => MirTy.struct_ (StructLayout.mk 1530084049 4 0 [0]) [u8x4]
 
 private theorem layoutOfTyV2_digest : layoutOfTyV2 digestTy = some ⟨4, 0⟩ := by rfl
+
+private theorem underAligned_digest_index (k : Nat) :
+    underAlignedPlaceAlignV2 (.rawPtr .shared digestTy)
+      [.deref, .field 0 u8x4, .constantIndex k (k + 1) false] = none := by
+  unfold underAlignedPlaceAlignV2
+  have hEff :
+      placeEffectiveAlignV2 (.rawPtr .shared digestTy)
+        [.deref, .field 0 u8x4, .constantIndex k (k + 1) false] =
+      match constantIndexOffset 4 k (k + 1) false with
+      | .error _ => none
+      | .ok idx =>
+        some (.int .i8 false,
+          Nat.min (restrictAlignForOffsetV2 0 (idx * 1)) 0) := rfl
+  rw [hEff]
+  cases constantIndexOffset 4 k (k + 1) false with
+  | error _ => rfl
+  | ok _ => rfl
 
 private theorem land_three_eq_mod_four (n : Nat) (_h : n < 256) : Nat.land n 3 = n % 4 :=
   Anneal.NatBitwise.land_two_pow_sub_one_eq_mod n 2
@@ -1120,6 +1141,9 @@ private theorem digest_byte_correct (q : Query)
                   dsimp only
                   rw [ite_bool_false]; rotate_left
                   · rw [hLive, hInB, isAligned_zero, hOffLtk]; rfl
+                  unfold loadPlaceLeafAtV2
+                  rw [underAligned_digest_index (bits.toNat % 4)]
+                  dsimp only
                   rw [hLoad]
                   dsimp only
                   rw [ite_bool_false]; rotate_left; decide
@@ -1831,7 +1855,10 @@ private theorem digest_eq_correct (q : Query) (hValid : ValidEntryArgsV2 Capture
           Trusted.MirSemantics.getElem?, evalStatementV2, resolvePlaceDestV2,
           resolveIndexProjsV2, consResolvedProjV2, placeStaticTyV2, evalRvalueV2,
           evalRefRvalueV2, placeAddrV2]
-      -- A shared borrow passes the `&mut`-through-downcast refusal.
+      -- A non-packed, non-subslice shared borrow passes the alignment,
+      -- subslice, and `&mut`-through-downcast guards of `evalRefRvalueV2`.
+      rw [ite_bool_false]; rotate_left; rfl
+      rw [ite_bool_false]; rotate_left; rfl
       rw [ite_shared_mut_guard]
       rw [ite_bool_false]; rotate_left; rfl
       rw [pb_layoutOfTyV2_digest]
@@ -1861,7 +1888,10 @@ private theorem digest_eq_correct (q : Query) (hValid : ValidEntryArgsV2 Capture
           Trusted.MirSemantics.getElem?, evalStatementV2, resolvePlaceDestV2,
           resolveIndexProjsV2, consResolvedProjV2, placeStaticTyV2, evalRvalueV2,
           evalRefRvalueV2, placeAddrV2]
-      -- A shared borrow passes the `&mut`-through-downcast refusal.
+      -- A non-packed, non-subslice shared borrow passes the alignment,
+      -- subslice, and `&mut`-through-downcast guards of `evalRefRvalueV2`.
+      rw [ite_bool_false]; rotate_left; rfl
+      rw [ite_bool_false]; rotate_left; rfl
       rw [ite_shared_mut_guard]
       rw [ite_bool_false]; rotate_left; rfl
       rw [pb_layoutOfTyV2_digest]
@@ -2055,7 +2085,10 @@ private theorem digests_differ_correct (q : Query) (hValid : ValidEntryArgsV2 Ca
           Trusted.MirSemantics.getElem?, evalStatementV2, resolvePlaceDestV2,
           resolveIndexProjsV2, consResolvedProjV2, placeStaticTyV2, evalRvalueV2,
           evalRefRvalueV2, placeAddrV2]
-      -- A shared borrow passes the `&mut`-through-downcast refusal.
+      -- A non-packed, non-subslice shared borrow passes the alignment,
+      -- subslice, and `&mut`-through-downcast guards of `evalRefRvalueV2`.
+      rw [ite_bool_false]; rotate_left; rfl
+      rw [ite_bool_false]; rotate_left; rfl
       rw [ite_shared_mut_guard]
       rw [ite_bool_false]; rotate_left; rfl
       rw [pb_layoutOfTyV2_digest]
@@ -2085,7 +2118,10 @@ private theorem digests_differ_correct (q : Query) (hValid : ValidEntryArgsV2 Ca
           Trusted.MirSemantics.getElem?, evalStatementV2, resolvePlaceDestV2,
           resolveIndexProjsV2, consResolvedProjV2, placeStaticTyV2, evalRvalueV2,
           evalRefRvalueV2, placeAddrV2]
-      -- A shared borrow passes the `&mut`-through-downcast refusal.
+      -- A non-packed, non-subslice shared borrow passes the alignment,
+      -- subslice, and `&mut`-through-downcast guards of `evalRefRvalueV2`.
+      rw [ite_bool_false]; rotate_left; rfl
+      rw [ite_bool_false]; rotate_left; rfl
       rw [ite_shared_mut_guard]
       rw [ite_bool_false]; rotate_left; rfl
       rw [pb_layoutOfTyV2_digest]

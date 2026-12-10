@@ -37,7 +37,11 @@
 use std::fmt::Write as _;
 
 use super::{
-    hypotheses::BuiltinHyp,
+    hypotheses::{
+        BuiltinHyp, FamilySkelBinOp, FamilySkelBlock, FamilySkelExpr, FamilySkelFn,
+        FamilySkelOperand, FamilySkelPlace, FamilySkelProgram, FamilySkelProj, FamilySkelStmt,
+        FamilySkelTerm, FamilySkelUnOp, FamilySkelVal,
+    },
     ir::{
         ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyConst, FamilyConstVal,
         FamilyCoreCallOp, FamilyGenArgs, FamilyOperand, FamilyPlace, FamilyPlaceElem, FamilyRvalue,
@@ -260,8 +264,8 @@ pub fn validate_lean_namespace(namespace: &str) -> Result<(), String> {
 }
 
 /// Emit the standalone Lean 4.35 theory-input module prelude importing
-/// `Trusted.MirAst`, `Trusted.MirSemantics`, `Anneal.Generics.ClaimShape`, and
-/// `Anneal.Generics.SymTy`.
+/// `Trusted.MirAst`, `Trusted.MirSemantics`, `Anneal.Generics.ClaimShape`,
+/// `Anneal.Generics.SymTy`, and `Anneal.Generics.ConstSkel`.
 ///
 /// The emitted header marks every declaration in this module as a non-trusted
 /// 0-TCB theory-side input that must never enter a trusted claim statement or
@@ -286,7 +290,8 @@ pub fn emit_lean_prelude(out: &mut String, namespace: &str) -> Result<(), String
          public import Trusted.MirAst.TargetProfile\n\
          public import Trusted.MirSemantics\n\
          public import Anneal.Generics.ClaimShape\n\
-         public import Anneal.Generics.SymTy\n\n\
+         public import Anneal.Generics.SymTy\n\
+         public import Anneal.Generics.ConstSkel\n\n\
          @[expose] public section\n\n\
          namespace {namespace}\n"
     );
@@ -444,6 +449,11 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
         conjuncts.push(format!("Trusted.MirSemantics.isSizedNoRefV2Ty {elem_expr} = true"));
     }
 
+    for elem in &body.schema.slice_split_at_elems {
+        let elem_expr = render_family_ty(elem)?;
+        conjuncts.push(format!("Trusted.MirSemantics.isSizedNoRefV2Ty {elem_expr} = true"));
+    }
+
     for rty in &body.schema.mem_replace_tys {
         let ty_expr = render_family_ty(rty)?;
         conjuncts.push(format!(
@@ -452,11 +462,77 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
         ));
     }
 
+    for zty in &body.schema.mem_zeroed_tys {
+        let ty_expr = render_family_ty(zty)?;
+        conjuncts.push(format!("Trusted.MirAst.isUnsizedTy {ty_expr} = false"));
+        conjuncts.push(format!("Trusted.MirSemantics.isSupportedV2LocalTy {ty_expr} = true"));
+        conjuncts.push(format!("Trusted.MirSemantics.isOverflowPairTy {ty_expr} = false"));
+        conjuncts.push(format!("Trusted.MirSemantics.tyHasHeapHandleV2 {ty_expr} = false"));
+        conjuncts.push(format!(
+            "(match Trusted.MirSemantics.layoutOfTyV2 {ty_expr} with \
+             | some lay => Nat.blt lay.size Trusted.MirSemantics.isizeMaxBytes \
+             | none => false) = true"
+        ));
+    }
+
+    for svty in &body.schema.size_of_val_tys {
+        let ty_expr = render_family_ty(svty)?;
+        conjuncts.push(format!(
+            "(match {ty_expr} with \
+             | Trusted.MirAst.MirTy.str => true \
+             | Trusted.MirAst.MirTy.dynTrait _ => true \
+             | Trusted.MirAst.MirTy.slice elem => \
+               (Trusted.MirSemantics.isSizedNoRefV2Ty elem || \
+                Trusted.MirSemantics.isOwnedDataTyV2 elem) && \
+               (Trusted.MirSemantics.layoutOfTyV2 elem).isSome \
+             | pt => \
+               Bool.not (Trusted.MirAst.isUnsizedTy pt) && \
+               (Trusted.MirSemantics.isSupportedV2PointeeTy pt || \
+                Trusted.MirSemantics.isOwnedDataTyV2 pt) && \
+               (Trusted.MirSemantics.layoutOfTyV2 pt).isSome) = true"
+        ));
+    }
+
+    for pty in &body.schema.pointee_layout_tys {
+        let ty_expr = render_family_ty(pty)?;
+        conjuncts.push(format!("Trusted.MirAst.isUnsizedTy {ty_expr} = false"));
+        conjuncts.push(format!("Trusted.MirSemantics.isSupportedV2PointeeTy {ty_expr} = true"));
+        conjuncts.push(format!("(Trusted.MirSemantics.layoutOfTyV2 {ty_expr}).isSome = true"));
+    }
+
+    for rpty in &body.schema.raw_ptr_pointee_tys {
+        let ty_expr = render_family_ty(rpty)?;
+        conjuncts.push(format!(
+            "(match {ty_expr} with \
+             | Trusted.MirAst.MirTy.slice elem => Trusted.MirSemantics.isSizedNoRefV2Ty elem \
+             | pt => Trusted.MirSemantics.isSupportedV2PointeeTy pt) = true"
+        ));
+    }
+
+    for srcty in &body.schema.ptr_cast_src_tys {
+        let ty_expr = render_family_ty(srcty)?;
+        conjuncts.push(format!(
+            "(match {ty_expr} with \
+             | Trusted.MirAst.MirTy.slice _ => true \
+             | pt => Bool.not (Trusted.MirAst.isUnsizedTy pt)) = true"
+        ));
+    }
+
+    for dstty in &body.schema.ptr_cast_dst_tys {
+        let ty_expr = render_family_ty(dstty)?;
+        conjuncts.push(format!("Trusted.MirAst.isUnsizedTy {ty_expr} = false"));
+    }
+
     for aty in &body.schema.address_of_base_tys {
         let ty_expr = render_family_ty(aty)?;
         conjuncts.push(format!("Trusted.MirSemantics.tyHasPtrOrRefLeafV2 {ty_expr} = false"));
         conjuncts.push(format!("Trusted.MirSemantics.tyHasHeapHandleV2 {ty_expr} = false"));
         conjuncts.push(format!("(Trusted.MirSemantics.layoutOfTyV2 {ty_expr}).isSome = true"));
+    }
+
+    for ca in &body.hypotheses.const_assertions {
+        let prog_expr = render_skel_program(&ca.program)?;
+        conjuncts.push(format!("Anneal.Generics.ConstSkel.ConstOk {} {prog_expr} []", ca.fuel));
     }
 
     for callee in &body.schema.callees {
@@ -682,6 +758,11 @@ fn render_ir_ty(ty: &Ty) -> Result<String, String> {
         Ty::Slice { elem } => format!("(Trusted.MirAst.MirTy.slice {})", render_ir_ty(elem)?),
         Ty::Str => "Trusted.MirAst.MirTy.str".to_owned(),
         Ty::FmtFormatter => "Trusted.MirAst.MirTy.fmtFormatter".to_owned(),
+        Ty::Simd {
+            elem,
+            lanes,
+            align_log2,
+        } => format!("(Trusted.MirAst.MirTy.simd {} {lanes} {align_log2})", elem.lean_expr()),
         Ty::Array { elem, len } => {
             format!("(Trusted.MirAst.MirTy.array {} {len})", render_ir_ty(elem)?)
         }
@@ -724,6 +805,7 @@ fn render_ir_ty(ty: &Ty) -> Result<String, String> {
         Ty::AdtEnum(aty) => {
             let l = aty.layout();
             let enc = match l.encoding() {
+                ir::AdtTagEncoding::Empty => "Trusted.MirAst.AdtTagEncoding.empty".to_owned(),
                 ir::AdtTagEncoding::Single => "Trusted.MirAst.AdtTagEncoding.single".to_owned(),
                 ir::AdtTagEncoding::Direct => "Trusted.MirAst.AdtTagEncoding.direct".to_owned(),
                 ir::AdtTagEncoding::Niche { untagged, first, last, start } => format!(
@@ -990,6 +1072,12 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
         FamilyCoreCallOp::MemSizeOf(ty) => {
             format!("(Trusted.MirAst.CoreCallOp.memSizeOf {})", render_family_ty(ty)?)
         }
+        FamilyCoreCallOp::MemZeroed(ty) => {
+            format!("(Trusted.MirAst.CoreCallOp.memZeroed {})", render_family_ty(ty)?)
+        }
+        FamilyCoreCallOp::MemSizeOfVal(pointee) => {
+            format!("(Trusted.MirAst.CoreCallOp.memSizeOfVal {})", render_family_ty(pointee)?)
+        }
         FamilyCoreCallOp::MemReplace(ty) => {
             format!("(Trusted.MirAst.CoreCallOp.memReplace {})", render_family_ty(ty)?)
         }
@@ -998,11 +1086,311 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
             mutability_name(*mutability)?,
             render_family_ty(pointee)?
         ),
+        FamilyCoreCallOp::PtrCast { mutability } => {
+            format!(
+                "(Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.{})",
+                mutability_name(*mutability)?
+            )
+        }
+        FamilyCoreCallOp::PtrIsNull { mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrIsNull Trusted.MirAst.Mutability.{} {})",
+            mutability_name(*mutability)?,
+            render_family_ty(pointee)?
+        ),
+        FamilyCoreCallOp::PtrIsAligned { mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrIsAligned Trusted.MirAst.Mutability.{} {})",
+            mutability_name(*mutability)?,
+            render_family_ty(pointee)?
+        ),
+        FamilyCoreCallOp::PtrReadUnaligned { mutability, ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrReadUnaligned Trusted.MirAst.Mutability.{} {})",
+            mutability_name(*mutability)?,
+            render_family_ty(ty)?
+        ),
+        FamilyCoreCallOp::PtrWriteUnaligned { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.ptrWriteUnaligned {})", render_family_ty(ty)?)
+        }
+        FamilyCoreCallOp::PtrCopyNonoverlapping { src_mutability, elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrCopyNonoverlapping Trusted.MirAst.Mutability.{} {})",
+            mutability_name(*src_mutability)?,
+            render_family_ty(elem)?
+        ),
+        FamilyCoreCallOp::PtrCopyFromNonoverlapping { elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrCopyFromNonoverlapping {})",
+            render_family_ty(elem)?
+        ),
+        FamilyCoreCallOp::NonNullNewUnchecked(pointee) => format!(
+            "(Trusted.MirAst.CoreCallOp.nonNullNewUnchecked {})",
+            render_family_ty(pointee)?
+        ),
         FamilyCoreCallOp::SliceLen => "Trusted.MirAst.CoreCallOp.sliceLen".to_owned(),
         FamilyCoreCallOp::SliceIsEmpty(elem) => {
             format!("(Trusted.MirAst.CoreCallOp.sliceIsEmpty {})", render_family_ty(elem)?)
         }
+        FamilyCoreCallOp::SliceSplitAt { mutability, elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceSplitAt Trusted.MirAst.Mutability.{} {})",
+            mutability_name(*mutability)?,
+            render_family_ty(elem)?
+        ),
     })
+}
+
+fn render_skel_int(val: FamilyConstVal) -> String {
+    match val {
+        FamilyConstVal::Signed(v) => format!("({v} : Int)"),
+        FamilyConstVal::Unsigned(u) => format!("({u} : Int)"),
+    }
+}
+
+fn render_skel_proj(proj: &FamilySkelProj) -> String {
+    match *proj {
+        FamilySkelProj::Field(idx) => format!("(Anneal.Generics.ConstSkel.SkelProj.field {idx})"),
+        FamilySkelProj::DowncastField { variant, idx } => {
+            format!("(Anneal.Generics.ConstSkel.SkelProj.downcastField {variant} {idx})")
+        }
+    }
+}
+
+fn render_skel_place(place: &FamilySkelPlace) -> String {
+    format!(
+        "({{ localId := {}, projs := {} }} : Anneal.Generics.ConstSkel.SkelPlace)",
+        place.local_id,
+        balanced_list(&place.projs, render_skel_proj)
+    )
+}
+
+fn render_skel_val(val: &FamilySkelVal) -> Result<String, String> {
+    Ok(match val {
+        FamilySkelVal::Unit => "Anneal.Generics.ConstSkel.SkelVal.unit".to_owned(),
+        FamilySkelVal::Bool(b) => {
+            format!("(Anneal.Generics.ConstSkel.SkelVal.bool {})", bool_lit(*b))
+        }
+        FamilySkelVal::IntVal { width, signed, val } => format!(
+            "(Anneal.Generics.ConstSkel.SkelVal.intVal Trusted.MirAst.IntWidth.{} {} {})",
+            int_width_name(*width)?,
+            bool_lit(*signed),
+            render_skel_int(*val)
+        ),
+        FamilySkelVal::NonZero { width, val } => format!(
+            "(Anneal.Generics.ConstSkel.SkelVal.nonZero Trusted.MirAst.IntWidth.{} {val})",
+            int_width_name(*width)?
+        ),
+        FamilySkelVal::OptionInt { width, signed, val } => {
+            let opt = match val {
+                None => "none".to_owned(),
+                Some(v) => format!("(some {})", render_skel_int(*v)),
+            };
+            format!(
+                "(Anneal.Generics.ConstSkel.SkelVal.optionInt Trusted.MirAst.IntWidth.{} {} {opt})",
+                int_width_name(*width)?,
+                bool_lit(*signed)
+            )
+        }
+    })
+}
+
+fn render_skel_operand(op: &FamilySkelOperand) -> Result<String, String> {
+    Ok(match op {
+        FamilySkelOperand::Place(place) => {
+            format!("(Anneal.Generics.ConstSkel.SkelOperand.place {})", render_skel_place(place))
+        }
+        FamilySkelOperand::ConstVal(val) => {
+            format!("(Anneal.Generics.ConstSkel.SkelOperand.constVal {})", render_skel_val(val)?)
+        }
+        FamilySkelOperand::ConstParam { slot, kind } => {
+            let c = format!("(a.consts[{slot}]?.getD (0 : Int))");
+            let skel_val = match kind {
+                ConstParamKind::Bool => format!(
+                    "(Anneal.Generics.ConstSkel.SkelVal.bool \
+                     (if {c} == (0 : Int) then false else true))"
+                ),
+                ConstParamKind::Int(ity) => format!(
+                    "(Anneal.Generics.ConstSkel.SkelVal.intVal Trusted.MirAst.IntWidth.{} {} {c})",
+                    int_width_name(ity.width)?,
+                    bool_lit(ity.signed)
+                ),
+                ConstParamKind::Char => {
+                    return Err("char const parameter is unsupported in ConstSkel emission".into());
+                }
+            };
+            format!("(Anneal.Generics.ConstSkel.SkelOperand.constVal {skel_val})")
+        }
+    })
+}
+
+fn skel_bin_op_name(op: FamilySkelBinOp) -> &'static str {
+    match op {
+        FamilySkelBinOp::Add => "add",
+        FamilySkelBinOp::Sub => "sub",
+        FamilySkelBinOp::Mul => "mul",
+        FamilySkelBinOp::Div => "div",
+        FamilySkelBinOp::Rem => "rem",
+        FamilySkelBinOp::AddWithOverflow => "addWithOverflow",
+        FamilySkelBinOp::SubWithOverflow => "subWithOverflow",
+        FamilySkelBinOp::MulWithOverflow => "mulWithOverflow",
+        FamilySkelBinOp::WrappingAdd => "wrappingAdd",
+        FamilySkelBinOp::WrappingSub => "wrappingSub",
+        FamilySkelBinOp::WrappingMul => "wrappingMul",
+        FamilySkelBinOp::CheckedAdd => "checkedAdd",
+        FamilySkelBinOp::CheckedSub => "checkedSub",
+        FamilySkelBinOp::CheckedMul => "checkedMul",
+        FamilySkelBinOp::DivCeil => "divCeil",
+        FamilySkelBinOp::NextMultipleOf => "nextMultipleOf",
+        FamilySkelBinOp::IsMultipleOf => "isMultipleOf",
+        FamilySkelBinOp::Eq => "eq",
+        FamilySkelBinOp::Ne => "ne",
+        FamilySkelBinOp::Lt => "lt",
+        FamilySkelBinOp::Le => "le",
+        FamilySkelBinOp::Gt => "gt",
+        FamilySkelBinOp::Ge => "ge",
+    }
+}
+
+fn skel_un_op_name(op: FamilySkelUnOp) -> &'static str {
+    match op {
+        FamilySkelUnOp::Not => "not",
+        FamilySkelUnOp::Neg => "neg",
+    }
+}
+
+fn render_skel_expr(expr: &FamilySkelExpr) -> Result<String, String> {
+    Ok(match expr {
+        FamilySkelExpr::Use(op) => {
+            format!("(Anneal.Generics.ConstSkel.SkelExpr.use {})", render_skel_operand(op)?)
+        }
+        FamilySkelExpr::BinOp { op, lhs, rhs } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.binOp Anneal.Generics.ConstSkel.SkelBinOp.{} {} {})",
+            skel_bin_op_name(*op),
+            render_skel_operand(lhs)?,
+            render_skel_operand(rhs)?
+        ),
+        FamilySkelExpr::UnOp { op, opnd } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.unOp Anneal.Generics.ConstSkel.SkelUnOp.{} {})",
+            skel_un_op_name(*op),
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::CastInt { width, signed, opnd } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.castInt Trusted.MirAst.IntWidth.{} {} {})",
+            int_width_name(*width)?,
+            bool_lit(*signed),
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::MkNonZero { width, opnd } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.mkNonZero Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(*width)?,
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::NonZeroGet(opnd) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.nonZeroGet {})",
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::MkOptionNone { width, signed } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.mkOptionNone Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(*width)?,
+            bool_lit(*signed)
+        ),
+        FamilySkelExpr::MkOptionSome { width, signed, opnd } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.mkOptionSome Trusted.MirAst.IntWidth.{} {} {})",
+            int_width_name(*width)?,
+            bool_lit(*signed),
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::OptionIsSome(opnd) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.optionIsSome {})",
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::OptionIsNone(opnd) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.optionIsNone {})",
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::OptionUnwrap(opnd) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.optionUnwrap {})",
+            render_skel_operand(opnd)?
+        ),
+        FamilySkelExpr::MkStruct(fields) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.mkStruct {})",
+            try_balanced_list(fields, render_skel_operand)?
+        ),
+        FamilySkelExpr::MkEnum { variant, fields } => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.mkEnum {variant} {})",
+            try_balanced_list(fields, render_skel_operand)?
+        ),
+        FamilySkelExpr::Discriminant(place) => format!(
+            "(Anneal.Generics.ConstSkel.SkelExpr.discriminant {})",
+            render_skel_place(place)
+        ),
+        FamilySkelExpr::SizeOf(ty) => {
+            format!("(Anneal.Generics.ConstSkel.SkelExpr.sizeOf {})", render_family_ty(ty)?)
+        }
+        FamilySkelExpr::AlignOf(ty) => {
+            format!("(Anneal.Generics.ConstSkel.SkelExpr.alignOf {})", render_family_ty(ty)?)
+        }
+    })
+}
+
+fn render_skel_stmt(stmt: &FamilySkelStmt) -> Result<String, String> {
+    Ok(match stmt {
+        FamilySkelStmt::Assign { dst_local, expr } => format!(
+            "(Anneal.Generics.ConstSkel.SkelStmt.assign {dst_local} {})",
+            render_skel_expr(expr)?
+        ),
+        FamilySkelStmt::Nop => "Anneal.Generics.ConstSkel.SkelStmt.nop".to_owned(),
+    })
+}
+
+fn render_skel_term(term: &FamilySkelTerm) -> Result<String, String> {
+    Ok(match term {
+        FamilySkelTerm::Goto(tgt) => {
+            format!("(Anneal.Generics.ConstSkel.SkelTerm.goto {tgt})")
+        }
+        FamilySkelTerm::SwitchInt { discr, branches, otherwise } => {
+            let br_str =
+                balanced_list(branches, |(v, tgt)| format!("({}, {tgt})", render_skel_int(*v)));
+            format!(
+                "(Anneal.Generics.ConstSkel.SkelTerm.switchInt {} {br_str} {otherwise})",
+                render_skel_operand(discr)?
+            )
+        }
+        FamilySkelTerm::Assert { cond, expected, target } => format!(
+            "(Anneal.Generics.ConstSkel.SkelTerm.assert {} {} {target})",
+            render_skel_operand(cond)?,
+            bool_lit(*expected)
+        ),
+        FamilySkelTerm::Call { fn_idx, args, dst_local, target } => format!(
+            "(Anneal.Generics.ConstSkel.SkelTerm.call {fn_idx} {} {dst_local} {target})",
+            try_balanced_list(args, render_skel_operand)?
+        ),
+        FamilySkelTerm::Return => "Anneal.Generics.ConstSkel.SkelTerm.return_".to_owned(),
+        FamilySkelTerm::PanicFail => "Anneal.Generics.ConstSkel.SkelTerm.panicFail".to_owned(),
+    })
+}
+
+fn render_skel_block(blk: &FamilySkelBlock) -> Result<String, String> {
+    Ok(format!(
+        "({{ stmts := {}, term := {} }} : Anneal.Generics.ConstSkel.SkelBlock)",
+        try_balanced_list(&blk.stmts, render_skel_stmt)?,
+        render_skel_term(&blk.term)?
+    ))
+}
+
+fn render_skel_fn(f: &FamilySkelFn) -> Result<String, String> {
+    Ok(format!(
+        "({{ argCount := {}, localCount := {}, blocks := {} }} : \
+         Anneal.Generics.ConstSkel.SkelFn)",
+        f.arg_count,
+        f.local_count,
+        try_balanced_list(&f.blocks, render_skel_block)?
+    ))
+}
+
+fn render_skel_program(prog: &FamilySkelProgram) -> Result<String, String> {
+    Ok(format!(
+        "({{ ptrBits := {}, fns := {}, entryFn := {} }} : \
+         Anneal.Generics.ConstSkel.SkelProgram)",
+        prog.ptr_bits,
+        try_balanced_list(&prog.fns, render_skel_fn)?,
+        prog.entry_fn
+    ))
 }
 
 fn render_terminator(term: &FamilyTerminator) -> Result<String, String> {
@@ -1136,6 +1524,7 @@ fn cast_kind_name(kind: CastKind) -> Result<&'static str, String> {
         CastKind::IntToInt => "intToInt",
         CastKind::PtrToPtr => "ptrToPtr",
         CastKind::IntToPtr => "intToPtr",
+        CastKind::PtrToInt => "ptrToInt",
         CastKind::Unsize => "unsize",
         CastKind::BoxAsRawPtr => "unsupported",
         CastKind::BoxAsRef => "boxAsRef",
@@ -1392,7 +1781,14 @@ mod tests {
                 dropped_tys: Vec::new(),
                 size_of_tys: Vec::new(),
                 slice_is_empty_elems: Vec::new(),
+                slice_split_at_elems: Vec::new(),
                 mem_replace_tys: Vec::new(),
+                mem_zeroed_tys: Vec::new(),
+                size_of_val_tys: Vec::new(),
+                pointee_layout_tys: Vec::new(),
+                raw_ptr_pointee_tys: Vec::new(),
+                ptr_cast_src_tys: Vec::new(),
+                ptr_cast_dst_tys: Vec::new(),
                 address_of_base_tys: Vec::new(),
             },
             arg_count: 0,
@@ -1437,7 +1833,14 @@ mod tests {
                 dropped_tys: Vec::new(),
                 size_of_tys: Vec::new(),
                 slice_is_empty_elems: Vec::new(),
+                slice_split_at_elems: Vec::new(),
                 mem_replace_tys: Vec::new(),
+                mem_zeroed_tys: Vec::new(),
+                size_of_val_tys: Vec::new(),
+                pointee_layout_tys: Vec::new(),
+                raw_ptr_pointee_tys: Vec::new(),
+                ptr_cast_src_tys: Vec::new(),
+                ptr_cast_dst_tys: Vec::new(),
                 address_of_base_tys: Vec::new(),
             },
             arg_count: 1,
@@ -1514,5 +1917,166 @@ mod tests {
         emit_lean_gen_args(&mut ga_wrap, "sample_u32", &gen_args);
         assert_eq!(ga_try, ga_wrap);
         assert!(ga_try.contains("Trusted.MirAst.MirTy.float Trusted.MirAst.FloatWidth.f64"));
+    }
+
+    #[test]
+    fn emit_widened_core_call_ops_and_const_skel_assertion() {
+        use std::collections::BTreeMap;
+
+        use super::super::{
+            hypotheses::{
+                ConstAssertionHyp, FamilySkelBinOp, FamilySkelBlock, FamilySkelExpr, FamilySkelFn,
+                FamilySkelOperand, FamilySkelPlace, FamilySkelProgram, FamilySkelStmt,
+                FamilySkelTerm, FamilySkelVal, HypSpec,
+            },
+            ir::{FamilySchema, TyParamSlot},
+        };
+
+        let ops = [
+            FamilyCoreCallOp::PtrCast { mutability: Mutability::Shared },
+            FamilyCoreCallOp::PtrIsNull {
+                mutability: Mutability::Mut,
+                pointee: FamilyTy::Param(0),
+            },
+            FamilyCoreCallOp::PtrIsAligned {
+                mutability: Mutability::Shared,
+                pointee: FamilyTy::Param(0),
+            },
+            FamilyCoreCallOp::PtrReadUnaligned {
+                mutability: Mutability::Shared,
+                ty: FamilyTy::Param(0),
+            },
+            FamilyCoreCallOp::PtrWriteUnaligned { ty: FamilyTy::Param(0) },
+            FamilyCoreCallOp::PtrCopyNonoverlapping {
+                src_mutability: Mutability::Shared,
+                elem: FamilyTy::Param(0),
+            },
+            FamilyCoreCallOp::PtrCopyFromNonoverlapping { elem: FamilyTy::Param(0) },
+            FamilyCoreCallOp::MemZeroed(FamilyTy::Param(0)),
+            FamilyCoreCallOp::MemSizeOfVal(FamilyTy::Param(0)),
+            FamilyCoreCallOp::NonNullNewUnchecked(FamilyTy::Param(0)),
+            FamilyCoreCallOp::SliceSplitAt {
+                mutability: Mutability::Mut,
+                elem: FamilyTy::Param(0),
+            },
+        ];
+        let rendered: Vec<String> =
+            ops.iter().map(|op| render_core_call_op(op).expect("render core op")).collect();
+        for expected in [
+            "Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.shared",
+            "Trusted.MirAst.CoreCallOp.ptrIsNull Trusted.MirAst.Mutability.mut",
+            "Trusted.MirAst.CoreCallOp.ptrIsAligned Trusted.MirAst.Mutability.shared",
+            "Trusted.MirAst.CoreCallOp.ptrReadUnaligned Trusted.MirAst.Mutability.shared",
+            "Trusted.MirAst.CoreCallOp.ptrWriteUnaligned",
+            "Trusted.MirAst.CoreCallOp.ptrCopyNonoverlapping Trusted.MirAst.Mutability.shared",
+            "Trusted.MirAst.CoreCallOp.ptrCopyFromNonoverlapping",
+            "Trusted.MirAst.CoreCallOp.memZeroed",
+            "Trusted.MirAst.CoreCallOp.memSizeOfVal",
+            "Trusted.MirAst.CoreCallOp.nonNullNewUnchecked",
+            "Trusted.MirAst.CoreCallOp.sliceSplitAt Trusted.MirAst.Mutability.mut",
+        ] {
+            assert!(
+                rendered.iter().any(|s| s.contains(expected)),
+                "missing `{expected}` in {rendered:?}"
+            );
+        }
+
+        let body = FamilyBody {
+            schema: FamilySchema {
+                def_path: "const_assert_sample".to_owned(),
+                declared_env: BTreeMap::new(),
+                tys: vec![TyParamSlot { slot: 0, rust_index: 0, name: "T".to_owned() }],
+                consts: Vec::new(),
+                layouts: Vec::new(),
+                callees: Vec::new(),
+                dropped_tys: Vec::new(),
+                size_of_tys: vec![FamilyTy::Param(0)],
+                slice_is_empty_elems: Vec::new(),
+                slice_split_at_elems: Vec::new(),
+                mem_replace_tys: Vec::new(),
+                mem_zeroed_tys: Vec::new(),
+                size_of_val_tys: Vec::new(),
+                pointee_layout_tys: Vec::new(),
+                raw_ptr_pointee_tys: Vec::new(),
+                ptr_cast_src_tys: Vec::new(),
+                ptr_cast_dst_tys: Vec::new(),
+                address_of_base_tys: Vec::new(),
+            },
+            arg_count: 0,
+            is_unsafe: false,
+            abi: AbiKind::Rust,
+            local_tys: vec![FamilyTy::Concrete(Ty::Unit)],
+            blocks: vec![FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret }],
+            hypotheses: HypSpec {
+                const_assertions: vec![ConstAssertionHyp {
+                    def_path: "const_assert_sample::{constant#0}".to_owned(),
+                    fuel: 16,
+                    program: FamilySkelProgram {
+                        ptr_bits: 64,
+                        fns: vec![FamilySkelFn {
+                            arg_count: 0,
+                            local_count: 3,
+                            blocks: vec![
+                                FamilySkelBlock {
+                                    stmts: vec![
+                                        FamilySkelStmt::Assign {
+                                            dst_local: 1,
+                                            expr: FamilySkelExpr::SizeOf(FamilyTy::Param(0)),
+                                        },
+                                        FamilySkelStmt::Assign {
+                                            dst_local: 2,
+                                            expr: FamilySkelExpr::BinOp {
+                                                op: FamilySkelBinOp::Gt,
+                                                lhs: FamilySkelOperand::Place(FamilySkelPlace {
+                                                    local_id: 1,
+                                                    projs: Vec::new(),
+                                                }),
+                                                rhs: FamilySkelOperand::ConstVal(
+                                                    FamilySkelVal::IntVal {
+                                                        width: IntWidth::Isize,
+                                                        signed: false,
+                                                        val: FamilyConstVal::Unsigned(0),
+                                                    },
+                                                ),
+                                            },
+                                        },
+                                    ],
+                                    term: FamilySkelTerm::SwitchInt {
+                                        discr: FamilySkelOperand::Place(FamilySkelPlace {
+                                            local_id: 2,
+                                            projs: Vec::new(),
+                                        }),
+                                        branches: vec![(FamilyConstVal::Unsigned(0), 2)],
+                                        otherwise: 1,
+                                    },
+                                },
+                                FamilySkelBlock {
+                                    stmts: vec![FamilySkelStmt::Assign {
+                                        dst_local: 0,
+                                        expr: FamilySkelExpr::Use(FamilySkelOperand::ConstVal(
+                                            FamilySkelVal::Unit,
+                                        )),
+                                    }],
+                                    term: FamilySkelTerm::Return,
+                                },
+                                FamilySkelBlock {
+                                    stmts: Vec::new(),
+                                    term: FamilySkelTerm::PanicFail,
+                                },
+                            ],
+                        }],
+                        entry_fn: 0,
+                    },
+                }],
+                ..HypSpec::default()
+            },
+        };
+
+        let mut out = String::new();
+        emit_lean_prelude(&mut out, "TestConstSkelEmit").expect("prelude");
+        try_emit_lean_family(&mut out, "const_assert_sample", &body).expect("emit");
+        assert!(out.contains("public import Anneal.Generics.ConstSkel"));
+        assert!(out.contains("Anneal.Generics.ConstSkel.ConstOk 16"));
+        assert!(out.contains("Anneal.Generics.ConstSkel.SkelExpr.sizeOf"));
     }
 }

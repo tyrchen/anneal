@@ -104,10 +104,29 @@ pub(in crate::capture) fn const_ty_is_pure_value<'tcx>(
             }
             extract::ty(tcx, ty).map(|_| ())
         }
+        ty::Adt(adt, _)
+            if adt.is_struct()
+                && adt.repr().simd()
+                && !adt.repr().scalable()
+                && (adt.did().is_local() || extract::core_def_path(tcx, adt.did()).is_some()) =>
+        {
+            if let Some(local_def) = adt.did().as_local() {
+                check_non_callable_attrs(tcx, local_def, ExtraAttr::Repr, context)?;
+            }
+            match extract::ty(tcx, ty)? {
+                ir::Ty::Simd { .. } => Ok(()),
+                _ => Err(format!("{context}: unsupported SIMD constant type {ty:?}")),
+            }
+        }
         ty::Adt(adt, args)
             if adt.is_struct()
                 && ((adt.did().is_local() && args.is_empty())
-                    || (args.len() == 1 && extract::is_core_range(tcx, adt.did()))) =>
+                    || (args.len() == 1 && extract::is_core_range(tcx, adt.did()))
+                    || (args.is_empty()
+                        && matches!(
+                            extract::core_range(tcx, adt.did()),
+                            Some(extract::CoreRange::Full)
+                        ))) =>
         {
             if adt.has_dtor(tcx) {
                 return Err(format!("{context}: Drop struct constant type {ty:?} is unsupported"));
@@ -118,7 +137,7 @@ pub(in crate::capture) fn const_ty_is_pure_value<'tcx>(
                 ));
             }
             let repr = adt.repr();
-            if repr.simd() || repr.scalable() || repr.packed() {
+            if repr.simd() || repr.scalable() {
                 return Err(format!("{context}: unmodeled repr on struct constant type {ty:?}"));
             }
             // Reject any `#[rustc_*]` or unmodeled attribute on crate-local

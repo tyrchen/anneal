@@ -802,7 +802,7 @@ theorem promote_tag {bodyLocals : List MirTy} {locals locals' : List LocalSlot}
     (hx : x = 0 ∨ x = 1) :
     promoteLocalToMemory bodyLocals locals mem lid =
       .ok (tagTy, ⟨mem.nextAllocId, 0⟩, locals',
-        ⟨mem.nextAllocId + 1, mem.allocations ++ [tagAlloc mem.nextAllocId x]⟩) := by
+        ⟨mem.nextAllocId + 1, mem.allocations ++ [tagAlloc mem.nextAllocId x], mem.exposedAllocs⟩) := by
   have hFresh : ∀ a, a ∈ mem.allocations → a.allocId ≠ mem.nextAllocId :=
     fun a ha => Nat.ne_of_lt (hLt a ha)
   let u : Allocation :=
@@ -835,7 +835,7 @@ theorem promote_tag {bodyLocals : List MirTy} {locals locals' : List LocalSlot}
 
 theorem refValid_tagAlloc {n : Nat} {allocs : List Allocation} {id x : Nat}
     (hFind : findAllocation id allocs = some (tagAlloc id x)) (hx : x = 0 ∨ x = 1) :
-    refValidInMem ⟨n, allocs⟩ .shared tagTy (.ptr ⟨some id, UInt64.ofNat 0, .isize⟩) =
+    refValidInMem ⟨n, allocs, []⟩ .shared tagTy (.ptr ⟨some id, UInt64.ofNat 0, .isize⟩) =
       .ok () := by
   unfold refValidInMem
   rw [layoutOfTyV2_tag]
@@ -845,7 +845,7 @@ theorem refValid_tagAlloc {n : Nat} {allocs : List Allocation} {id x : Nat}
 
 theorem load_tagAlloc {n : Nat} {allocs : List Allocation} {id x : Nat}
     (hFind : findAllocation id allocs = some (tagAlloc id x)) (hx : x = 0 ∨ x = 1) :
-    loadIndirectV2 ⟨n, allocs⟩ tagTy ⟨id, (UInt64.ofNat 0).toNat⟩ =
+    loadIndirectV2 ⟨n, allocs, []⟩ tagTy ⟨id, (UInt64.ofNat 0).toNat⟩ =
       .ok (some (.enumVal tagE x)) := by
   unfold loadIndirectV2
   rw [layoutOfTyV2_tag]
@@ -922,6 +922,7 @@ theorem tag_ne_correct (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q
         evalRvalueV2, evalRefRvalueV2, refValidInMemWithVTables, neBody, Captured.Shard_001.body_0,
         Trusted.MirSemantics.getElem?]
       rw [promote_tag (by rfl) (by rfl) (by rfl) hLt0 hx]
+      rw [show (entryMemoryWithCaller q.callerMem).exposedAllocs = [] from rfl]
       repeat (first | (rw [ite_bool_false]; rotate_left; first | rfl | decide) | dsimp only)
       rw [refValid_tagAlloc hFind1 hx]
       repeat (first | (rw [ite_bool_false]; rotate_left; first | rfl | decide) | dsimp only)
@@ -936,7 +937,7 @@ theorem tag_ne_correct (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q
         Trusted.MirSemantics.getElem?]
       rw [promote_tag (mem := ⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1,
         (entryMemoryWithCaller q.callerMem).allocations ++
-          [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]⟩)
+          [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x], []⟩)
         (by rfl) (by rfl) (by rfl) hLt1 hy]
       repeat (first | (rw [ite_bool_false]; rotate_left; first | rfl | decide) | dsimp only)
       rw [refValid_tagAlloc hFind2 hy]
@@ -945,34 +946,34 @@ theorem tag_ne_correct (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q
     -- bb0 terminator: callNe 1 [move _3, move _4] -> _0, bb1
     have hRA : refValidInMem (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState) .shared tagTy (.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal)) = .ok () :=
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState) .shared tagTy (.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal)) = .ok () :=
       refValid_tagAlloc hFind1' hx
     have hRB : refValidInMem (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState) .shared tagTy (.ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal)) = .ok () :=
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState) .shared tagTy (.ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal)) = .ok () :=
       refValid_tagAlloc hFind2 hy
     have hEvalArgs : evalArgOperandsV2 neBody.locals [N, .indirect ⟨(entryMemoryWithCaller q.callerMem).nextAllocId, 0⟩, .indirect ⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1, 0⟩,
           im (.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal)), im (.ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal))] (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState)
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState)
         [.move ⟨3, []⟩, .move ⟨4, []⟩] =
         .ok ([(refTagTy, .ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal)), (refTagTy, .ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal))],
           [N, .indirect ⟨(entryMemoryWithCaller q.callerMem).nextAllocId, 0⟩, .indirect ⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1, 0⟩,
             liveUninitSlot refTagTy, liveUninitSlot refTagTy], (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState)) := by
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState)) := by
       dsimp only [evalArgOperandsV2, evalOperandToSlotV2]
       rw [readPlaceV2_move_local (by rfl) (by rfl) (by decide) (by rfl)]
       dsimp only [evalArgOperandsV2, evalOperandToSlotV2]
       rw [readPlaceV2_move_local (by rfl) (by rfl) (by decide) (by rfl)]
     have hRefsC : refsValidInMemList (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState)
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState)
         (List.take eqBody.argumentCount (List.drop 1 eqBody.locals))
         [.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal), .ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal)] = true := by
       change refsValidInMemList (⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
         ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ : MemoryState) [refTagTy, refTagTy] [.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal), .ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal)] = true
+          [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ : MemoryState) [refTagTy, refTagTy] [.ptr (⟨some (entryMemoryWithCaller q.callerMem).nextAllocId, UInt64.ofNat 0, .isize⟩ : PtrVal), .ptr (⟨some ((entryMemoryWithCaller q.callerMem).nextAllocId + 1), UInt64.ofNat 0, .isize⟩ : PtrVal)] = true
       dsimp only [refsValidInMemList, refsValidInMem]
       rw [hRA, hRB]
       rfl
@@ -1001,7 +1002,7 @@ theorem tag_ne_correct (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q
     · have hX : extractCallerMemory q.callerMem
           ⟨(entryMemoryWithCaller q.callerMem).nextAllocId + 1 + 1,
             ((entryMemoryWithCaller q.callerMem).allocations ++ [tagAlloc (entryMemoryWithCaller q.callerMem).nextAllocId x]) ++
-              [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y]⟩ = q.callerMem := by
+              [tagAlloc ((entryMemoryWithCaller q.callerMem).nextAllocId + 1) y], []⟩ = q.callerMem := by
         rw [List.append_assoc]
         exact extractCallerMemory_append _ hCM
       rw [hX]

@@ -1,0 +1,68 @@
+{#-
+Copyright 2026 The Fuchsia Authors
+
+Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+<LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+This file may not be copied, modified, or distributed except according to
+those terms.
+-#}
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="{{ lang }}">
+  {%- set feed_title = config.title -%}
+  {%- if section is defined and section.title -%}
+    {%- set feed_title = config.title ~ " " ~ section.title -%}
+  {%- endif -%}
+  {%- set feed_subtitle = config.description -%}
+  {%- if section is defined and section.description -%}
+    {%- set feed_subtitle = section.description -%}
+  {%- endif -%}
+  {%- set alt_url = config.base_url ~ "/" -%}
+  {%- if section is defined and section.permalink -%}
+    {%- set alt_url = section.permalink -%}
+  {%- endif %}
+  <title>{{ feed_title }}</title>
+  {%- if feed_subtitle %}
+  <subtitle>{{ feed_subtitle }}</subtitle>
+  {%- endif %}
+  <link rel="self" type="application/atom+xml" href="{{ feed_url | escape_xml | safe }}"/>
+  <link rel="alternate" type="text/html" href="{{ alt_url | escape_xml | safe }}"/>
+  <generator uri="https://www.getzola.org/">Zola</generator>
+  {%- if last_updated %}
+  <updated>{{ last_updated | date(format="%Y-%m-%dT%H:%M:%SZ") }}</updated>
+  {%- else %}
+  <updated>2026-12-10T00:00:00Z</updated>
+  {%- endif %}
+  <id>{{ feed_url | escape_xml | safe }}</id>
+  <author>
+    <name>The Anneal Authors</name>
+  </author>
+  {%- for page in pages %}
+  <entry xml:lang="{{ page.lang }}">
+    <title>{{ page.title }}</title>
+    <published>{{ page.date | date(format="%Y-%m-%dT%H:%M:%SZ") }}</published>
+    {%- if page.updated %}
+    <updated>{{ page.updated | date(format="%Y-%m-%dT%H:%M:%SZ") }}</updated>
+    {%- else %}
+    <updated>{{ page.date | date(format="%Y-%m-%dT%H:%M:%SZ") }}</updated>
+    {%- endif %}
+    {%- if page.authors | length > 0 %}
+    {%- for author in page.authors %}
+    <author>
+      <name>{{ author }}</name>
+    </author>
+    {%- endfor %}
+    {%- elif page.extra.author is defined %}
+    <author>
+      <name>{{ page.extra.author }}</name>
+    </author>
+    {%- endif %}
+    <link rel="alternate" type="text/html" href="{{ page.permalink | escape_xml | safe }}"/>
+    <id>{{ page.permalink | escape_xml | safe }}</id>
+    {%- if page.description %}
+    <summary type="text">{{ page.description }}</summary>
+    {%- endif %}
+    <content type="html">{{ page.content }}</content>
+  </entry>
+  {%- endfor %}
+</feed>

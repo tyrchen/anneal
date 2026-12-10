@@ -100,7 +100,7 @@ fn preserves_non_utf8_repository_and_lean_path_arguments() {
         "trusted/audit/TrustedBoundary.lean",
     ]
     .into_iter()
-    .chain(anneal_lean_host::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
+    .chain(cargo_anneal::bundle::TRUSTED_BOUNDARY_SUBMODULES.iter().copied())
     {
         let target = non_utf8.join(relative);
         fs::create_dir_all(target.parent().unwrap()).unwrap();

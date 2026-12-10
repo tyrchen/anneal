@@ -1767,7 +1767,7 @@ class VerifyZerocopyTests(unittest.TestCase):
         # emits (Rust `\<newline>` continuations elide the indentation).
         schema_rs = (
             Path(__file__).resolve().parents[1]
-            / "trusted/anneal-lean-host/src/core/inspect/schema.rs"
+            / "trusted/cargo-anneal/src/core/inspect/schema.rs"
         ).read_text(encoding="utf-8")
         match = re.search(
             r'pub const DECOUPLED_CORRESPONDENCE_PROVENANCE_REASON: &str = '

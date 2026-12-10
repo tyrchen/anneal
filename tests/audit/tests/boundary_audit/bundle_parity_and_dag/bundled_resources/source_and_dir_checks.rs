@@ -40,12 +40,12 @@ pub(super) fn check_bundle_sources_and_legacy(
     fs::remove_file(&legacy_theory_dest).unwrap();
     verify_bundled_resources(root).unwrap();
 
-    // 2. Missing or symlinked `trusted/anneal-lean-host/build.rs` -> policy
+    // 2. Missing or symlinked `trusted/cargo-anneal/build.rs` -> policy
     // error.
-    let build_rs = root.join("trusted/anneal-lean-host/build.rs");
+    let build_rs = root.join("trusted/cargo-anneal/build.rs");
     let outside_build_rs = tmp_dir.join("outside-build.rs");
     fs::rename(&build_rs, &outside_build_rs).unwrap();
-    expect_policy("missing canonical bundle source: trusted/anneal-lean-host/build.rs");
+    expect_policy("missing canonical bundle source: trusted/cargo-anneal/build.rs");
     symlink(&outside_build_rs, &build_rs).unwrap();
     expect_policy("bundle source must be a regular file");
     fs::remove_file(&build_rs).unwrap();
@@ -54,18 +54,18 @@ pub(super) fn check_bundle_sources_and_legacy(
 
     // 3. Missing or symlinked `src/trusted_bundle.rs` or `src/theory_bundle.rs`
     // -> policy error.
-    let trusted_bundle_rs = root.join("trusted/anneal-lean-host/src/trusted_bundle.rs");
+    let trusted_bundle_rs = root.join("trusted/cargo-anneal/src/trusted_bundle.rs");
     let outside_tb_rs = tmp_dir.join("outside-trusted_bundle.rs");
     fs::rename(&trusted_bundle_rs, &outside_tb_rs).unwrap();
-    expect_policy("missing canonical bundle source: trusted/anneal-lean-host/src/trusted_bundle.rs");
+    expect_policy("missing canonical bundle source: trusted/cargo-anneal/src/trusted_bundle.rs");
     symlink(&outside_tb_rs, &trusted_bundle_rs).unwrap();
     expect_policy("bundle source must be a regular file");
     fs::remove_file(&trusted_bundle_rs).unwrap();
     fs::rename(&outside_tb_rs, &trusted_bundle_rs).unwrap();
-    let theory_bundle_rs = root.join("trusted/anneal-lean-host/src/theory_bundle.rs");
+    let theory_bundle_rs = root.join("trusted/cargo-anneal/src/theory_bundle.rs");
     let outside_thb_rs = tmp_dir.join("outside-theory_bundle.rs");
     fs::rename(&theory_bundle_rs, &outside_thb_rs).unwrap();
-    expect_policy("missing canonical bundle source: trusted/anneal-lean-host/src/theory_bundle.rs");
+    expect_policy("missing canonical bundle source: trusted/cargo-anneal/src/theory_bundle.rs");
     symlink(&outside_thb_rs, &theory_bundle_rs).unwrap();
     expect_policy("bundle source must be a regular file");
     fs::remove_file(&theory_bundle_rs).unwrap();
@@ -138,9 +138,9 @@ fn rejects_directory_sources_file_parents_and_bundled_content_drift() {
 
     // 1. Canonical bundle source replaced by a directory -> policy exit 1.
     for (idx, rel) in [
-        "trusted/anneal-lean-host/build.rs",
-        "trusted/anneal-lean-host/src/trusted_bundle.rs",
-        "trusted/anneal-lean-host/src/theory_bundle.rs",
+        "trusted/cargo-anneal/build.rs",
+        "trusted/cargo-anneal/src/trusted_bundle.rs",
+        "trusted/cargo-anneal/src/theory_bundle.rs",
         "theory/Anneal/MirWp.lean",
     ]
     .into_iter()
@@ -157,7 +157,7 @@ fn rejects_directory_sources_file_parents_and_bundled_content_drift() {
     }
 
     // 2. Parent directories replaced by regular files or removed -> exit 1.
-    for (idx, rel) in ["trusted/anneal-lean-host", "trusted/anneal-lean-host/src", "theory/Anneal"]
+    for (idx, rel) in ["trusted/cargo-anneal", "trusted/cargo-anneal/src", "theory/Anneal"]
         .into_iter()
         .enumerate()
     {
@@ -182,7 +182,7 @@ fn rejects_directory_sources_file_parents_and_bundled_content_drift() {
         expect_policy(needle);
         fs::remove_dir(&p).unwrap();
     }
-    let packaged = root.join("trusted/anneal-lean-host/packaged");
+    let packaged = root.join("trusted/cargo-anneal/packaged");
     fs::write(&packaged, b"not-allowed").unwrap();
     expect_policy("transient packaged/ staging directory must not be checked in");
     fs::remove_file(&packaged).unwrap();
@@ -194,7 +194,7 @@ fn rejects_directory_sources_file_parents_and_bundled_content_drift() {
     let orig_trusted = trusted_bytes.clone();
     trusted_bytes.push(b'\n');
     fs::write(&trusted_lean, &trusted_bytes).unwrap();
-    expect_policy("embedded anneal-lean-host BUNDLE entry trusted/lean/Trusted.lean differs");
+    expect_policy("embedded cargo-anneal BUNDLE entry trusted/lean/Trusted.lean differs");
     fs::write(&trusted_lean, &orig_trusted).unwrap();
 
     let mir_wp = root.join("theory/Anneal/MirWp.lean");
@@ -202,7 +202,7 @@ fn rejects_directory_sources_file_parents_and_bundled_content_drift() {
     let mut drifted_wp = orig_mir_wp.clone();
     drifted_wp.push(b'\n');
     fs::write(&mir_wp, &drifted_wp).unwrap();
-    expect_policy("embedded anneal-lean-host EMBEDDED_THEORY_BUNDLE_JSON differs");
+    expect_policy("embedded cargo-anneal EMBEDDED_THEORY_BUNDLE_JSON differs");
     fs::write(&mir_wp, &orig_mir_wp).unwrap();
     verify_bundled_resources(&root).unwrap();
 }

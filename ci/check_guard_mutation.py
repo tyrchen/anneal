@@ -5681,7 +5681,6 @@ DIFF_CONE_EXTRACT_CORE_PREFIXES: tuple[str, ...] = (
     "trusted/rustc-capture/src/capture/",
 )
 DIFF_CONE_KNOWN_NON_GUARD_TRUSTED_PREFIXES: tuple[str, ...] = (
-    "trusted/anneal-lean-host/",
     "trusted/anneal-tcb-verify/",
     "trusted/audit/src/",
     "trusted/cargo-anneal/",

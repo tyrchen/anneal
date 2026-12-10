@@ -12,7 +12,7 @@
 use super::*;
 
 /// Exercises `MAX_NAME_DEPTH` (512 components) and `MAX_NAME_BYTES` (16 KiB)
-/// through the `anneal_lean_host::Checker::run_target` NDJSON target-audit
+/// through the `cargo_anneal::Checker::run_target` NDJSON target-audit
 /// boundary, confirming that exports at either limit succeed while exports
 /// exceeding either limit fail closed with policy exit code `1` and the target
 /// diagnostic before any external kernel runs.
@@ -20,7 +20,7 @@ use super::*;
 #[test]
 fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary() {
     use anneal_testkit::SyntheticNdjsonSysroot;
-    use anneal_lean_host::ndjson_comparator::{
+    use cargo_anneal::ndjson_comparator::{
         MAX_NAME_BYTES, MAX_NAME_DEPTH, PINNED_INIT_PRIMITIVES, PINNED_SYSTEM_PLATFORM_DECLS,
         STANDARD_PERMITTED_AXIOMS,
     };
@@ -38,15 +38,15 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
     fs::create_dir_all(target_dir.join("Trusted")).unwrap();
     let mut modules = Vec::new();
     for (rel, role) in [
-        ("Trusted/MirSemantics.lean", anneal_lean_host::TargetRole::Model),
-        ("Captured.lean", anneal_lean_host::TargetRole::Capture),
-        ("Spec.lean", anneal_lean_host::TargetRole::Specification),
-        ("Expected.lean", anneal_lean_host::TargetRole::Expected),
-        ("Proof.lean", anneal_lean_host::TargetRole::Proof),
+        ("Trusted/MirSemantics.lean", cargo_anneal::TargetRole::Model),
+        ("Captured.lean", cargo_anneal::TargetRole::Capture),
+        ("Spec.lean", cargo_anneal::TargetRole::Specification),
+        ("Expected.lean", cargo_anneal::TargetRole::Expected),
+        ("Proof.lean", cargo_anneal::TargetRole::Proof),
     ] {
         let p = target_dir.join(rel);
         fs::write(&p, b"prelude\n").unwrap();
-        modules.push(anneal_lean_host::TargetModule {
+        modules.push(cargo_anneal::TargetModule {
             module: rel.trim_end_matches(".lean").replace('/', "."),
             source: p,
             expected_sha256: sha256_bytes(b"prelude\n"),
@@ -54,7 +54,7 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
         });
     }
     let z = "0".repeat(64);
-    let request = anneal_lean_host::TargetAuditRequest {
+    let request = cargo_anneal::TargetAuditRequest {
         modules,
         theorem_module: "Proof".into(),
         theorem_name: "Proof.verify".into(),
@@ -64,7 +64,7 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
         subject_declaration: "Captured.program".into(),
         specification_declaration: "Spec.specs".into(),
         allow_sorry_in_proof: false,
-        bindings: anneal_lean_host::TargetBindings {
+        bindings: cargo_anneal::TargetBindings {
             request_sha256: z.clone(),
             capture_sha256: z.clone(),
             model_manifest_sha256: z.clone(),
@@ -74,9 +74,9 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
 
     let run_case = |depth: usize, seg: &str| {
         harness.set_name_chain(depth, seg).unwrap();
-        let mut checker = anneal_lean_host::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
+        let mut checker = cargo_anneal::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
         checker.set_allow_unpinned_lean(true);
-        checker.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+        checker.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
         checker.run_target(&request)
     };
 
@@ -103,9 +103,9 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
 #[cfg(unix)]
 fn build_name_limit_fixture(
     base_dir: &Path,
-) -> (anneal_testkit::SyntheticNdjsonSysroot, anneal_lean_host::TargetAuditRequest) {
+) -> (anneal_testkit::SyntheticNdjsonSysroot, cargo_anneal::TargetAuditRequest) {
     use anneal_testkit::SyntheticNdjsonSysroot;
-    use anneal_lean_host::ndjson_comparator::{
+    use cargo_anneal::ndjson_comparator::{
         PINNED_INIT_PRIMITIVES, PINNED_SYSTEM_PLATFORM_DECLS, STANDARD_PERMITTED_AXIOMS,
     };
 
@@ -120,15 +120,15 @@ fn build_name_limit_fixture(
     fs::create_dir_all(target_dir.join("Trusted")).unwrap();
     let mut modules = Vec::new();
     for (rel, role) in [
-        ("Trusted/MirSemantics.lean", anneal_lean_host::TargetRole::Model),
-        ("Captured.lean", anneal_lean_host::TargetRole::Capture),
-        ("Spec.lean", anneal_lean_host::TargetRole::Specification),
-        ("Expected.lean", anneal_lean_host::TargetRole::Expected),
-        ("Proof.lean", anneal_lean_host::TargetRole::Proof),
+        ("Trusted/MirSemantics.lean", cargo_anneal::TargetRole::Model),
+        ("Captured.lean", cargo_anneal::TargetRole::Capture),
+        ("Spec.lean", cargo_anneal::TargetRole::Specification),
+        ("Expected.lean", cargo_anneal::TargetRole::Expected),
+        ("Proof.lean", cargo_anneal::TargetRole::Proof),
     ] {
         let p = target_dir.join(rel);
         fs::write(&p, b"prelude\n").unwrap();
-        modules.push(anneal_lean_host::TargetModule {
+        modules.push(cargo_anneal::TargetModule {
             module: rel.trim_end_matches(".lean").replace('/', "."),
             source: p,
             expected_sha256: sha256_bytes(b"prelude\n"),
@@ -136,7 +136,7 @@ fn build_name_limit_fixture(
         });
     }
     let z = "0".repeat(64);
-    let request = anneal_lean_host::TargetAuditRequest {
+    let request = cargo_anneal::TargetAuditRequest {
         modules,
         theorem_module: "Proof".into(),
         theorem_name: "Proof.verify".into(),
@@ -146,7 +146,7 @@ fn build_name_limit_fixture(
         subject_declaration: "Captured.program".into(),
         specification_declaration: "Spec.specs".into(),
         allow_sorry_in_proof: false,
-        bindings: anneal_lean_host::TargetBindings {
+        bindings: cargo_anneal::TargetBindings {
             request_sha256: z.clone(),
             capture_sha256: z.clone(),
             model_manifest_sha256: z.clone(),
@@ -158,7 +158,7 @@ fn build_name_limit_fixture(
 
 #[cfg(unix)]
 fn assert_name_limit_rejection(
-    err: &anneal_lean_host::Failure,
+    err: &cargo_anneal::Failure,
     harness: &anneal_testkit::SyntheticNdjsonSysroot,
     label: &str,
     expected_diag: &str,
@@ -191,16 +191,16 @@ fn assert_name_limit_rejection(
 #[cfg(unix)]
 #[test]
 fn ndjson_comparator_name_limit_boundaries_and_precedence() {
-    use anneal_lean_host::ndjson_comparator::{MAX_NAME_BYTES, MAX_NAME_DEPTH};
+    use cargo_anneal::ndjson_comparator::{MAX_NAME_BYTES, MAX_NAME_DEPTH};
 
     let tmp = tempfile::tempdir().unwrap();
     let (harness, request) = build_name_limit_fixture(tmp.path());
     let run_case = |depth: usize, seg: &str| {
         harness.set_name_chain(depth, seg).unwrap();
         let mut checker =
-            anneal_lean_host::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
+            cargo_anneal::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
         checker.set_allow_unpinned_lean(true);
-        checker.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+        checker.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
         checker.run_target(&request)
     };
 
@@ -271,13 +271,13 @@ fn ndjson_comparator_name_limit_boundaries_and_precedence() {
 #[cfg(unix)]
 #[test]
 fn ndjson_comparator_reused_checker_recovers_after_name_limit_rejection() {
-    use anneal_lean_host::ndjson_comparator::{MAX_NAME_BYTES, MAX_NAME_DEPTH};
+    use cargo_anneal::ndjson_comparator::{MAX_NAME_BYTES, MAX_NAME_DEPTH};
 
     let tmp = tempfile::tempdir().unwrap();
     let (harness, request) = build_name_limit_fixture(tmp.path());
-    let mut checker = anneal_lean_host::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
+    let mut checker = cargo_anneal::Checker::new(&repo_root(), Some(harness.lean_bin())).unwrap();
     checker.set_allow_unpinned_lean(true);
-    checker.set_sandbox_mode(anneal_lean_host::SandboxMode::Unsandboxed);
+    checker.set_sandbox_mode(cargo_anneal::SandboxMode::Unsandboxed);
 
     let depth_msg = format!("name exceeds maximum depth ({MAX_NAME_DEPTH} components)");
     let len_msg = format!("name exceeds maximum length ({MAX_NAME_BYTES} bytes)");

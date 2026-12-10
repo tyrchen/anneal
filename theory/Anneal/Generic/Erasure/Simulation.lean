@@ -149,7 +149,8 @@ private theorem openLiveUninitSlot_slotRel (prog : OpenProgram)
       | bool | int _ _ | never | char | ordering | tuple _ | ref _ _
       | rawPtr _ _ | slice _ | str | rangeTo _ | rangeFrom _ | array _ _
       | unsupported | option _ | range _ | box _ | vec _
-      | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+      | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _
+      | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ =>
           exact .inr (.inl ⟨rfl, rfl⟩)
   | none =>
       cases hM : eraseOpenTy
@@ -167,7 +168,8 @@ private theorem openLiveUninitSlot_slotRel (prog : OpenProgram)
       | bool | int _ _ | never | char | ordering | tuple _ | ref _ _
       | rawPtr _ _ | slice _ | str | rangeTo _ | rangeFrom _ | array _ _
       | unsupported | option _ | range _ | box _ | vec _
-      | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+      | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _
+      | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ =>
           exact .inr (.inl ⟨rfl, rfl⟩)
 
 private theorem localsRel_getElem? (prog : OpenProgram) (σ : List OpenMirTy) :
@@ -1668,6 +1670,17 @@ mutual
   private theorem mirTy_beq_self : ∀ m : MirTy, MirTy.beq m m = true
     | .bool | .unit | .never | .char | .ordering | .str | .fmtFormatter
     | .unsupported => rfl
+    | .simd e n a => by
+        dsimp only [MirTy.beq]
+        have he : SimdElemTy.beq e e = true := by
+          cases e with
+          | int w s =>
+            dsimp only [SimdElemTy.beq]
+            rw [intWidth_beq_self w, beq_self_eq_true s]
+            rfl
+          | float w => cases w <;> rfl
+        rw [he, Nat.beq_refl n, Nat.beq_refl a]
+        rfl
     | .int w s => by
         dsimp only [MirTy.beq]
         rw [intWidth_beq_self w, beq_self_eq_true s]
@@ -2551,7 +2564,7 @@ private theorem openStep_assign_sim (prog : OpenProgram)
                                           rfl, hOMem, hRel₂⟩
           | cast kind opnd castTy =>
               cases kind with
-              | unsupported | ptrToPtr | intToPtr | unsize | boxAsRef | transmute =>
+              | unsupported | ptrToPtr | intToPtr | ptrToInt | unsize | boxAsRef | transmute =>
                   exact False.elim (hNoFault .unsupported rfl)
               | intToInt =>
                   dsimp only at hNoFault

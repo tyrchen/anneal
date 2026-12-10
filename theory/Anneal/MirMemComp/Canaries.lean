@@ -195,13 +195,16 @@ theorem trusted_stack_u32_lifecycle_and_frame_sound
     rw [listMap_lengthK, hRawLen]
   let aStored : Allocation := { aInit with bytes := allocBytes }
   let m1 : MemoryState :=
-    { nextAllocId := id + 1, allocations := m0.allocations ++ [aInit] }
+    { nextAllocId := id + 1, allocations := m0.allocations ++ [aInit],
+      exposedAllocs := m0.exposedAllocs }
   let m2 : MemoryState :=
-    { nextAllocId := id + 1, allocations := m0.allocations ++ [aStored] }
+    { nextAllocId := id + 1, allocations := m0.allocations ++ [aStored],
+      exposedAllocs := m0.exposedAllocs }
   let m3 : MemoryState := m1
   let m4 : MemoryState :=
     { nextAllocId := id + 1,
-      allocations := m0.allocations ++ [{ aInit with live := false }] }
+      allocations := m0.allocations ++ [{ aInit with live := false }],
+      exposedAllocs := m0.exposedAllocs }
   have hFindInit :
       execFindAllocation id (m0.allocations ++ [aInit]) = some aInit :=
     execFindAllocation_append_lt m0.allocations aInit hLt
@@ -309,13 +312,13 @@ theorem trusted_stack_u32_lifecycle_and_frame_sound
               { aStored with
                 bytes := allocBytes.take 0 ++ List.replicate 4 .uninit ++
                   allocBytes.drop 4 }
-              (m0.allocations ++ [aStored])⟩) =
+              (m0.allocations ++ [aStored]), m0.exposedAllocs⟩) =
       Except.ok m3
     rw [hAllocLen, ite_bool_falseK (rfl : (!Nat.ble 4 4) = false),
       listTake_zeroK, ← hAllocLen, listDrop_exactK, listAppend_nil_rightK]
     change
       Except.ok
-        ⟨id + 1, execReplaceAllocation aInit (m0.allocations ++ [aStored])⟩ =
+        ⟨id + 1, execReplaceAllocation aInit (m0.allocations ++ [aStored]), m0.exposedAllocs⟩ =
       Except.ok m3
     rw [hRepDeinit]
   have hDead :=

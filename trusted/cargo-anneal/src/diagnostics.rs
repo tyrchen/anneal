@@ -200,7 +200,7 @@ pub fn hint_for_failure(status: &str, phase: &str, detail: &str) -> Option<Strin
     }
     match phase {
         "capture-tool" | "toolchain" => Some(hint_for_capture_tool(phase, detail)),
-        "cargo" => match_rule(CARGO_RULES, detail).map(str::to_owned),
+        "cargo" => hint_for_cargo(detail),
         "proof" => hint_for_proof_phase(detail),
         "capture" => hint_for_capture(status, detail),
         "sandbox" => hint_for_sandbox(detail),
@@ -213,6 +213,64 @@ pub fn hint_for_failure(status: &str, phase: &str, detail: &str) -> Option<Strin
         ),
         _ => None,
     }
+}
+
+fn parse_compiler_override_detail(detail: &str) -> Option<(&str, &str, &str)> {
+    let inner = detail
+        .strip_prefix("compiler overrides need an explicit configured compilation (")?
+        .strip_suffix(')')?;
+    let (rel, rest) = inner.split_once(": ")?;
+    let (reason, dir) = rest.split_once("; in ")?;
+    if rel.is_empty() || reason.is_empty() || dir.is_empty() {
+        return None;
+    }
+    Some((rel, reason, dir))
+}
+
+fn hint_for_cargo(detail: &str) -> Option<String> {
+    if let Some((rel, reason, dir)) = parse_compiler_override_detail(detail) {
+        return Some(match rel {
+            "config" | "config.toml" => {
+                let path = Path::new(dir).join(rel);
+                format!(
+                    "Ambient Cargo config `{}` was rejected ({reason}) because `--manifest-path` \
+                     invokes Anneal's pinned `rustc` directly and cannot honor compiler, linker, \
+                     or `[env]` overrides. To bypass your ambient `$CARGO_HOME` config for one \
+                     run, use: `CARGO_HOME=$(mktemp -d) cargo anneal verify ...` (or pass \
+                     `--request <file>` / `verify rustc` for explicit compiler configuration).",
+                    path.display()
+                )
+            }
+            "CARGO_HOME" => format!(
+                "`$CARGO_HOME` (`{dir}`) was rejected ({reason}). Point `CARGO_HOME` at a clean \
+                 directory for one run (`CARGO_HOME=$(mktemp -d) cargo anneal verify ...`), or \
+                 pass `--request <file>` / `verify rustc`."
+            ),
+            _ => {
+                let path = Path::new(dir).join(rel);
+                format!(
+                    "Cargo config `{}` was rejected ({reason}) because `--manifest-path` invokes \
+                     Anneal's pinned `rustc` directly and cannot honor compiler, linker, or \
+                     `[env]` overrides. Pass `--request <file>` (see `cargo anneal skill \
+                     --example`) or `verify rustc`, or remove the unsupported settings from `{}` \
+                     (if this is an ambient config in an ancestor directory such as `$HOME`, move \
+                     the crate outside it and run `CARGO_HOME=$(mktemp -d) cargo anneal verify \
+                     ...`).",
+                    path.display(),
+                    path.display()
+                )
+            }
+        });
+    }
+    if detail.contains("cannot resolve CARGO_HOME") {
+        return Some(
+            "Could not resolve `$CARGO_HOME` or `$HOME` to inspect ambient Cargo config. Set \
+             `CARGO_HOME=$(mktemp -d) cargo anneal verify ...` for a clean Cargo home, or pass \
+             `--request <file>` / `verify rustc`."
+                .into(),
+        );
+    }
+    match_rule(CARGO_RULES, detail).map(str::to_owned)
 }
 
 fn hint_for_capture_tool(phase: &str, detail: &str) -> String {
@@ -433,7 +491,7 @@ fn hint_for_audit(detail: &str) -> Option<String> {
             || detail.contains(&format!(" {max_cap}-byte limit"));
         if !at_ceiling {
             return Some(
-                "Inspector output `result.json` exceeded the output size cap (default 64 MiB). \
+                "Inspector output `result.json` exceeded the output size cap (default 128 MiB). \
                  Pass `--max-inspector-output-bytes <BYTES>` (up to 1 GiB) to raise the limit for \
                  large crate exports."
                     .into(),
@@ -483,9 +541,90 @@ fn display_lean_filename(raw: &str) -> &str {
     Path::new(raw).file_name().and_then(|n| n.to_str()).unwrap_or(raw)
 }
 
+fn hint_for_lean_profile_mismatch(first_file: &str, data: &str) -> Option<&'static str> {
+    let has_specs_v2 = data.contains("SpecsV2");
+    let has_specs_v1 = data.replace("SpecsV2", "").contains("Specs");
+    let mentions_specs = has_specs_v2 || has_specs_v1;
+    let is_type_mismatch = data.contains("type mismatch")
+        || data.contains("Type mismatch")
+        || first_file == "Expected.lean";
+    if has_specs_v2 && has_specs_v1 {
+        if let Some((actual, expected)) = data.split_once("expected to have type") {
+            let actual_v2 = actual.contains("SpecsV2");
+            let actual_v1 = actual.replace("SpecsV2", "").contains("Specs");
+            let expected_v2 = expected.contains("SpecsV2");
+            let expected_v1 = expected.replace("SpecsV2", "").contains("Specs");
+            if actual_v2 && expected_v1 {
+                return Some(
+                    " MIR profile mismatch: capture emitted Profile v1 (`Specs`), but `Spec.lean` \
+                     defines `SpecsV2` (from `init --profile v2`). For scalar-only crates, \
+                     re-initialize with default `cargo anneal init` (`--profile v1`) or change \
+                     `Spec.lean` to `def specs : Specs`.",
+                );
+            }
+            if actual_v1 && expected_v2 {
+                return Some(
+                    " MIR profile mismatch: capture emitted Profile v2 (`SpecsV2`), but \
+                     `Spec.lean` defines Profile v1 (`Specs`). Re-initialize with `cargo anneal \
+                     init --profile v2` or update `Spec.lean` to `def specs : SpecsV2` (see \
+                     `cargo anneal skill --example --profile v2`).",
+                );
+            }
+        }
+        if data.contains("Crate.mk")
+            || data.contains("UnitTheorem") && !data.contains("UnitTheoremV2")
+        {
+            return Some(
+                " MIR profile mismatch: capture emitted Profile v1 (`Specs`), but `Spec.lean` \
+                 defines `SpecsV2` (from `init --profile v2`). For scalar-only crates, \
+                 re-initialize with default `cargo anneal init` (`--profile v1`) or change \
+                 `Spec.lean` to `def specs : Specs`.",
+            );
+        }
+        if data.contains("CrateV2.mk") || data.contains("UnitTheoremV2") {
+            return Some(
+                " MIR profile mismatch: capture emitted Profile v2 (`SpecsV2`), but `Spec.lean` \
+                 defines Profile v1 (`Specs`). Re-initialize with `cargo anneal init --profile \
+                 v2` or update `Spec.lean` to `def specs : SpecsV2` (see `cargo anneal skill \
+                 --example --profile v2`).",
+            );
+        }
+        return Some(
+            " MIR profile mismatch between `Spec.lean` (`Specs` vs `SpecsV2`) and the captured \
+             MIR profile. Scalar-only crates use Profile v1 (`cargo anneal init`, `def specs : \
+             Specs`); crates with references, raw pointers, or slices use Profile v2 (`cargo \
+             anneal init --profile v2`, `def specs : SpecsV2`).",
+        );
+    }
+    if mentions_specs
+        && (data.contains("unknown identifier")
+            || data.contains("Unknown identifier")
+            || data.contains("unknown constant")
+            || data.contains("Unknown constant"))
+    {
+        return Some(
+            " MIR profile or import mismatch for `Specs`/`SpecsV2`. Ensure `Spec.lean` imports \
+             `Trusted.MirSemantics`, opens `Trusted.MirSemantics`, and matches the captured MIR \
+             profile: `def specs : Specs` for Profile v1 (`cargo anneal init`) or `def specs : \
+             SpecsV2` for Profile v2 (`cargo anneal init --profile v2`).",
+        );
+    }
+    if first_file == "Expected.lean" && is_type_mismatch && mentions_specs {
+        return Some(
+            " MIR profile mismatch between `Spec.lean` (`Specs` vs `SpecsV2`) and `Expected.lean`. \
+             Scalar-only crates use Profile v1 (`cargo anneal init`, `def specs : Specs`); crates \
+             with references, raw pointers, or slices use Profile v2 (`cargo anneal init \
+             --profile v2`, `def specs : SpecsV2`).",
+        );
+    }
+    None
+}
+
 fn summarize_lean_errors(detail: &str) -> Option<String> {
     let mut errors = Vec::new();
+    let mut first_file = String::new();
     let mut full_data = String::new();
+    let mut profile_mismatch: Option<&'static str> = None;
     for line in detail.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -502,7 +641,11 @@ fn summarize_lean_errors(detail: &str) -> Option<String> {
         let col_no = msg["pos"]["column"].as_u64();
         let data = msg["data"].as_str().unwrap_or("Lean error");
         if full_data.is_empty() {
+            first_file = file.to_owned();
             full_data = data.to_owned();
+        }
+        if profile_mismatch.is_none() {
+            profile_mismatch = hint_for_lean_profile_mismatch(file, data);
         }
         let compact: String = data.split_whitespace().collect::<Vec<_>>().join(" ");
         let truncated: String = compact.chars().take(140).collect();
@@ -519,8 +662,11 @@ fn summarize_lean_errors(detail: &str) -> Option<String> {
     } else {
         String::new()
     };
-    let tail = if full_data.contains("Not a definitional equality")
+    let tail = if let Some(mismatch) = profile_mismatch {
+        mismatch
+    } else if full_data.contains("Not a definitional equality")
         || full_data.contains("Type mismatch")
+        || (first_file != "Expected.lean" && full_data.contains("type mismatch"))
     {
         " Check that the Rust body satisfies `Spec` and that indices/types in `Proof.lean` match \
          `Captured.program`."
@@ -920,5 +1066,80 @@ mod tests {
             hint_for_failure("tool_failed", "sandbox", "refusing symlinked toolchain dir"),
             None
         );
+    }
+
+    #[test]
+    fn maps_ambient_cargo_config_overrides_with_path_key_and_workaround() {
+        for (rel, reason) in [
+            ("config.toml", "table [build]"),
+            ("config", "table [target]"),
+            ("config.toml", "table [env]"),
+            ("config.toml", "top-level key build.rustflags"),
+        ] {
+            let detail = format!(
+                "compiler overrides need an explicit configured compilation \
+                 ({rel}: {reason}; in /home/dev/.cargo)"
+            );
+            let hint = hint_for_failure("unsupported", "cargo", &detail).unwrap();
+            assert!(hint.contains(&format!("/home/dev/.cargo/{rel}")), "{hint}");
+            assert!(hint.contains(reason), "{hint}");
+            assert!(hint.contains("CARGO_HOME=$(mktemp -d) cargo anneal verify"), "{hint}");
+        }
+
+        let ancestor_detail = "compiler overrides need an explicit configured compilation \
+                               (.cargo/config.toml: table [build]; in /home/dev)";
+        let ancestor_hint = hint_for_failure("unsupported", "cargo", ancestor_detail).unwrap();
+        assert!(ancestor_hint.contains("/home/dev/.cargo/config.toml"), "{ancestor_hint}");
+        assert!(ancestor_hint.contains("table [build]"), "{ancestor_hint}");
+        assert!(ancestor_hint.contains("CARGO_HOME=$(mktemp -d)"), "{ancestor_hint}");
+        assert!(ancestor_hint.contains("--request"), "{ancestor_hint}");
+
+        let cargo_home_bad = "compiler overrides need an explicit configured compilation \
+                              (CARGO_HOME: not a regular directory; in /tmp/bad-home)";
+        let cargo_home_hint = hint_for_failure("unsupported", "cargo", cargo_home_bad).unwrap();
+        assert!(cargo_home_hint.contains("/tmp/bad-home"), "{cargo_home_hint}");
+        assert!(cargo_home_hint.contains("CARGO_HOME=$(mktemp -d)"), "{cargo_home_hint}");
+
+        let unresolved = "compiler overrides need an explicit configured compilation \
+                          (cannot resolve CARGO_HOME or home directory to inspect Cargo config)";
+        let unresolved_hint = hint_for_failure("unsupported", "cargo", unresolved).unwrap();
+        assert!(unresolved_hint.contains("CARGO_HOME=$(mktemp -d)"), "{unresolved_hint}");
+    }
+
+    #[test]
+    fn maps_lean_profile_v1_v2_specs_mismatch_diagnostics() {
+        let v2_on_scalar = "Lean exited with status 1: stdout:\n\
+            {\"severity\":\"error\",\"fileName\":\"/work/generated/Expected.lean\",\
+            \"pos\":{\"line\":18,\"column\":123},\
+            \"data\":\"Application type mismatch: The argument\\n  Spec.specs\\nhas type\\n  \
+            Trusted.MirSemantics.SpecsV2\\nbut is expected to have type\\n  \
+            Trusted.MirSemantics.Specs\\nin the application\\n  \
+            { program := Captured.program, specs := Spec.specs }\"}";
+        let hint_v2_on_v1 = hint_for_failure("proof_failed", "audit", v2_on_scalar).unwrap();
+        assert!(hint_v2_on_v1.contains("Expected.lean:18:123"), "{hint_v2_on_v1}");
+        assert!(hint_v2_on_v1.contains("MIR profile mismatch"), "{hint_v2_on_v1}");
+        assert!(hint_v2_on_v1.contains("Profile v1"), "{hint_v2_on_v1}");
+        assert!(hint_v2_on_v1.contains("`SpecsV2`"), "{hint_v2_on_v1}");
+        assert!(hint_v2_on_v1.contains("--profile v1"), "{hint_v2_on_v1}");
+
+        let v1_on_ptr = "Lean exited with status 1: stdout:\n\
+            {\"severity\":\"error\",\"fileName\":\"/work/generated/Expected.lean\",\
+            \"pos\":{\"line\":18,\"column\":125},\
+            \"data\":\"Application type mismatch: The argument\\n  Spec.specs\\nhas type\\n  \
+            Trusted.MirSemantics.Specs\\nbut is expected to have type\\n  \
+            Trusted.MirSemantics.SpecsV2\\nin the application\\n  \
+            { program := Captured.program, specs := Spec.specs }\"}";
+        let hint_v1_on_v2 = hint_for_failure("proof_failed", "audit", v1_on_ptr).unwrap();
+        assert!(hint_v1_on_v2.contains("MIR profile mismatch"), "{hint_v1_on_v2}");
+        assert!(hint_v1_on_v2.contains("Profile v2"), "{hint_v1_on_v2}");
+        assert!(hint_v1_on_v2.contains("init --profile v2"), "{hint_v1_on_v2}");
+
+        let unknown_specs_v2 = "Lean exited with status 1: stdout:\n\
+            {\"severity\":\"error\",\"fileName\":\"/work/in/Spec.lean\",\
+            \"pos\":{\"line\":10,\"column\":12},\
+            \"data\":\"unknown identifier 'SpecsV2'\"}";
+        let hint_unknown = hint_for_failure("proof_failed", "audit", unknown_specs_v2).unwrap();
+        assert!(hint_unknown.contains("MIR profile or import mismatch"), "{hint_unknown}");
+        assert!(hint_unknown.contains("`SpecsV2`"), "{hint_unknown}");
     }
 }

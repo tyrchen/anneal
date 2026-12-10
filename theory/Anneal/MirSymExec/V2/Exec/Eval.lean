@@ -105,10 +105,19 @@ effective pointee address `SymValV2` and pointee type, returning
                         | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _
                         | .array _ _ | .vec _ | .box _ | .rangeTo _ | .rangeFrom _
                         | .range _ | .option _ | .struct_ _ _ | .recAdt _ _
-                        | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => none
-                    | .deref | .field _ _ | .downcast _ | .unsupported => none
+                        | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => none
+                    | .deref => none
+                    | .field _ _ => none
+                    | .subslice _ _ _ => none
+                    | .downcast _ => none
+                    | .unsupported => none
         | none | some .dead | some (.uninit _) | some (.partialTuple _) => none
-    | .field _ _ | .constantIndex _ _ _ | .downcast _ | .index _ | .unsupported => none
+    | .field _ _ => none
+    | .constantIndex _ _ _ => none
+    | .subslice _ _ _ => none
+    | .downcast _ => none
+    | .index _ => none
+    | .unsupported => none
 
 /-- Evaluate a single operand symbolically on `BinTree` locals + `SymMemV2`
 memory (`0` `._unsafe_rec`, `0` `_sparseCasesOn`). -/
@@ -130,14 +139,7 @@ memory (`0` `._unsafe_rec`, `0` `_sparseCasesOn`). -/
           if isSupportedV2LocalTy ty then some (ty, sv, slotsT, []) else none
         | none | some .dead | some (.uninit _) | some (.partialTuple _) => none
     | proj :: rest =>
-      match proj with
-      | .deref =>
-        match symResolveDerefPlaceV2 localsT slotsT mem ⟨p.localId, .deref :: rest⟩ with
-        | none => none
-        | some (ptrSv, pt, _, ptrObs) =>
-          some (pt, .load mem ptrSv pt, slotsT,
-            appendObs ptrObs [.readable mem ptrSv pt])
-      | .field _ _ | .constantIndex _ _ _ | .downcast _ | .index _ | .unsupported =>
+      let nonDeref :=
         match binTreeGet? localsT p.localId with
         | none => none
         | some baseTy =>
@@ -166,6 +168,19 @@ memory (`0` `._unsafe_rec`, `0` `_sparseCasesOn`). -/
                       else none
                     | none | some none => none
           | none | some .dead | some (.uninit _) => none
+      match proj with
+      | .deref =>
+        match symResolveDerefPlaceV2 localsT slotsT mem ⟨p.localId, .deref :: rest⟩ with
+        | none => none
+        | some (ptrSv, pt, _, ptrObs) =>
+          some (pt, .load mem ptrSv pt, slotsT,
+            appendObs ptrObs [.readable mem ptrSv pt])
+      | .field _ _ => nonDeref
+      | .constantIndex _ _ _ => nonDeref
+      | .subslice _ _ _ => nonDeref
+      | .downcast _ => nonDeref
+      | .index _ => nonDeref
+      | .unsupported => nonDeref
   | .move p =>
     match p.projection with
     | [] =>
@@ -395,17 +410,14 @@ locals and `SymMemV2`. -/
                 appendObs opObs [.reborrowValid mem srcMut (.slice elem) sv])
             else none
           | .str =>
-            match srcMut with
-            | .shared =>
-              if symMirTyEq dstTy (.int .isize false) then
-                some (.sliceLen sv, slots1,
-                  appendObs opObs [.reborrowValid mem .shared .str sv])
-              else none
-            | .mut => none
+            if symMirTyEq dstTy (.int .isize false) then
+              some (.sliceLen sv, slots1,
+                appendObs opObs [.reborrowValid mem srcMut .str sv])
+            else none
           | .bool | .int _ _ | .unit | .never | .char | .ordering
           | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .array _ _
           | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _
-          | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter
+          | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter
           | .adtEnum _ _ | .unsupported =>
             if !isUnsizedTy pt && symMirTyEq dstTy .unit then
               some (.conc .unit, slots1,
@@ -420,7 +432,7 @@ locals and `SymMemV2`. -/
           | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
           | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .array _ _
           | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _
-          | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter
+          | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter
           | .adtEnum _ _ | .unsupported =>
             if !isUnsizedTy pt && symMirTyEq dstTy .unit then
               some (.conc .unit, slots1, appendObs opObs [.checkVal sv srcTy])
@@ -428,7 +440,7 @@ locals and `SymMemV2`. -/
         | .bool | .int _ _ | .unit | .never | .char | .str
         | .ordering | .enum _ | .tuple _ | .slice _ | .array _ _ | .vec _
         | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
-        | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
+        | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _
         | .unsupported => none
   | .binaryOp op lhs rhs =>
     if isNotOffsetBinOp op then
@@ -470,7 +482,7 @@ locals and `SymMemV2`. -/
               appendObs opObs [.checkVal sv srcTy])
           else none
       else none
-    | .intToPtr | .unsize | .boxAsRef | .transmute | .unsupported => none
+    | .intToPtr | .ptrToInt | .unsize | .boxAsRef | .transmute | .unsupported => none
   | .discriminant place =>
     match place.projection with
     | [] =>
@@ -511,7 +523,11 @@ locals and `SymMemV2`. -/
                 some (.discriminant srcTy dstTy loaded, slotsT,
                   appendObs ptrObs [.readable mem ptrSv srcTy])
         | _ :: _ => none
-      | .field _ _ | .constantIndex _ _ _ | .downcast _ | .index _
+      | .field _ _ => none
+      | .constantIndex _ _ _ => none
+      | .subslice _ _ _ => none
+      | .downcast _ => none
+      | .index _ => none
       | .unsupported => none
   | .aggregateTuple fields =>
     match asTupleOrUnitTy? dstTy with

@@ -2318,3 +2318,80 @@ fn tree_borrows_v3_unsafecell_ops_and_tb_local_facts() {
     )
     .is_ok());
 }
+
+#[test]
+fn tree_borrows_v3_admits_intrinsics_in_mixed_ref_and_raw_ptr_body() {
+    let u8_ty = Ty::Int(IntTy {
+        width: IntWidth::I8,
+        signed: false,
+    });
+    let usize_ty = Ty::Int(IntTy {
+        width: IntWidth::Isize,
+        signed: false,
+    });
+    let ref_slice = Ty::Ref {
+        mutability: Mutability::Shared,
+        pointee: Box::new(Ty::Slice {
+            elem: Box::new(u8_ty.clone()),
+        }),
+    };
+    let const_u8 = Ty::RawPtr {
+        mutability: Mutability::Shared,
+        pointee: Box::new(u8_ty.clone()),
+    };
+    let mut_u8 = Ty::RawPtr {
+        mutability: Mutability::Mut,
+        pointee: Box::new(u8_ty.clone()),
+    };
+    let locals = vec![Ty::Unit, ref_slice, const_u8, mut_u8, usize_ty, Ty::Bool];
+    let blocks = vec![Block {
+        statements: vec![
+            Statement::IntrinsicAssume {
+                cond: Operand::Copy { local: 5 },
+            },
+            Statement::IntrinsicCopyNonoverlapping {
+                elem: u8_ty,
+                src: Operand::Copy { local: 2 },
+                dst: Operand::Copy { local: 3 },
+                count: Operand::Copy { local: 4 },
+            },
+        ],
+        terminator: Terminator::Ret,
+    }];
+
+    assert!(Body::try_new_with_mode(
+        5,
+        true,
+        locals.clone(),
+        blocks.clone(),
+        "test::tb_mixed_intrinsics".into(),
+        BTreeSet::new(),
+        AbiKind::Rust,
+        AliasingMode::NoAliasingV2,
+    )
+    .is_err());
+
+    let tb_body = Body::try_new_with_mode(
+        5,
+        true,
+        locals,
+        blocks,
+        "test::tb_mixed_intrinsics".into(),
+        BTreeSet::new(),
+        AbiKind::Rust,
+        AliasingMode::TreeBorrowsV3,
+    )
+    .unwrap();
+    let prog = Program::try_new_with_aliasing_mode(
+        Scope::Crate {
+            excluded_traits: BTreeSet::new(),
+        },
+        false,
+        PanicStrategy::Abort,
+        false,
+        AliasingMode::TreeBorrowsV3,
+        vec![tb_body],
+    )
+    .unwrap();
+    assert_eq!(prog.mir_profile_version(), 3);
+}

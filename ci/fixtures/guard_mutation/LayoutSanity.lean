@@ -50,7 +50,11 @@ theorem positive_sanity_layout_roundtrips :
     (match loadIndirect layoutSanityMem (.tuple [.int .i32 false, .bool])
         ⟨1, 0⟩ with
      | .ok (some (.tuple [_, .bool false])) => True
-     | _ => False) :=
-  ⟨rfl, trivial, trivial⟩
+     | _ => False) ∧
+    layoutOfArrayV2 (.struct_ ⟨80, 5, 0, [0, 1]⟩
+      [.int .i8 false, .int .i32 false]) = some ⟨5, 0⟩ ∧
+    layoutOfArrayV2 (.struct_ ⟨81, 6, 1, [0, 2]⟩
+      [.int .i8 false, .int .i32 false]) = some ⟨6, 1⟩ :=
+  ⟨rfl, trivial, trivial, rfl, rfl⟩
 
 end GuardMutation

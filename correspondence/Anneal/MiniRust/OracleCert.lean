@@ -1155,7 +1155,7 @@ private theorem evalRvalue_mrWF (bodyLocals : List MirTy) (dstTy : MirTy)
               | _ => cases hbr
   | cast kind opnd castTy =>
     cases kind with
-    | ptrToPtr | intToPtr | unsize | boxAsRef | transmute | unsupported => cases hadm
+    | ptrToPtr | intToPtr | ptrToInt | unsize | boxAsRef | transmute | unsupported => cases hadm
     | intToInt =>
       dsimp only [rvalueAdmitted] at hadm
       cases hoa : operandAdmitted false bodyLocals opnd with
@@ -1730,7 +1730,8 @@ private theorem mrMachineWF_step (body : Body) (retMirTy : MirTy) (m : Machine)
                       have hsAdm := listGet?_all _ bb.statements calleeFrame.nextStmt
                         mirStmt hstmtsAdm hmirStmt
                       cases mirStmt with
-                      | placeMention _ | unsupported => cases hsAdm
+                      | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _
+                      | unsupported => cases hsAdm
                       | nop =>
                         dsimp only [translateStmt, stepStatement, evalPlace]
                         cases listGet?_some_of_lt calleeFrame.func.locals 0

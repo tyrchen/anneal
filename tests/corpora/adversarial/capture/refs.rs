@@ -16,11 +16,11 @@ pub fn nested_ref_passthrough(r: &mut &usize, x: usize) -> usize {
     x
 }
 
-// === case: mut_str_ref_rejected ===
+// === case: mut_outer_nested_str_rejected ===
 //@ fail(capture): "outside the Profile v2 type fragment"
 
-/// Only shared `&str` is admitted; `&mut str` stays refused.
-pub fn mut_str_passthrough(s: &mut str) -> usize {
+/// Nested `&mut &str` with a mutable outer reference stays refused.
+pub fn mut_outer_nested_str_passthrough(s: &mut &str) -> usize {
     let _ = s;
     0
 }

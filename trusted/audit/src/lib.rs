@@ -10,7 +10,7 @@
 //! environments (`anneal-audit`).
 //!
 //! `anneal-audit` pairs with `trusted/audit/TrustedBoundary.lean` and builds on
-//! `anneal_lean_host`'s Lean toolchain and staging substrate to enforce
+//! `cargo_anneal`'s Lean toolchain and staging substrate to enforce
 //! Anneal's repository-CI invariants across Pass 1 (`trusted/lean/` +
 //! `theory/`, Cargo DAG containment, `root-manifest.sha256`, and
 //! bundle parity) and Pass 2 (`vendor/lean-miri/`,
@@ -22,7 +22,7 @@ pub mod cli;
 mod miri_pin;
 mod repo_audit;
 
-pub use anneal_lean_host::{
+pub use cargo_anneal::{
     AdmittedToolchain, Failure, IR_PARTS, ImportEdge, Json, LOCKED_LEAN_RUNTIMES,
     LOCKED_LEAN_SHA256, LOCKED_LEAN_X86_64_LINUX_RUNTIME_LIBS, LOCKED_LEAN_X86_64_LINUX_SHA256,
     ModuleArtifacts,

@@ -480,7 +480,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
             (a.bytes.take place.offset ++ bs ++
               a.bytes.drop (place.offset + bs.length))
             true)
-          m.allocations) := by
+          m.allocations) m.exposedAllocs := by
   dsimp only [writeBytes] at hWrite
   revert hWrite
   cases hFind : findAllocation place.allocId m.allocations with
@@ -520,7 +520,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                 (a.bytes.take place.offset ++ bs ++
                   a.bytes.drop (place.offset + bs.length))
                 a.live)
-              m.allocations) :=
+              m.allocations) m.exposedAllocs :=
         @Mutability.casesOn
           (fun mu =>
             (match mu with
@@ -532,7 +532,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                       (a.bytes.take place.offset ++ bs ++
                         a.bytes.drop (place.offset + bs.length))
                       a.live)
-                    m.allocations))) = Except.ok m' →
+                    m.allocations) m.exposedAllocs)) = Except.ok m' →
             mu = .mut ∧
             m' = MemoryState.mk m.nextAllocId
               (replaceAllocation
@@ -540,7 +540,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
                   (a.bytes.take place.offset ++ bs ++
                     a.bytes.drop (place.offset + bs.length))
                   a.live)
-                m.allocations))
+                m.allocations) m.exposedAllocs)
           a.mutability
           (fun hBad => by cases hBad)
           (fun hOk => by injection hOk with hM; exact ⟨rfl, hM.symm⟩)
@@ -551,7 +551,7 @@ private theorem writeBytes_ok_inversion (m m' : MemoryState) (place : MemPlace)
               (a.bytes.take place.offset ++ bs ++
                 a.bytes.drop (place.offset + bs.length))
               true)
-            m.allocations) := by
+            m.allocations) m.exposedAllocs := by
         have hTmp := hMutCase.2
         rw [hMutCase.1, hLive] at hTmp
         exact hTmp
@@ -811,7 +811,7 @@ theorem updatesOnly_mono_sublens (subL bigL : ByteSubLens)
                 (Allocation.mk aBig.allocId aBig.alignLog2 .mut
                   (aBig.bytes.take bigL.offset ++ newBig ++
                     aBig.bytes.drop (bigL.offset + newBig.length)) true)
-                m0.allocations) := by
+                m0.allocations) m0.exposedAllocs := by
             rw [hASub.2.2.2.2.2, hEqAlloc, hNewLen, ← hBigLen]
             dsimp only [newBig]
             rw [← hPreSplice]
@@ -1407,7 +1407,7 @@ private theorem evalStep_single_done_cases (p : Program) (c : Choice)
             dsimp only at hUnw
             cases stmt with
             | nop => unfold evalStatement at hUnw; cases hUnw
-            | placeMention _ | unsupported =>
+            | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _ | unsupported =>
               unfold evalStatement at hUnw; cases hUnw
             | storageLive id =>
               unfold evalStatement at hUnw
@@ -1890,7 +1890,7 @@ private theorem evalStatement_single_frame {body : Body} {fr : FrameState}
   cases stmt with
   | nop =>
     unfold evalStatement at hStmt; injection hStmt with hEq; rw [← hEq]; rfl
-  | placeMention _ | unsupported =>
+  | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _ | unsupported =>
     unfold evalStatement at hStmt; cases hStmt
   | storageLive id =>
     unfold evalStatement at hStmt; dsimp only at hStmt
@@ -2784,7 +2784,7 @@ private theorem evalStep_step_preserves_callerMem (b : Body) (fr : FrameState)
         dsimp only at hStep
         cases stmt with
         | nop => unfold evalStatement at hStep; cases hStep; rfl
-        | placeMention _ | unsupported =>
+        | placeMention _ | intrinsicAssume _ | intrinsicCopyNonoverlapping _ _ _ _ | unsupported =>
           unfold evalStatement at hStep; cases hStep
         | storageLive id =>
           unfold evalStatement at hStep

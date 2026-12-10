@@ -262,3 +262,35 @@ replacement = """
   | _, _ => .ok (.bool false)"""
 fixture_module = "OpsRefutations"
 theorem_name = "refute_ops_unop_unsupported_combo"
+
+[[guards]]
+guard_id = "ops_float_unop_wf"
+target_file = "trusted/lean/Trusted/MirSemantics/Ops.lean"
+target_module = "Trusted/MirSemantics/Ops"
+description = "evalFloatUnOp requires an unsigned well-formed scalar matching the float bit width"
+anchor = """
+  | .neg, .scalar sv =>
+    if !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported"""
+replacement = """
+  | .neg, .scalar sv =>
+    if false then
+      .error .unsupported"""
+fixture_module = "OpsRefutations"
+theorem_name = "refute_ops_float_unop_wf"
+
+[[guards]]
+guard_id = "ops_float_binop_arith_refused"
+target_file = "trusted/lean/Trusted/MirSemantics/Ops.lean"
+target_module = "Trusted/MirSemantics/Ops"
+description = "evalFloatBinOp rejects non-comparison operators such as add and cmp"
+anchor = """
+      | .ge =>
+        .ok (.bool (match ord with | some .greater | some .equal => true | _ => false))
+      | _ => .error .unsupported"""
+replacement = """
+      | .ge =>
+        .ok (.bool (match ord with | some .greater | some .equal => true | _ => false))
+      | _ => .ok (.bool false)"""
+fixture_module = "OpsRefutations"
+theorem_name = "refute_ops_float_binop_arith_refused"

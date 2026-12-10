@@ -926,7 +926,7 @@ theorem liveUninitSlot_ne_dead (ty : MirTy) : liveUninitSlot ty ≠ .dead := by
   | bool | int _ _ | never | char | str | ordering | rawPtr _ _ | ref _ _
   | slice _ | rangeTo _ | rangeFrom _ | range _ | option _ | tuple _
   | array _ _ | vec _ | box _ | struct_ _ _ | recAdt _ _ | recSelf _
-  | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
+  | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
     intro h; cases h
 
 @[simp] theorem deallocateLocal_immediate (m : MemoryState)

@@ -413,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = render_provenance_json(
         trusted_bundle_rs=resolve(
-            args.trusted_bundle_rs, "trusted/anneal-lean-host/src/trusted_bundle.rs"
+            args.trusted_bundle_rs, "trusted/cargo-anneal/src/trusted_bundle.rs"
         ),
         upstream_pin=resolve(args.upstream_pin, "vendor/lean-miri/UPSTREAM_PIN.json"),
         minirust_upstream_pin=resolve(

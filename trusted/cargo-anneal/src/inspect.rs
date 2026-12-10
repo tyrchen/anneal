@@ -272,6 +272,28 @@ impl InspectArgs {
     }
 }
 
+fn hint_for_inspect_error(err: &InspectParseError) -> Option<String> {
+    let InspectParseError::Operational(msg) = err else {
+        return None;
+    };
+    let is_schema_skew = msg.contains("legacy receipt schema:")
+        || msg.contains("specification_manifest_version")
+        || msg.contains("missing required field ")
+        || msg.contains("unsupported schema_version ")
+        || msg.contains("unsupported correspondence_provenance.schema_version ")
+        || msg.contains("unsupported shards.schema_version ");
+    if !is_schema_skew {
+        return None;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    Some(format!(
+        "This Receipt v3 JSON does not match the schema expected by `cargo-anneal` {version} \
+         (likely version skew between the `cargo-anneal` that produced the receipt and this \
+         inspector). Re-run `cargo anneal verify` with `cargo-anneal` {version} to regenerate \
+         the receipt."
+    ))
+}
+
 /// Execute `cargo anneal inspect`.
 pub fn main(
     args: InspectArgs,
@@ -283,6 +305,9 @@ pub fn main(
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {}", SanitizedInline(err.message()));
+            if !quiet && let Some(hint) = hint_for_inspect_error(&err) {
+                eprintln!("Hint: {hint}");
+            }
             ExitCode::from(err.exit_code() as u8)
         }
     }
@@ -1878,136 +1903,15 @@ mod tests {
         assert!(validate_artifact_dir_chain(&real_root, "authored/Link.lean").is_err());
     }
 
-    fn sample_envelope_v2_json() -> serde_json::Value {
-        use std::collections::BTreeMap;
-
-        use serde_json::json;
-
-        let h = "a".repeat(64);
-        let b = "b".repeat(64);
-        let spec_manifest_sha = crate::specification_manifest_sha256(
-            "Spec.specs",
-            &BTreeMap::from([("Spec".to_owned(), h.clone())]),
-        )
-        .unwrap();
-        let mut r = json!({
-            "schema_version": 3,
-            "status": "crate_verified",
-            "taint_reasons": [],
-            "elaboration_sandbox": "linux_bwrap",
-            "experimental": true,
-            "candidate_features": ["mir_semantics", "refinement"],
-            "spec_closure_sha256": b,
-            "request_sha256": h,
-            "capture_sha256": h,
-            "capture_binary_sha256": h,
-            "toolchain_identity": {
-                "sha256_locked": ["Lean executable in foundation-lock.json"],
-                "sha256_recorded": ["capture executable as capture_binary_sha256"],
-                "unhashed": ["Rust compiler and sysroot"]
-            },
-            "model_manifest_sha256": h,
-            "specification_manifest_version": crate::SPECIFICATION_MANIFEST_VERSION,
-            "specification_manifest_sha256": spec_manifest_sha,
-            "correspondence_provenance": {
-                "applicable": false,
-                "reason": "Profile v2 decoupled"
-            },
-            "scope": { "kind": "crate" },
-            "selected": [{ "def_id": 0, "path": "scalar::zero", "body_index": 0 }],
-            "census": [{
-                "def_id": 0,
-                "path": "scalar::zero",
-                "kind": "fn",
-                "has_body": true,
-                "selected": true,
-                "required": true
-            }],
-            "sources": [{ "relative_path": "lib.rs", "sha256": h }],
-            "configuration": {
-                "crate_root": "lib.rs",
-                "crate_name": "scalar",
-                "crate_type": "lib",
-                "panic": "unwind",
-                "edition": "2024",
-                "target": "x86_64-unknown-linux-gnu",
-                "cfg": [],
-                "env": {},
-                "opt_level": 0,
-                "debug_assertions": false,
-                "overflow_checks": true,
-                "mir_preserve_ub": true,
-                "pointer_bits": 64,
-                "endian": "little",
-                "declared_source_files": ["lib.rs"]
-            },
-            "timing_ms": { "capture": 12, "proof_and_audit": 34, "total": 46 },
-            "assumptions": [
-                "faithful pinned compiler capture",
-                "experimental Profile v2 MIR semantics: caller memory",
-                "Lean kernel and admitted foundation",
-                "intact compiler and verification environment"
-            ],
-            "deferred": ["complete review-surface reporting"],
-            "spec_warnings": []
-        });
-        r["audit"] = json!({
-            "theorem": "Proof.verify",
-            "canonicalRoot": "Trusted.Framework.CrateMirEnvelopeTheorem",
-            "mirProfileVersion": 2,
-            "subject": "Captured.program",
-            "specification": "Spec.specs",
-            "graph": { "Init.Prelude": [] },
-            "expected": "Expected.claim",
-            "axioms": ["propext"],
-            "sorryDeclarations": [],
-            "replay": true,
-            "exactType": true,
-            "replayedDeclarations": 42,
-            "checkedAlternateProofs": 0,
-            "subjectClosure": [{ "name": "Captured.program", "module": "Captured" }],
-            "modelClosure": [{ "name": "Trusted.MirSemantics.CrateTheorem", "module": "Trusted.MirSemantics" }],
-            "specificationClosure": [{ "name": "Spec.specs", "module": "Spec" }],
-            "bindings": {
-                "requestSha256": h,
-                "captureSha256": h,
-                "modelManifestSha256": h,
-                "specificationManifestSha256": spec_manifest_sha
-            },
-            "sources": [{ "module": "Spec", "role": "specification", "sourceSha256": h }],
-            "moduleIdentities": {},
-            "toolchain": "leanprover/lean4:v4.34.1",
-            "specWarnings": [],
-            "specificationUserDecls": [
-                { "module": "Spec", "name": "Spec.specs", "kind": "def" }
-            ],
-            "specificationEnvelope": {
-                "entries": [{
-                    "identity": "rust-path-v1::zero",
-                    "is_unsafe": false,
-                    "terminates": true,
-                    "no_unwind": true,
-                    "no_abort": true,
-                    "require_inhabited": true
-                }],
-                "stubs": [],
-                "refutations": [],
-                "claim_shapes": ["forallSafety"],
-                "gaps": ["unbridgedSemantics(mir_profile_v2)"],
-                "law_heads": [],
-                "has_step_bounds": false
-            }
-        });
-        r
-    }
-
     #[test]
     fn verify_retained_spec_closure_enforces_full_coverage_disjointness_and_request_mode() {
         use serde_json::json;
 
         use crate::core::{
             digest::sha256_bytes,
-            inspect::schema::{ParsedReceipt, parse_and_validate_receipt},
+            inspect::schema::{
+                ParsedReceipt, parse_and_validate_receipt, tests::sample_envelope_v2_json,
+            },
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2336,7 +2240,10 @@ mod tests {
 
         use serde_json::json;
 
-        use crate::{core::inspect::parse_and_validate_receipt, sha256_bytes};
+        use crate::{
+            core::inspect::{parse_and_validate_receipt, schema::tests::sample_envelope_v2_json},
+            sha256_bytes,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let art = dir.path();
@@ -2617,5 +2524,36 @@ mod color_tests {
         assert!(!probe_artifact_under_dir(clean.path(), "capture/ffi_exports.json").unwrap());
         fs::write(clean.path().join("capture/ffi_exports.json"), b"{}").unwrap();
         assert!(probe_artifact_under_dir(clean.path(), "capture/ffi_exports.json").unwrap());
+    }
+
+    #[test]
+    fn hint_for_inspect_error_detects_receipt_v3_schema_skew() {
+        use super::{InspectParseError, hint_for_inspect_error};
+
+        for msg in [
+            "legacy receipt schema: missing `specification_manifest_version` (expected 2)",
+            "unsupported `specification_manifest_version` 1 (expected 2)",
+            "missing required field `/audit/specificationEnvelope`",
+            "unsupported schema_version 2 (expected 3)",
+            "unsupported correspondence_provenance.schema_version 2 (expected 1 or 3)",
+            "unsupported shards.schema_version 1 (expected 2)",
+        ] {
+            let hint = hint_for_inspect_error(&InspectParseError::Operational(msg.into()))
+                .unwrap_or_else(|| panic!("expected skew hint for {msg:?}"));
+            assert!(hint.contains("version skew"), "{msg}: {hint}");
+            assert!(hint.contains("cargo anneal verify"), "{msg}: {hint}");
+            assert!(hint.contains(env!("CARGO_PKG_VERSION")), "{msg}: {hint}");
+        }
+
+        for unrelated in [
+            InspectParseError::Operational("duplicate key `schema_version`".into()),
+            InspectParseError::Operational("JSON nesting depth exceeds 64".into()),
+            InspectParseError::Operational(
+                "unrecognized field(s) rejected by --unknown-fields=deny: /foo".into(),
+            ),
+            InspectParseError::Policy("rendered ledger differs".into()),
+        ] {
+            assert_eq!(hint_for_inspect_error(&unrelated), None, "{unrelated:?}");
+        }
     }
 }

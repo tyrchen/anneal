@@ -95,9 +95,22 @@ Constructor correspondence:
   "Performing a place projection that violates the requirements of
   [in-bounds pointer arithmetic]"). `Trusted.MirSemantics.evalStatementV2`
   gives its semantics; Profile v1 faults with `.unsupported`.
+- `.intrinsicAssume cond` corresponds to
+  `StatementKind::Intrinsic(Box::new(NonDivergingIntrinsic::Assume(cond)))`.
+  Evaluates `cond : bool`; if `true`, execution continues with no state change
+  other than any move of `cond`, and if `false` (or uninitialized), execution
+  faults with `.undefined` (`Trusted.MirSemantics.evalStatementV2`; Profile v1
+  faults with `.unsupported`).
+- `.intrinsicCopyNonoverlapping elem src dst count` corresponds to
+  `StatementKind::Intrinsic(Box::new(NonDivergingIntrinsic::CopyNonOverlapping(CopyNonOverlapping { src, dst, count })))`
+  for sized element type `elem` (`src : *const elem`, `dst : *mut elem`,
+  `count : usize`). Copies `count * size_of::<elem>()` untyped bytes from
+  `src` to `dst`, reusing `Trusted.MirSemantics.execPtrCopyNonoverlapping`
+  (`Trusted.MirSemantics.evalStatementV2`; Profile v1 faults with
+  `.unsupported`).
 - `.unsupported` represents `StatementKind::PlaceMention` on an unsized
   local, and all other `StatementKind` variants (`FakeRead`,
-  `SetDiscriminant`, `AscribeUserType`, `Coverage`, `Intrinsic`,
+  `SetDiscriminant`, `AscribeUserType`, `Coverage`,
   `ConstEvalCounter`, and `BackwardIncompatibleDropHint`). -/
 inductive StatementKind where
   | assign (dst : Place) (rvalue : Rvalue)
@@ -105,6 +118,8 @@ inductive StatementKind where
   | storageDead (localId : LocalId)
   | nop
   | placeMention (place : Place)
+  | intrinsicAssume (cond : Operand)
+  | intrinsicCopyNonoverlapping (elem : MirTy) (src : Operand) (dst : Operand) (count : Operand)
   | unsupported
 
 end Trusted.MirAst

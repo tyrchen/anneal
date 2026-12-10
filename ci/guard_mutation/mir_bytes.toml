@@ -159,13 +159,13 @@ theorem_name = "refute_bytes_v2_ref_valid_nested_inner_mut_heap"
 guard_id = "bytes_v2_ref_valid_nested_str_shared_only"
 target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
 target_module = "Trusted/MirSemantics/Bytes"
-description = "refValidInMem admits `&&str` only with a shared outer reference"
+description = "refValidInMem admits `&&str` and `& &mut str` only with a shared outer reference"
 anchor = '''
-  | .ref .shared .str, .ptr p =>
+  | .ref innerMut .str, .ptr p =>
     if !Mutability.beq reqMut .shared then
       .error .unsupported'''
 replacement = '''
-  | .ref .shared .str, .ptr p =>
+  | .ref innerMut .str, .ptr p =>
     if false then
       .error .unsupported'''
 fixture_module = "BytesRefutations"
@@ -175,20 +175,20 @@ theorem_name = "refute_bytes_v2_ref_valid_nested_str"
 guard_id = "bytes_v2_ref_valid_nested_str_slot_bounds"
 target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
 target_module = "Trusted/MirSemantics/Bytes"
-description = "refValidInMem checks liveness, 16-byte bounds, and 8-byte alignment of the outer `&&str` slot"
+description = "refValidInMem checks liveness, 16-byte bounds, and 8-byte alignment of the outer `&&str`/`& &mut str` slot"
 anchor = '''
           if !a.live || !isInBounds a p.offsetBytes.toNat 16 ||
               !isAligned a p.offsetBytes.toNat 3 then
             .error .undefined
           else
             let sliceBytes := (a.bytes.drop p.offsetBytes.toNat).take 16
-            match decodeValV2 profileV2TargetEndian (.ref .shared .str)'''
+            match decodeValV2 profileV2TargetEndian (.ref innerMut .str)'''
 replacement = '''
           if false then
             .error .undefined
           else
             let sliceBytes := (a.bytes.drop p.offsetBytes.toNat).take 16
-            match decodeValV2 profileV2TargetEndian (.ref .shared .str)'''
+            match decodeValV2 profileV2TargetEndian (.ref innerMut .str)'''
 fixture_module = "BytesRefutations"
 theorem_name = "refute_bytes_v2_ref_valid_nested_str"
 
@@ -196,13 +196,27 @@ theorem_name = "refute_bytes_v2_ref_valid_nested_str"
 guard_id = "bytes_v2_ref_valid_nested_str_inner"
 target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
 target_module = "Trusted/MirSemantics/Bytes"
-description = "refValidInMem validates the inner `&str` slice of a `&&str`"
+description = "refValidInMem validates the inner `&str`/`&mut str` slice of a `&&str`/`& &mut str`"
 anchor = '''
             | .ok (some (.slicePtr innerP len)) =>
-              match sliceFromRawPartsCheck m false 1 0 innerP len with'''
+              match sliceFromRawPartsCheck m (Mutability.beq innerMut .mut) 1 0 innerP len with'''
 replacement = '''
             | .ok (some (.slicePtr _ _)) =>
               match (Except.ok () : Except FaultKind Unit) with'''
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_v2_ref_valid_nested_str"
+
+[[guards]]
+guard_id = "bytes_v2_ref_valid_nested_str_inner_mut"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "refValidInMem checks inner backing allocation mutability for `& &mut str`"
+anchor = '''
+            | .ok (some (.slicePtr innerP len)) =>
+              match sliceFromRawPartsCheck m (Mutability.beq innerMut .mut) 1 0 innerP len with'''
+replacement = '''
+            | .ok (some (.slicePtr innerP len)) =>
+              match sliceFromRawPartsCheck m false 1 0 innerP len with'''
 fixture_module = "BytesRefutations"
 theorem_name = "refute_bytes_v2_ref_valid_nested_str"
 
@@ -1844,6 +1858,20 @@ replacement = """
       .error .unsupported"""
 fixture_module = "BytesRefutations"
 theorem_name = "refute_bytes_v2_eval_const_lit_float_width"
+
+[[guards]]
+guard_id = "bytes_v2_ref_valid_mut_str_mut_alloc"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "refValidInMem requires a writable allocation for non-empty `&mut str`"
+anchor = """
+  | .str, .slicePtr p len =>
+    match sliceFromRawPartsCheck m (Mutability.beq reqMut .mut) 1 0 p len with"""
+replacement = """
+  | .str, .slicePtr p len =>
+    match sliceFromRawPartsCheck m false 1 0 p len with"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_v2_ref_valid_mut_str_mut_alloc"
 sanity_module = "PositiveSanity"
 
 [[guards]]
@@ -1989,4 +2017,71 @@ replacement = """
             .error .undefined"""
 fixture_module = "BytesRefutations"
 theorem_name = "refute_bytes_ref_valid_fmt_formatter"
+sanity_module = "PositiveSanity"
+[[guards]]
+guard_id = "bytes_adt_empty_decode_none"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "adtDecodeVariantV2 returns .ok none for .empty-encoded uninhabited enums"
+anchor = """
+  match l.encoding with
+  | .empty => .ok none
+  | .single => .ok (some l.tagValidStart)"""
+replacement = """
+  match l.encoding with
+  | .empty => .ok (some 0)
+  | .single => .ok (some l.tagValidStart)"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_adt_empty_decode_none"
+sanity_module = "PositiveSanity"
+
+[[guards]]
+guard_id = "bytes_adt_uninhabited_variant_decode_none"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "decodeValNthV2 returns .ok none immediately for uninhabited enum variants"
+anchor = """
+    | 0, t :: _ =>
+      if !isInhabitedV2Ty t then .ok none else decodeValV2 endian t bytes"""
+replacement = """
+    | 0, t :: _ =>
+      if false then .ok none else decodeValV2 endian t bytes"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_adt_uninhabited_variant_decode_none"
+sanity_module = "PositiveSanity"
+
+[[guards]]
+guard_id = "bytes_decode_simd_admitted_guard"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "decodeValV2 rejects MirTy.simd descriptors that fail simdAdmitted (such as trailing-padded vectors where size % align != 0)"
+anchor = """
+    | .simd elem lanes alignLog2, bytes =>
+      if !simdAdmitted elem lanes alignLog2 ||
+          !Nat.beq bytes.length (lanes * elem.byteSize) then
+        .error .unsupported"""
+replacement = """
+    | .simd elem lanes alignLog2, bytes =>
+      if false ||
+          !Nat.beq bytes.length (lanes * elem.byteSize) then
+        .error .unsupported"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_simd_guards"
+sanity_module = "PositiveSanity"
+
+[[guards]]
+guard_id = "bytes_encode_simd_lane_check"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "encodeSimdLaneV2 validates integer lane scalar type before encoding"
+anchor = """
+  | .int w _, .scalar sv =>
+    if checkSimdLaneVal elem (.scalar sv) then
+      .ok ((encodeUInt endian w.byteSize sv.bits.toNat).map"""
+replacement = """
+  | .int w _, .scalar sv =>
+    if true then
+      .ok ((encodeUInt endian w.byteSize sv.bits.toNat).map"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_bytes_simd_guards"
 sanity_module = "PositiveSanity"

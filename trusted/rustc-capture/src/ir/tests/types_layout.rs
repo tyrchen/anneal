@@ -1520,8 +1520,41 @@ fn struct_ty_try_new_mirrors_struct_layout_valid() {
         err(StructTy::try_new(1, 6, 2, vec![0, 4], vec![u32_ty(), u8_ty()]))
             .contains("not a multiple")
     );
+    // `#[repr(packed)]` (`align_log2 = 0`) and `#[repr(packed(2))]`
+    // (`align_log2 = 1`) cap each field's required alignment at `align_log2`,
+    // while still enforcing alignment modulo
+    // `2^(min(field_align, struct_align))`.
+    let packed1 =
+        Ty::Struct(StructTy::try_new(1, 5, 0, vec![0, 1], vec![u8_ty(), u32_ty()]).unwrap());
     assert!(
-        err(StructTy::try_new(1, 4, 1, vec![0], vec![u32_ty()])).contains("alignment exceeds")
+        Ty::RawPtr {
+            mutability: Mutability::Shared,
+            pointee: Box::new(Ty::Slice { elem: Box::new(packed1.clone()) }),
+        }
+        .is_supported_v2_local()
+    );
+    assert!(
+        !Ty::RawPtr {
+            mutability: Mutability::Shared,
+            pointee: Box::new(Ty::Slice {
+                elem: Box::new(Ty::Vec { elem: Box::new(u8_ty()) }),
+            }),
+        }
+        .is_supported_v2_local()
+    );
+    assert!(
+        !Ty::RawPtr {
+            mutability: Mutability::Shared,
+            pointee: Box::new(Ty::Slice {
+                elem: Box::new(Ty::Tuple { fields: vec![u8_ty(), Ty::Bool] }),
+            }),
+        }
+        .is_supported_v2_local()
+    );
+    assert!(StructTy::try_new(1, 6, 1, vec![0, 2], vec![u8_ty(), u32_ty()]).is_ok());
+    assert!(
+        err(StructTy::try_new(1, 6, 1, vec![0, 1], vec![u8_ty(), u32_ty()]))
+            .contains("misaligned")
     );
     assert!(err(StructTy::try_new(1, 1 << 61, 0, vec![], vec![])).contains("2^61"));
     let shared_ref = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(u8_ty()) };
@@ -1604,13 +1637,15 @@ fn str_and_slice_refs_admitted_in_nested_ref_locals_and_rejected_in_ref_enum_v2(
         }),
     };
     assert!(shared_str.is_supported_v2_local());
-    assert!(!mut_str.is_supported_v2_local());
+    assert!(mut_str.is_supported_v2_local());
     assert!(!shared_str.is_ref_enum_field_v2());
+    assert!(!mut_str.is_ref_enum_field_v2());
     assert!(!shared_slice.is_ref_enum_field_v2());
 
-    // Intra-body `&&str`, `&&[T]`, and `& &mut [T]` are admitted locals (and
-    // still flagged by `has_nested_ref_v2` so signatures refuse them).
-    for inner in [&shared_str, &shared_slice, &mut_slice] {
+    // Intra-body `&&str`, `& &mut str`, `&&[T]`, and `& &mut [T]` are admitted
+    // locals (and still flagged by `has_nested_ref_v2` so signatures refuse
+    // them).
+    for inner in [&shared_str, &mut_str, &shared_slice, &mut_slice] {
         let nested = Ty::Ref {
             mutability: Mutability::Shared,
             pointee: Box::new(inner.clone()),
@@ -1620,11 +1655,11 @@ fn str_and_slice_refs_admitted_in_nested_ref_locals_and_rejected_in_ref_enum_v2(
         assert_eq!(nested.v2_layout(), Some((8, 3)));
     }
 
-    // `& &mut str`, `&mut &str`, `&mut &[T]`, `&mut &mut [T]`, `&&[&u8]`, and
-    // `&&&str` remain rejected fail-closed.
+    // `&mut &mut str`, `&mut &str`, `&mut &[T]`, `&mut &mut [T]`, `&&[&u8]`,
+    // and `&&&str` remain rejected fail-closed.
     let bad_nested = [
         Ty::Ref {
-            mutability: Mutability::Shared,
+            mutability: Mutability::Mut,
             pointee: Box::new(mut_str),
         },
         Ty::Ref {
@@ -1975,7 +2010,6 @@ fn generic_ptr_or_ref_struct_enforces_no_mix_and_identity() {
     assert!(validate_local_tys(&[u8_ty.clone(), ref_u8, raw_wrap_ty.clone()]).is_err());
     assert!(validate_local_tys(&[u8_ty, ref_wrap_ty, raw_wrap_ty]).is_err());
 }
-
 #[test]
 fn fmt_formatter_ty_predicates_layout_and_fail_closed_matrix() {
     let fmt = Ty::FmtFormatter;
@@ -2027,4 +2061,277 @@ fn fmt_formatter_ty_predicates_layout_and_fail_closed_matrix() {
 
     assert!(validate_constant(&fmt, &ConstLit::ZeroSized).is_err());
     assert!(validate_constant(&mut_fmt, &ConstLit::ZeroSized).is_err());
+}
+
+#[test]
+fn adt_enum_try_new_admits_uninhabited_and_overaligned_enums_and_rejects_malformed() {
+    let u8_int = IntTy { width: IntWidth::I8, signed: false };
+    let isize_ty = IntTy { width: IntWidth::Isize, signed: true };
+    let u8_ty = Ty::Int(u8_int);
+    let u16_ty = Ty::Int(IntTy { width: IntWidth::I16, signed: false });
+    let u64_ty = Ty::Int(IntTy { width: IntWidth::I64, signed: false });
+
+    // 0-variant overaligned enum (`#[repr(align(16))] enum AlignEmpty {}`).
+    let align_empty = AdtEnumTy::try_new(
+        950,
+        true,
+        0,
+        4,
+        isize_ty,
+        vec![],
+        0,
+        u8_int,
+        (0, 0),
+        AdtTagEncoding::Empty,
+        vec![],
+    )
+    .unwrap();
+    let align_empty_ty = Ty::AdtEnum(Box::new(align_empty));
+    assert!(!align_empty_ty.is_inhabited_v2());
+    assert_eq!(align_empty_ty.v2_layout(), Some((0, 4)));
+    assert!(validate_constant(&align_empty_ty, &ConstLit::ZeroSized).is_err());
+
+    // 1-variant uninhabited payload enum (`enum OnlyEmpty { A(u64, Empty) }`)
+    // with oversized unlaid-out `u64` field at offset 0.
+    let v_big_empty = Ty::Struct(
+        StructTy::try_new_uninhabited_variant(
+            951,
+            0,
+            0,
+            vec![0, 0],
+            vec![u64_ty.clone(), Ty::Never],
+        )
+        .unwrap(),
+    );
+    let only_empty = AdtEnumTy::try_new(
+        952,
+        true,
+        0,
+        0,
+        isize_ty,
+        vec![0],
+        0,
+        u8_int,
+        (0, 0),
+        AdtTagEncoding::Empty,
+        vec![v_big_empty],
+    )
+    .unwrap();
+    let only_empty_ty = Ty::AdtEnum(Box::new(only_empty));
+    assert!(!only_empty_ty.is_inhabited_v2());
+
+    // `StructTy::try_new_uninhabited_variant` refuses an inhabited field list.
+    assert!(
+        StructTy::try_new_uninhabited_variant(953, 4, 2, vec![0], vec![u8_ty.clone()]).is_err()
+    );
+
+    // `Empty` encoding refuses an inhabited variant.
+    let v_inhab_zst = Ty::Struct(StructTy::try_new(954, 0, 0, vec![], vec![]).unwrap());
+    assert!(
+        AdtEnumTy::try_new(
+            955,
+            true,
+            0,
+            0,
+            isize_ty,
+            vec![0],
+            0,
+            u8_int,
+            (0, 0),
+            AdtTagEncoding::Empty,
+            vec![v_inhab_zst.clone()],
+        )
+        .is_err()
+    );
+
+    // `Direct` encoding with an uninhabited middle variant carrying an
+    // oversized field (`enum ThreeBig { A(u8), B(u64, Empty), C(u16) }`,
+    // size 4, align 2, tag u8 at offset 0).
+    let v_a = Ty::Struct(StructTy::try_new(961, 4, 1, vec![1], vec![u8_ty.clone()]).unwrap());
+    let v_b = Ty::Struct(
+        StructTy::try_new_uninhabited_variant(
+            962,
+            4,
+            1,
+            vec![0, 0],
+            vec![u64_ty.clone(), Ty::Never],
+        )
+        .unwrap(),
+    );
+    let v_c = Ty::Struct(StructTy::try_new(963, 4, 1, vec![2], vec![u16_ty]).unwrap());
+    let three_big = AdtEnumTy::try_new(
+        960,
+        true,
+        4,
+        1,
+        isize_ty,
+        vec![0, 1, 2],
+        0,
+        u8_int,
+        (0, 2),
+        AdtTagEncoding::Direct,
+        vec![v_a, v_b, v_c],
+    )
+    .unwrap();
+    assert!(Ty::AdtEnum(Box::new(three_big)).is_inhabited_v2());
+
+    // `Single` encoding rejects an uninhabited selected variant and admits a
+    // nested uninhabited `AdtEnum` (`only_empty_ty`) as the other variant.
+    let v_uninhab_nested = Ty::Struct(
+        StructTy::try_new_uninhabited_variant(965, 0, 0, vec![0], vec![only_empty_ty]).unwrap(),
+    );
+    assert!(
+        AdtEnumTy::try_new(
+            966,
+            true,
+            0,
+            0,
+            isize_ty,
+            vec![0, 1],
+            0,
+            u8_int,
+            (0, 0),
+            AdtTagEncoding::Single,
+            vec![v_inhab_zst.clone(), v_uninhab_nested.clone()],
+        )
+        .is_ok()
+    );
+    assert!(
+        AdtEnumTy::try_new(
+            967,
+            true,
+            0,
+            0,
+            isize_ty,
+            vec![0, 1],
+            0,
+            u8_int,
+            (1, 1),
+            AdtTagEncoding::Single,
+            vec![v_inhab_zst, v_uninhab_nested],
+        )
+        .is_err()
+    );
+
+    // `Niche` encoding rejects an uninhabited untagged variant.
+    let v_niche_uninhab = Ty::Struct(
+        StructTy::try_new_uninhabited_variant(971, 1, 0, vec![0], vec![Ty::Never]).unwrap(),
+    );
+    let v_niche_unit = Ty::Struct(StructTy::try_new(972, 1, 0, vec![], vec![]).unwrap());
+    assert!(
+        AdtEnumTy::try_new(
+            970,
+            true,
+            1,
+            0,
+            isize_ty,
+            vec![0, 1],
+            0,
+            u8_int,
+            (0, 2),
+            AdtTagEncoding::Niche { untagged: 0, first: 1, last: 1, start: 2 },
+            vec![v_niche_uninhab, v_niche_unit],
+        )
+        .is_err()
+    );
+
+    // Overaligned fieldless enum (`#[repr(u8, align(4))] enum A4 { X, Y }`).
+    let v_empty_4 = || Ty::Struct(StructTy::try_new(981, 4, 2, vec![], vec![]).unwrap());
+    let over_a4 = AdtEnumTy::try_new(
+        980,
+        true,
+        4,
+        2,
+        u8_int,
+        vec![0, 1],
+        0,
+        u8_int,
+        (0, 1),
+        AdtTagEncoding::Direct,
+        vec![v_empty_4(), v_empty_4()],
+    )
+    .unwrap();
+    assert_eq!(Ty::AdtEnum(Box::new(over_a4)).v2_layout(), Some((4, 2)));
+
+    // Alignment above `2^29` is rejected (matching `Nat.ble l.alignLog2 29`).
+    assert!(
+        AdtEnumTy::try_new(
+            985,
+            true,
+            0,
+            30,
+            isize_ty,
+            vec![],
+            0,
+            u8_int,
+            (0, 0),
+            AdtTagEncoding::Empty,
+            vec![],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn simd_ty_predicates_layout_and_fail_closed_matrix() {
+    let f32_elem = SimdElemTy::Float { width: FloatWidth::F32 };
+    let f64_elem = SimdElemTy::Float { width: FloatWidth::F64 };
+    let i64_elem = SimdElemTy::Int(IntTy { width: IntWidth::I64, signed: true });
+    let u16_elem = SimdElemTy::Int(IntTy { width: IntWidth::I16, signed: false });
+    let u32_elem = SimdElemTy::Int(IntTy { width: IntWidth::I32, signed: false });
+    let u8_elem = SimdElemTy::Int(IntTy { width: IntWidth::I8, signed: false });
+
+    // All 10 `x86_64` `zerocopy --cfg feature="simd"` vector types plus
+    // packed non-power-of-two `Simd<u32, 3>`.
+    let admitted: &[(SimdElemTy, usize, u32, usize)] = &[
+        (f32_elem, 4, 4, 16),
+        (f64_elem, 2, 4, 16),
+        (i64_elem, 2, 4, 16),
+        (f32_elem, 8, 5, 32),
+        (f64_elem, 4, 5, 32),
+        (i64_elem, 4, 5, 32),
+        (f32_elem, 16, 6, 64),
+        (f64_elem, 8, 6, 64),
+        (i64_elem, 8, 6, 64),
+        (u16_elem, 32, 6, 64),
+        (u32_elem, 3, 2, 12),
+    ];
+    for &(elem, lanes, align_log2, expected_size) in admitted {
+        assert!(simd_admitted(elem, lanes, align_log2));
+        let ty = Ty::Simd { elem, lanes, align_log2 };
+        assert!(ty.is_sized());
+        assert!(ty.is_retag_noop());
+        assert!(ty.is_supported_v2_data());
+        assert!(ty.is_sized_no_ref());
+        assert!(ty.is_transmute_data_v2());
+        assert!(ty.is_supported_v2_local());
+        assert!(ty.is_inhabited_v2());
+        assert!(ty.is_profile_v2());
+        assert!(!ty.has_ref_v2());
+        assert!(!ty.has_raw_ptr_v2());
+        assert!(!ty.has_dyn_v2());
+        assert!(!ty.needs_drop_v2());
+        assert_eq!(ty.v2_layout(), Some((expected_size, align_log2)));
+        let valid_bytes = vec![RodataByte::Init { byte: 0 }; expected_size];
+        assert!(validate_constant(&ty, &ConstLit::RodataBytes { bytes: valid_bytes }).is_ok());
+        assert!(validate_constant(&ty, &ConstLit::ZeroSized).is_err());
+    }
+
+    // Single-cause rejections: zero lanes, over-max lanes, trailing padding
+    // (`12 % 16 != 0`), under-alignment, and over-alignment (`> 29`).
+    let refused: &[(&str, SimdElemTy, usize, u32)] = &[
+        ("zero_lanes", u32_elem, 0, 2),
+        ("over_max_lanes", u8_elem, MAX_SIMD_LANES + 1, 0),
+        ("trailing_padding_3x4_align16", u32_elem, 3, 4),
+        ("under_aligned", u32_elem, 4, 1),
+        ("over_aligned", u8_elem, 16, 30),
+    ];
+    for &(label, elem, lanes, align_log2) in refused {
+        assert!(!simd_admitted(elem, lanes, align_log2), "must reject {label}");
+        let ty = Ty::Simd { elem, lanes, align_log2 };
+        assert_eq!(ty.v2_layout(), None, "must lack layout for {label}");
+        assert!(!ty.is_supported_v2_data(), "data must reject {label}");
+        assert!(!ty.is_supported_v2_local(), "local must reject {label}");
+        assert!(!ty.is_transmute_data_v2(), "transmute must reject {label}");
+    }
 }

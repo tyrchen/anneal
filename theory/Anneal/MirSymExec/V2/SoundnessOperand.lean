@@ -432,7 +432,7 @@ theorem immediateOrPartial_of_concretize {args : List Val} {base : MemoryState}
     | bool | int _ _ | char | ordering | never | tuple _ | ref _ _
     | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
     | option _ | range _ | box _ | vec _ | struct_ _ _ | recAdt _ _
-    | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => exact .inl ⟨none, rfl⟩
+    | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => exact .inl ⟨none, rfl⟩
   | val sv =>
     dsimp only [SymSlotV2.concretizeFrom] at hC
     cases hE : sv.evalFrom args base with
@@ -459,7 +459,7 @@ theorem deallocateLocal_of_concretize {args : List Val} {base : MemoryState}
     | bool | int _ _ | char | ordering | unit | never | tuple _ | ref _ _
     | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
     | option _ | range _ | box _ | vec _ | struct_ _ _ | recAdt _ _
-    | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => rfl
+    | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => rfl
   | val sv =>
     dsimp only [SymSlotV2.concretizeFrom] at h
     cases hE : sv.evalFrom args base with
@@ -869,7 +869,7 @@ theorem resolveIndexProjsV2_static {bodyLocals : List MirTy}
     | constantIndex _ _ _ =>
       dsimp only [resolveIndexProjsV2]
       rw [resolveIndexProjsV2_static hTail]; rfl
-    | deref | downcast _ | index _ | unsupported => cases hHead
+    | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases hHead
 
 private theorem isNotAggSymVal_projField (idx : Nat) (sv : SymValV2) :
     (∀ svs, SymValV2.projField idx sv ≠ .tuple svs) ∧
@@ -973,7 +973,7 @@ private theorem symProjectValV2_eval_nonAgg (args : List Val) (base : MemoryStat
           cases hS : sv.evalFrom args base with
           | none => rw [hS] at hW; cases hW
           | some v => exact ⟨v, rfl⟩
-    | deref | downcast _ | index _ | unsupported => cases hP
+    | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases hP
 
 theorem valProjField?_inv {idx : Nat} {v elemV : Val}
     (h : valProjField? idx v = some elemV) :
@@ -1033,11 +1033,11 @@ theorem projectOneElemV2_field_ok {ty elemTy fTy : MirTy}
       rw [ite_bool_false (by rw [hEq]; rfl)]
     | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
     | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _
-    | rangeTo _ | rangeFrom _ | range _ | option _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+    | rangeTo _ | rangeFrom _ | range _ | option _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
     | adtEnum _ _ | unsupported => rw [hUnf] at hFs; cases hFs
   | bool | int _ _ | unit | never | char | ordering | enum _ | ref _ _
   | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
-  | rangeFrom _ | range _ | option _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+  | rangeFrom _ | range _ | option _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
   | unsupported => cases hFs
 
 theorem symProjectValV2_sound (args : List Val) (base : MemoryState) :
@@ -1219,8 +1219,8 @@ theorem symProjectValV2_sound (args : List Val) (base : MemoryState) :
         | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
         | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _ | rangeTo _
         | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-        | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hArr
-    | deref | downcast _ | index _ | unsupported => cases hP
+        | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hArr
+    | deref | subslice _ _ _ | downcast _ | index _ | unsupported => cases hP
 
 /-! ## 4. Dereference Resolution & Memory Read Helpers -/
 
@@ -1299,7 +1299,7 @@ theorem readMemPtrV2_to_readPlaceV2_deref {bodyLocals : List MirTy}
             | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
             | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
             | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-            | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported =>
+            | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported =>
               rw [ite_bool_false (show isRefTy _ = false from rfl)] at hR
               cases hR
               rfl)
@@ -1391,8 +1391,12 @@ private theorem symResolveDerefPlaceV2_ptrOrRef_aux {bodyLocals : List MirTy}
                    | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _
                    | .array _ _ | .vec _ | .box _ | .rangeTo _ | .rangeFrom _
                    | .range _ | .option _ | .struct_ _ _ | .recAdt _ _
-                   | .recSelf _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => none
-               | .deref | .field _ _ | .downcast _ | .unsupported => none) =
+                   | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .adtEnum _ _ | .unsupported => none
+               | .deref => none
+               | .field _ _ => none
+               | .subslice _ _ _ => none
+               | .downcast _ => none
+               | .unsupported => none) =
         some (ptrSv, elemTy, isSliceElem, obs))
     (hObs : symObligationsHoldV2From args base obs)
     (hPtr : isSliceElem = false → ∃ pv, ptrSv.evalFrom args base = some (.ptr pv)) :
@@ -1543,13 +1547,13 @@ private theorem symResolveDerefPlaceV2_ptrOrRef_aux {bodyLocals : List MirTy}
               | bool | unit | never | char | ordering | enum _ | tuple _
               | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _
               | box _ | rangeTo _ | rangeFrom _ | range _ | option _
-              | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+              | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
               | unsupported => cases hRes
-          | deref | field _ _ | downcast _ | unsupported => cases hRes
+          | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hRes
       | bool | int _ _ | unit | never | char | ordering | enum _
       | tuple _ | ref _ _ | rawPtr _ _ | str | array _ _ | vec _
       | box _ | rangeTo _ | rangeFrom _ | range _ | option _
-      | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+      | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
       | unsupported => rw [hPt] at hRes; cases hRes
 
 theorem symResolveDerefPlaceV2_sound {bodyLocals : List MirTy}
@@ -1595,7 +1599,8 @@ theorem symResolveDerefPlaceV2_sound {bodyLocals : List MirTy}
     | nil => cases hRes
     | cons hd rest =>
       cases hd with
-      | field _ _ | constantIndex _ _ _ | downcast _ | index _ | unsupported => cases hRes
+      | field _ _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ | index _
+      | unsupported => cases hRes
       | deref =>
         dsimp only [symResolveDerefPlaceV2] at hRes
         rw [binTreeGet?_ofList] at hRes
@@ -1628,7 +1633,7 @@ theorem symResolveDerefPlaceV2_sound {bodyLocals : List MirTy}
               | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
               | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
               | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-              | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hRes
+              | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _ | unsupported => cases hRes
 
 /-! ## 5. Operand & Operand-List Soundness -/
 
@@ -1676,7 +1681,7 @@ theorem evalSymConstV2_sound {bodyLocals : List MirTy}
       | bool | int _ _ | unit | never | char | str | ordering | enum _
       | tuple _ | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _
       | box _ | rangeTo _ | rangeFrom _ | range _ | option _ | recAdt _ _
-      | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
+      | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | unsupported =>
         dsimp only [evalSymConstV2] at hC
         cases hLit : evalConstLit _ .zeroSized with
         | error _ => rw [hLit] at hC; cases hC
@@ -1702,12 +1707,47 @@ theorem evalSymConstV2_sound {bodyLocals : List MirTy}
             rw [hSup, Bool.not_true, Bool.false_and, ite_bool_false rfl, hDec]
     | rodataRef _ _ _ _ => cases hC
 
+private theorem symResolveDerefPlaceV2_sliceTail_single
+    {localsT : BinTree MirTy} {slotsT : BinTree SymSlotV2} {m : SymMemV2}
+    {lid : LocalId} {tail : List ProjectionElem} {ptrSv : SymValV2}
+    {elemTy : MirTy} {obs : List SymObligationV2}
+    (hRes : symResolveDerefPlaceV2 localsT slotsT m ⟨lid, .deref :: tail⟩ =
+      some (ptrSv, elemTy, true, obs)) :
+    ∃ e, tail = [e] := by
+  dsimp only [symResolveDerefPlaceV2] at hRes
+  cases hTy : binTreeGet? localsT lid with
+  | none => rw [hTy] at hRes; cases hRes
+  | some baseTy =>
+    rw [hTy] at hRes
+    cases hSl : binTreeGet? slotsT lid with
+    | none => rw [hSl] at hRes; cases hRes
+    | some sl =>
+      rw [hSl] at hRes
+      cases sl with
+      | dead | uninit _ | partialTuple _ => cases hRes
+      | val _ =>
+        dsimp only at hRes
+        cases hBase : asPtrOrRefTy? baseTy with
+        | none => rw [hBase] at hRes; cases hRes
+        | some r =>
+          rw [hBase] at hRes; dsimp only at hRes
+          cases tail with
+          | nil =>
+            dsimp only at hRes
+            cases hC : (!isUnsizedTy r.2.2 && (layoutOfTyV2 r.2.2).isSome) with
+            | false => rw [hC, ite_bool_false rfl] at hRes; cases hRes
+            | true => rw [hC, ite_bool_true rfl] at hRes; cases hRes
+          | cons ep rest =>
+            cases rest with
+            | cons _ _ => cases hRes
+            | nil => exact ⟨ep, rfl⟩
+
 private theorem readPlaceV2_deref_slice_ok {bodyLocals : List MirTy}
     {ls : List LocalSlot} {memState : MemoryState} {lid : LocalId}
     {isRef : Bool} {baseMut : Mutability} {elemTy : MirTy}
     {tail resolvedRest : List ProjectionElem} {sp : PtrVal} {slen : UInt64}
     {aid offOut : Nat} {v : Val}
-    (hTail : tail ≠ [])
+    (hTail : ∃ e, tail = [e])
     (hTy : Trusted.MirSemantics.getElem? bodyLocals lid =
       some (if isRef then MirTy.ref baseMut (.slice elemTy)
             else MirTy.rawPtr baseMut (.slice elemTy)))
@@ -1719,17 +1759,28 @@ private theorem readPlaceV2_deref_slice_ok {bodyLocals : List MirTy}
     (hLoad : loadIndirectV2 memState elemTy ⟨aid, offOut⟩ = .ok (some v)) :
     readPlaceV2 bodyLocals ls memState false ⟨lid, .deref :: tail⟩ =
       .ok (elemTy, some v, ls, memState) := by
-  have hNeEmpty : (!tail.isEmpty) = true := by
-    cases tail with
-    | nil => exact False.elim (hTail rfl)
-    | cons _ _ => rfl
+  let ⟨e, hEq⟩ := hTail
+  subst hEq
+  have hResSingle : ∃ rh, resolvedRest = [rh] := by
+    cases e with
+    | index l =>
+      dsimp only [resolveIndexProjsV2] at hIdx
+      cases hR : readIndexLocalV2 bodyLocals ls memState l with
+      | error _ => rw [hR] at hIdx; cases hIdx
+      | ok i => rw [hR] at hIdx; cases hIdx; exact ⟨_, rfl⟩
+    | deref | field _ _ | constantIndex _ _ _ | subslice _ _ _ | downcast _ | unsupported =>
+      dsimp only [resolveIndexProjsV2] at hIdx
+      cases hIdx
+      exact ⟨_, rfl⟩
+  let ⟨rh, hResEq⟩ := hResSingle
+  subst hResEq
   cases isRef with
   | true =>
     rw [ite_bool_true rfl] at hTy
     dsimp only [readPlaceV2]
     rw [hTy, hSlot]
     dsimp only
-    rw [ite_bool_false rfl, ite_bool_true hNeEmpty, hIdx]
+    rw [ite_bool_false rfl, ite_bool_true (show (![e].isEmpty) = true from rfl), hIdx]
     dsimp only [readDerefProjectedV2]
     rw [ite_bool_true (show isUnsizedTy (.slice elemTy) = true from rfl)]
     dsimp only [readDerefSliceV2]
@@ -1741,7 +1792,7 @@ private theorem readPlaceV2_deref_slice_ok {bodyLocals : List MirTy}
     dsimp only [readPlaceV2]
     rw [hTy, hSlot]
     dsimp only
-    rw [ite_bool_false rfl, ite_bool_true hNeEmpty, hIdx]
+    rw [ite_bool_false rfl, ite_bool_true (show (![e].isEmpty) = true from rfl), hIdx]
     dsimp only [readDerefProjectedV2]
     rw [ite_bool_true (show isUnsizedTy (.slice elemTy) = true from rfl)]
     dsimp only [readDerefSliceV2]
@@ -1846,13 +1897,13 @@ theorem symEvalOperandWithTreesV2_sound {bodyLocals : List MirTy}
                             resolvedRest, ⟨tail, hPEq, hResIdx⟩, hTy, hLsGet, hAddr,
                             hUns, hNotRef, hLay, hLt64, hPtrEv'⟩ := hDeref
                           rw [hEvPtr] at hPtrEv'; cases hPtrEv'
-                          have hTailNe : tail ≠ [] := by
-                            intro hNil; subst hNil; cases hResIdx; cases hAddr
+                          cases hPEq
+                          have hTailSingle :=
+                            symResolveDerefPlaceV2_sliceTail_single hRes
                           have hLoad := readMemPtrV2_of_nonRef_slice hUns hNotRef hLay
                             hLt64 (hRead)
-                          cases hPEq
                           exact ⟨ls, hWf, hConc,
-                            readPlaceV2_deref_slice_ok hTailNe hTy hLsGet hResIdx
+                            readPlaceV2_deref_slice_ok hTailSingle hTy hLsGet hResIdx
                               hAddr hLoad⟩
                     | bool _ | scalar _ | slicePtr _ _ | vec _ _ _ | boxPtr _ _
                     | rangeTo _ | rangeFrom _ | range _ _ | optionVal _ | char _
@@ -1942,7 +1993,7 @@ theorem symEvalOperandWithTreesV2_sound {bodyLocals : List MirTy}
                   | bool | int _ _ | unit | never | char | ordering | enum _
                   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _
                   | box _ | rangeTo _ | rangeFrom _ | range _ | option _
-                  | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+                  | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
                   | unsupported => cases hOp
         | constantIndex off minLen fromEnd =>
           dsimp only [symEvalOperandWithTreesV2] at hOp
@@ -1982,7 +2033,7 @@ theorem symEvalOperandWithTreesV2_sound {bodyLocals : List MirTy}
                     rw [Bool.false_and, ite_bool_false rfl, hRes]
                     dsimp only
                     rw [hProj]; rfl
-        | downcast _ | index _ | unsupported =>
+        | subslice _ _ _ | downcast _ | index _ | unsupported =>
           dsimp only [symEvalOperandWithTreesV2] at hOp
           rw [binTreeGet?_ofList] at hOp
           cases hTy : Trusted.MirSemantics.getElem? bodyLocals lid with
@@ -2359,9 +2410,10 @@ theorem symEvalOperandWithTreesV2_sound {bodyLocals : List MirTy}
               | bool | int _ _ | unit | never | char | ordering | enum _
               | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _
               | box _ | rangeTo _ | rangeFrom _ | range _ | option _
-              | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
+              | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | adtEnum _ _
               | unsupported => cases hOp
-        | deref | constantIndex _ _ _ | downcast _ | index _ | unsupported =>
+        | deref | constantIndex _ _ _ | subslice _ _ _ | downcast _ | index _
+        | unsupported =>
           cases hOp
 
 theorem symEvalOperandsWithTreesV2_sound {bodyLocals : List MirTy}

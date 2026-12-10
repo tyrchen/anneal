@@ -10,3 +10,9 @@
 # `--base-url` so that links always match where GitHub Pages mounts the site.
 base_url = "https://anneal.rs"
 title = "Anneal"
+description = "Formal verification and optimization for Rust programs in Lean 4."
+
+# Keep feeds section-scoped (enabled only on `content/blog/_index.md`) so
+# non-blog pages never pollute subscribers' blog feeds.
+generate_feeds = false
+feed_filenames = ["atom.xml", "rss.xml"]

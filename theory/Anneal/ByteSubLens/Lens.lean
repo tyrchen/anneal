@@ -777,7 +777,7 @@ private inductive PutInvData (L : ByteSubLens) (m m' : MemoryState)
             (alloc.bytes.take L.offset ++ bs ++
               alloc.bytes.drop (L.offset + bs.length))
             alloc.live)
-          m.allocations)) : PutInvData L m m' bs
+          m.allocations) m.exposedAllocs) : PutInvData L m m' bs
 
 private theorem byteSubLens_get_inversion (L : ByteSubLens) (m : MemoryState)
     (bs : List AllocByte) (hGet : byteSubLensGet L m = some bs) :
@@ -861,7 +861,7 @@ private theorem byteSubLens_put_inversion (L : ByteSubLens)
                   (a.bytes.take L.offset ++ bs ++
                     a.bytes.drop (L.offset + bs.length))
                   a.live)
-                m.allocations) :=
+                m.allocations) m.exposedAllocs :=
           @Mutability.casesOn
             (fun mu =>
               (match match mu with
@@ -873,7 +873,7 @@ private theorem byteSubLens_put_inversion (L : ByteSubLens)
                         (a.bytes.take L.offset ++ bs ++
                           a.bytes.drop (L.offset + bs.length))
                         a.live)
-                      m.allocations)) with
+                      m.allocations) m.exposedAllocs) with
                 | .ok mx => some mx
                 | .error _ => none) = some m' →
               mu = .mut ∧
@@ -883,7 +883,7 @@ private theorem byteSubLens_put_inversion (L : ByteSubLens)
                     (a.bytes.take L.offset ++ bs ++
                       a.bytes.drop (L.offset + bs.length))
                     a.live)
-                  m.allocations))
+                  m.allocations) m.exposedAllocs)
             a.mutability
             (fun hBad => by nomatch hBad)
             (fun hOk => by injection hOk with hM; exact ⟨rfl, hM.symm⟩)
@@ -940,7 +940,7 @@ theorem byteSubLens_get_put (L : ByteSubLens) (m : MemoryState)
     change some (MemoryState.mk m.nextAllocId
       (replaceAllocationComp
         (Allocation.mk a.allocId a.alignLog2 .mut a.bytes a.live)
-        m.allocations)) = some m
+        m.allocations) m.exposedAllocs) = some m
     rw [hAId, replaceAllocationComp_self L.allocId m.allocations a hFind]
 
 /-- PutGet law: reading after a successful `byteSubLensPut` yields the exact
@@ -1172,6 +1172,7 @@ theorem byteSubLens_put_succeeds_of_get (L : ByteSubLens) (m : MemoryState)
           (a.bytes.take L.offset ++ newSlice ++
             a.bytes.drop (L.offset + newSlice.length)) a.live)
         m.allocations
+      exposedAllocs := m.exposedAllocs
     }
     have hWB : writeBytesComp m ⟨L.allocId, L.offset⟩ L.alignLog2 newSlice =
         .ok mOut := by

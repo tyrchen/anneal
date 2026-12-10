@@ -9,6 +9,8 @@
 module
 prelude
 public import Anneal.F2Simd
+public import Anneal.Simd.Layout
+public import Anneal.Simd.Codec
 
--- Unbundled domain-scoped umbrella for F2-linear and SIMD certificate
+-- Unbundled domain-scoped umbrella for F2-linear and packed SIMD vector
 -- verification.

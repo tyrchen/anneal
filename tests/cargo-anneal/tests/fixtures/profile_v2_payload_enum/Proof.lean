@@ -127,14 +127,14 @@ private theorem findAllocation_in_valid_prefix {ext : List Allocation} :
 private theorem extractCallerMemory_append_eq {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation}
     (hCM : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨nid', cm.allocations ++ ext⟩ = cm := by
+    extractCallerMemory cm ⟨nid', cm.allocations ++ ext, []⟩ = cm := by
   cases cm with
   | mk allocs =>
     have hFind := findAllocation_in_valid_prefix (ext := ext) [] allocs
       (fun _ hs => by cases hs) hCM
     have hLoop : ∀ xs : List Allocation,
         (∀ a ∈ xs, findAllocation a.allocId (allocs ++ ext) = some a) →
-        extractCallerAllocations ⟨nid', allocs ++ ext⟩ xs = xs := by
+        extractCallerAllocations ⟨nid', allocs ++ ext, []⟩ xs = xs := by
       intro xs hF
       induction xs with
       | nil => rfl
@@ -570,14 +570,16 @@ private theorem rv_binop {bl : List MirTy} {locals l1 l2 : List LocalSlot}
   have hGen : ∀ op' : BinOp, op' = .eq ∨ op' = .gt ∨ op' = .add →
       evalRvalueV2 bl locals mem dstTy (.binaryOp op' lhs rhs) =
         (match evalPrimitiveOperandV2 bl locals mem lhs with
-         | .error k => .error k
          | .ok (lVal, locals1, mem1) =>
            match evalPrimitiveOperandV2 bl locals1 mem1 rhs with
            | .error k => .error k
            | .ok (rVal, locals2, mem2) =>
              match evalBinOp op' lVal rVal with
              | .error k => .error k
-             | .ok res => .ok (res, locals2, mem2)) := by
+             | .ok res => .ok (res, locals2, mem2)
+         | .error .unsupported =>
+           evalFloatBinOpRvalueV2 bl locals mem dstTy op' lhs rhs
+         | .error k => .error k) := by
     intro op' h
     cases h with
     | inl h => subst h; rfl

@@ -497,17 +497,17 @@ abbrev execIsAligned (a : Allocation) (offset alignLog2 : Nat) : Bool :=
         | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
         | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
         | .struct_ _ _
-        | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
+        | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
       | .bool | .unit | .never | .char | .ordering | .enum _ | .tuple _
       | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
       | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
       | .struct_ _ _
-      | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
+      | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
     | [] | [_] | _ :: _ :: _ :: _ => none
   | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .array _ _ | .vec _ | .box _
   | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
   | .struct_ _ _
-  | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
+  | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => none
 
 /-- Computable mirror of `Trusted.MirSemantics.leBytesOfNat`. -/
 @[expose] def execLeBytesOfNat (n value : Nat) : List UInt8 :=
@@ -646,19 +646,19 @@ abbrev execIsAligned (a : Allocation) (offset alignLog2 : Nat) : Bool :=
           | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
           | .struct_ _ _
           | .recAdt _ _ | .recSelf _ | .adtEnum _ _
-          | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
+          | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
         | .bool | .unit | .never | .char | .ordering | .enum _ | .tuple _
         | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
         | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
         | .struct_ _ _
         | .recAdt _ _ | .recSelf _ | .adtEnum _ _
-        | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
+        | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
       | [] | [_] | _ :: _ :: _ :: _ => .error .unsupported
     | .never | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
     | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
     | .struct_ _ _
     | .recAdt _ _ | .recSelf _ | .adtEnum _ _
-    | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
+    | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter => .error .unsupported
 
 /-- Non-overflow-pair layout arm of `execDecodeVal`. -/
 @[expose] def execDecodeValFallback (endian : TargetEndian) (ty : MirTy)
@@ -714,20 +714,20 @@ abbrev execIsAligned (a : Allocation) (offset alignLog2 : Nat) : Bool :=
         | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
         | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
         | .struct_ _ _
-        | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
+        | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
           execDecodeValFallback endian ty bytes
       | .bool | .unit | .never | .char | .ordering | .enum _ | .tuple _
       | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
       | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
       | .struct_ _ _
-      | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
+      | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
         execDecodeValFallback endian ty bytes
     | [] | [_] | _ :: _ :: _ :: _ => execDecodeValFallback endian ty bytes
   | .bool | .int _ _ | .unit | .char | .ordering | .enum _
   | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .vec _ | .box _ | .array _ _
   | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .unsupported
   | .struct_ _ _
-  | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
+  | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter =>
     execDecodeValFallback endian ty bytes
 
 /-- Computable mirror of `Trusted.MirSemantics.loadIndirect`. -/
@@ -964,7 +964,7 @@ theorem execLayoutOfTy_eq (ty : MirTy) : execLayoutOfTy ty = layoutOfTy ty := by
   | bool | unit | never | char | ordering | ref _ _ | rawPtr _ _ | slice _
   | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _ | option _
   | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => rfl
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => rfl
   | int w _ =>
     dsimp only [execLayoutOfTy, layoutOfTy]
     rw [execIntLayout_eq w]
@@ -997,11 +997,11 @@ theorem execLayoutOfTy_eq (ty : MirTy) : execLayoutOfTy ty = layoutOfTy ty := by
           | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _ | array _ _
           | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported
           | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-          | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases r' <;> rfl
+          | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter => cases r' <;> rfl
       | bool | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
       | rangeFrom _ | range _ | option _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
       | unsupported =>
         cases r with
         | nil => rfl
@@ -1174,12 +1174,12 @@ theorem execEncodeVal_eq (endian : TargetEndian) (ty : MirTy) (v : Val) :
             | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _ | array _ _
             | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported
             | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-            | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+            | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
               dsimp only; cases r' <;> cases v <;> rfl
         | bool | unit | never | char | ordering | enum _ | tuple _
         | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
         | rangeFrom _ | range _ | option _ | struct_ _ _
-        | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+        | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
         | unsupported =>
           dsimp only
           cases r with
@@ -1187,7 +1187,7 @@ theorem execEncodeVal_eq (endian : TargetEndian) (ty : MirTy) (v : Val) :
           | cons _ r' => cases r' <;> cases v <;> rfl
     | never | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _
     | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _
-    | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+    | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
     | unsupported =>
       dsimp only
 
@@ -1239,7 +1239,7 @@ theorem execDecodeVal_eq (endian : TargetEndian) (ty : MirTy) (bytes : List Allo
   | bool | int _ _ | unit | char | ordering | enum _ | ref _ _ | rawPtr _ _
   | slice _ | vec _ | box _ | str | array _ _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter =>
     dsimp only [execDecodeVal, decodeVal]
     apply execDecodeVal_layout_arm_eq
   | tuple fs =>
@@ -1290,7 +1290,7 @@ theorem execDecodeVal_eq (endian : TargetEndian) (ty : MirTy) (bytes : List Allo
           | int _ _ | unit | never | char | ordering | enum _ | tuple _
           | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _
           | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _
-          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
           | unsupported =>
             cases r' with
             | nil =>
@@ -1302,7 +1302,7 @@ theorem execDecodeVal_eq (endian : TargetEndian) (ty : MirTy) (bytes : List Allo
       | bool | unit | never | char | ordering | enum _ | tuple _
       | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
       | rangeFrom _ | range _ | option _ | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter
       | unsupported =>
         cases r with
         | nil =>

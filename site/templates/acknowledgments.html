@@ -7,17 +7,11 @@ license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
 This file may not be copied, modified, or distributed except according to
 those terms.
 -#}
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ page.title }} &middot; {{ config.title }}</title>
-  <link rel="icon" type="image/svg+xml" href="{{ get_url(path='favicon.svg') }}">
-  <link rel="alternate" type="text/markdown" href="{{ get_url(path='llms.txt') }}" title="LLM Documentation Index">
-  <link rel="stylesheet" href="{{ get_url(path='style.css') }}">
-</head>
-<body>
+{% extends "base.html" %}
+{% block title %}{{ page.title }} &middot; {{ config.title }}{% endblock %}
+{% block og_title %}{{ page.title }} · {{ config.title }}{% endblock %}
+{% block twitter_title %}{{ page.title }} · {{ config.title }}{% endblock %}
+{% block body %}
   <header class="subpage-header">
     <a class="back-link" href="{{ get_url(path='@/_index.md') }}">&larr; anneal</a>
     <h1>{{ page.title }}</h1>
@@ -26,5 +20,4 @@ those terms.
     {{ page.content | safe }}
   </main>
   {% include "partials/colophon.html" %}
-</body>
-</html>
+{% endblock %}

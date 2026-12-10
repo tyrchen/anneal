@@ -535,8 +535,9 @@ mutual
     | .rangeTo p | .rangeFrom p | .range p | .option p =>
       tyDynTraitIdsAdmittedV2 vtables p
     | .recAdt _ defn => tyDynTraitIdsAdmittedV2 vtables defn
-    | .bool | .int _ _ | .nonZero _ _ | .float _ | .unit | .never | .char | .str
-    | .fmtFormatter | .ordering | .enum _ | .recSelf _ | .unsupported => true
+    | .bool | .int _ _ | .nonZero _ _ | .float _ | .simd _ _ _ | .unit | .never
+    | .char | .str | .fmtFormatter | .ordering | .enum _ | .recSelf _
+    | .unsupported => true
 
   /-- Elementwise `tyDynTraitIdsAdmittedV2`. -/
   noncomputable def tyListDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
@@ -551,7 +552,8 @@ end
 noncomputable def projElemDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
     ProjectionElem → Bool
   | .field _ ty => tyDynTraitIdsAdmittedV2 vtables ty
-  | .deref | .constantIndex _ _ _ | .downcast _ | .index _ | .unsupported =>
+  | .deref | .constantIndex _ _ _ | .subslice _ _ _ | .downcast _ | .index _
+  | .unsupported =>
     true
 
 /-- Check `tyDynTraitIdsAdmittedV2` across all projections in `place`. -/
@@ -620,6 +622,12 @@ noncomputable def stmtDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
     placeDynTraitIdsAdmittedV2 vtables dst &&
       rvalueDynTraitIdsAdmittedV2 vtables rv
   | .placeMention p => placeDynTraitIdsAdmittedV2 vtables p
+  | .intrinsicAssume cond => operandDynTraitIdsAdmittedV2 vtables cond
+  | .intrinsicCopyNonoverlapping elem src dst count =>
+    tyDynTraitIdsAdmittedV2 vtables elem &&
+      operandDynTraitIdsAdmittedV2 vtables src &&
+      operandDynTraitIdsAdmittedV2 vtables dst &&
+      operandDynTraitIdsAdmittedV2 vtables count
   | .storageLive _ | .storageDead _ | .nop | .unsupported => true
 
 /-- Check `tyDynTraitIdsAdmittedV2` on every `MirTy` carried by a
@@ -679,7 +687,8 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .cellNew ty | .cellAsPtr ty | .cellGet ty | .cellSet ty
   | .cellReplace ty | .cellGetMut ty | .cellIntoInner ty
   | .arrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
-  | .partialEqNe ty | .scalarClone ty =>
+  | .partialEqNe ty | .scalarClone ty
+  | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
   | .tryBranchResult ok err | .fromResidualResult ok err =>
     tyDynTraitIdsAdmittedV2 vtables ok && tyDynTraitIdsAdmittedV2 vtables err

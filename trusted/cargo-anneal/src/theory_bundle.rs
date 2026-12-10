@@ -31,15 +31,15 @@ pub const THEORY_BUNDLE_MANIFEST: &str = "theory/bundle-manifest.json";
 /// Names the legacy checked-in JSON theory bundle path, which must stay absent
 /// from clean repository checkouts now that `build.rs` emits into `$OUT_DIR`.
 pub const LEGACY_THEORY_BUNDLE_DESTINATION: &str =
-    "trusted/anneal-lean-host/src/bundled_theory.json";
+    "trusted/cargo-anneal/src/bundled_theory.json";
 
 /// Names the repository-relative path used strictly for transient standalone
 /// `.crate` packaging snapshots (`regenerate_bundle --stage-package`).
 pub const PACKAGED_THEORY_BUNDLE_DESTINATION: &str =
-    "trusted/anneal-lean-host/packaged/bundled_theory.json";
+    "trusted/cargo-anneal/packaged/bundled_theory.json";
 
 /// Names the crate-relative path of the standalone `.crate` theory snapshot
-/// inside `anneal-lean-host`.
+/// inside `cargo-anneal`.
 pub const PACKAGED_THEORY_BUNDLE_CRATE_REL: &str = "packaged/bundled_theory.json";
 
 pub(crate) const REQUIRED_THEORY_BUNDLE_PATH: &str = "theory/Anneal/MirWp.lean";
@@ -121,7 +121,7 @@ pub struct BundledTheory {
 ///
 /// Validates that every existing parent component of
 /// [`PACKAGED_THEORY_BUNDLE_DESTINATION`] under `root` is a regular directory
-/// (not a symlink), creates `trusted/anneal-lean-host/packaged` if absent, and
+/// (not a symlink), creates `trusted/cargo-anneal/packaged` if absent, and
 /// validates that [`PACKAGED_THEORY_BUNDLE_DESTINATION`] itself, if present,
 /// is a regular file.
 pub fn prepare_packaged_theory_destination(
@@ -333,7 +333,7 @@ pub struct TheoryBuildScriptPlan {
 }
 
 /// Resolve workspace-vs-standalone mode, fail-closed theory bundle checks, and
-/// Cargo `rerun-if-changed` paths for `trusted/anneal-lean-host/build.rs`.
+/// Cargo `rerun-if-changed` paths for `trusted/cargo-anneal/build.rs`.
 #[allow(dead_code)]
 pub fn resolve_build_script_theory_bundle(
     manifest_dir: &Path,
@@ -381,15 +381,15 @@ pub fn resolve_build_script_theory_bundle(
             if perms.is_none() {
                 return Err(BundleError::Policy(format!(
                     "packaged/ directory exists without {PACKAGED_THEORY_BUNDLE_CRATE_REL}; \
-                     remove trusted/anneal-lean-host/packaged first (for example: \
-                     rm -rf trusted/anneal-lean-host/packaged)"
+                     remove trusted/cargo-anneal/packaged first (for example: \
+                     rm -rf trusted/cargo-anneal/packaged)"
                 )));
             }
             let staged = fs::read(&pkg_path).map_err(BundleError::Io)?;
             if staged != rendered_json.as_bytes() {
                 return Err(BundleError::Policy(format!(
                     "{} is stale relative to canonical workspace sources; \
-                     remove trusted/anneal-lean-host/packaged first \
+                     remove trusted/cargo-anneal/packaged first \
                      (cargo run -p cargo-anneal --example regenerate_bundle \
                      cannot run while stale packaged/ exists), then re-stage \
                      with --stage-package if publishing",
@@ -404,7 +404,7 @@ pub fn resolve_build_script_theory_bundle(
             validate_destination_path(manifest_dir, PACKAGED_THEORY_BUNDLE_CRATE_REL)?;
         if perms.is_none() {
             return Err(BundleError::Policy(format!(
-                "missing {} for standalone anneal-lean-host crate build",
+                "missing {} for standalone cargo-anneal crate build",
                 pkg_path.display()
             )));
         }
@@ -419,7 +419,7 @@ mod tests {
     use super::*;
 
     fn seed_synthetic_workspace_fixture(dest: &Path) -> PathBuf {
-        let manifest_dir = dest.join("trusted/anneal-lean-host");
+        let manifest_dir = dest.join("trusted/cargo-anneal");
         fs::create_dir_all(manifest_dir.join("src")).unwrap();
         let trusted_root = dest.join("trusted/lean/Trusted.lean");
         fs::create_dir_all(trusted_root.parent().unwrap()).unwrap();
@@ -477,7 +477,7 @@ mod tests {
         let err = resolve_build_script_theory_bundle(&manifest_dir).unwrap_err();
         assert!(
             err.to_string().contains("packaged/ directory exists without")
-                && err.to_string().contains("rm -rf trusted/anneal-lean-host/packaged"),
+                && err.to_string().contains("rm -rf trusted/cargo-anneal/packaged"),
             "{err}"
         );
 
@@ -487,7 +487,7 @@ mod tests {
         let err = resolve_build_script_theory_bundle(&manifest_dir).unwrap_err();
         assert!(
             err.to_string().contains("is stale relative to canonical workspace sources")
-                && err.to_string().contains("remove trusted/anneal-lean-host/packaged first"),
+                && err.to_string().contains("remove trusted/cargo-anneal/packaged first"),
             "{err}"
         );
 
@@ -557,9 +557,9 @@ mod tests {
         let valid = parse_bundled_theory(&valid_json).unwrap();
 
         // Even if the unpacked directory happens to end in
-        // `trusted/anneal-lean-host`, the absence of canonical TCB Lean roots
+        // `trusted/cargo-anneal`, the absence of canonical TCB Lean roots
         // keeps it in standalone mode.
-        let manifest_dir = tmp.path().join("unpacked/trusted/anneal-lean-host");
+        let manifest_dir = tmp.path().join("unpacked/trusted/cargo-anneal");
         fs::create_dir_all(manifest_dir.join("src")).unwrap();
         assert!(!is_anneal_workspace(&manifest_dir, &manifest_dir.join("../..")));
 

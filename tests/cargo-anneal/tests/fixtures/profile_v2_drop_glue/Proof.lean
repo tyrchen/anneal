@@ -257,14 +257,14 @@ private theorem findAllocation_in_valid_prefix {ext : List Allocation} :
 private theorem extractCallerMemory_append_eq {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation}
     (hCM : validCallerMemory cm = true) :
-    extractCallerMemory cm ⟨nid', cm.allocations ++ ext⟩ = cm := by
+    extractCallerMemory cm ⟨nid', cm.allocations ++ ext, []⟩ = cm := by
   cases cm with
   | mk allocs =>
     have hFind := findAllocation_in_valid_prefix (ext := ext) [] allocs
       (fun _ hs => by cases hs) hCM
     have hLoop : ∀ xs : List Allocation,
         (∀ a ∈ xs, findAllocation a.allocId (allocs ++ ext) = some a) →
-        extractCallerAllocations ⟨nid', allocs ++ ext⟩ xs = xs := by
+        extractCallerAllocations ⟨nid', allocs ++ ext, []⟩ xs = xs := by
       intro xs hF
       induction xs with
       | nil => rfl
@@ -353,7 +353,7 @@ followed by the live callee allocations in `ext`. -/
 private theorem extractReturnMemoryV2_append {cm : CallerMemory}
     {nid' : Nat} {ext : List Allocation} {locals : List LocalSlot}
     (hCM : validCallerMemory cm = true) :
-    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext⟩ locals =
+    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ ext, []⟩ locals =
       ⟨cm.allocations ++ calleeLiveAllocations (allocIdsOf cm.allocations)
         (frameLocalAllocIds locals) ext⟩ := by
   unfold extractReturnMemoryV2
@@ -459,7 +459,7 @@ private theorem writeBytes_ok {m : MemoryState} {place : MemPlace}
           a.bytes.take place.offset ++ bs ++
             a.bytes.drop (place.offset + bs.length),
           a.live⟩
-        m.allocations⟩ := by
+        m.allocations, m.exposedAllocs⟩ := by
   unfold writeBytes
   rw [hFind]; dsimp only
   rw [ite_bool_false (Nat.beq bs.length 0) hBs]
@@ -502,7 +502,7 @@ private theorem deallocateStack_ok {m : MemoryState} {place : MemPlace}
     deallocateStack m place =
       .ok ⟨m.nextAllocId, replaceAllocation
         ⟨a.allocId, a.alignLog2, a.mutability, a.bytes, false⟩
-        m.allocations⟩ := by
+        m.allocations, m.exposedAllocs⟩ := by
   unfold deallocateStack
   rw [ite_bool_false (!Nat.beq place.offset 0) (by rw [hOff]; rfl)]
   rw [hFind]; dsimp only
@@ -842,7 +842,7 @@ private theorem promoteLocalToMemory_imm_ok {bodyLocals : List MirTy}
     (hStore : storeIndirectV2
       ⟨mem.nextAllocId + 1, mem.allocations ++
         [⟨mem.nextAllocId, lay.alignLog2, .mut,
-          List.replicate lay.size .uninit, true⟩]⟩
+          List.replicate lay.size .uninit, true⟩], mem.exposedAllocs⟩
       localTy ⟨mem.nextAllocId, 0⟩ val = .ok mem2)
     (hSet : Trusted.MirSemantics.setElem? locals src
       (.indirect ⟨mem.nextAllocId, 0⟩) = some locals1) :
@@ -1286,14 +1286,14 @@ private theorem readVec_mem2 (cm : CallerMemory) (b : AllocByte)
     (hBuf : ownedHeapBufValidInMem
       ⟨(entryMemoryWithCaller cm).nextAllocId + 2, cm.allocations ++
         [aBuf (entryMemoryWithCaller cm).nextAllocId b true,
-         aVec (entryMemoryWithCaller cm).nextAllocId len]⟩
+         aVec (entryMemoryWithCaller cm).nextAllocId len], []⟩
       reqMut (.int .i8 false)
       ⟨some ((entryMemoryWithCaller cm).nextAllocId + 0), 0, .isize⟩ 1 n =
       .ok ()) :
     let m : MemoryState :=
       ⟨(entryMemoryWithCaller cm).nextAllocId + 2, cm.allocations ++
         [aBuf (entryMemoryWithCaller cm).nextAllocId b true,
-         aVec (entryMemoryWithCaller cm).nextAllocId len]⟩
+         aVec (entryMemoryWithCaller cm).nextAllocId len], []⟩
     refValidInMem m (if reqMut then .mut else .shared) (.vec (.int .i8 false))
         (.ptr ⟨some ((entryMemoryWithCaller cm).nextAllocId + 1),
           UInt64.ofNat 0, .isize⟩) = .ok () ∧
@@ -1337,7 +1337,7 @@ private theorem bufValid (cm : CallerMemory) (b : AllocByte) (len : UInt8)
     ownedHeapBufValidInMem
       ⟨(entryMemoryWithCaller cm).nextAllocId + 2, cm.allocations ++
         [aBuf (entryMemoryWithCaller cm).nextAllocId b true,
-         aVec (entryMemoryWithCaller cm).nextAllocId len]⟩
+         aVec (entryMemoryWithCaller cm).nextAllocId len], []⟩
       isMut (.int .i8 false)
       ⟨some ((entryMemoryWithCaller cm).nextAllocId + 0), 0, .isize⟩ 1 n =
       .ok () := by
@@ -1350,67 +1350,67 @@ private theorem bufValid (cm : CallerMemory) (b : AllocByte) (len : UInt8)
 
 private noncomputable def s0 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 0 0 [.immediate none, .dead, .dead, .dead, .dead]
-    ⟨nid + 0, cm.allocations⟩
+    ⟨nid + 0, cm.allocations, []⟩
 
 private noncomputable def s1 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 0 1 [.immediate none, .immediate none, .dead, .dead, .dead]
-    ⟨nid + 0, cm.allocations⟩
+    ⟨nid + 0, cm.allocations, []⟩
 
 private noncomputable def s2 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 1 0
     [.immediate none, .immediate (some (.vec ⟨some (nid + 0), 0, .isize⟩ 1 0)),
      .dead, .dead, .dead]
-    ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true]⟩
+    ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true], []⟩
 
 private noncomputable def s3 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 1 2
     [.immediate none, .immediate (some (.vec ⟨some (nid + 0), 0, .isize⟩ 1 0)),
      .immediate (some .unit), .immediate none, .dead]
-    ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true]⟩
+    ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true], []⟩
 
 private noncomputable def s4 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 1 3
     [.immediate none, .indirect ⟨nid + 1, 0⟩, .immediate (some .unit),
      vecRef nid, .dead]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0], []⟩
 
 private noncomputable def s5 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 2 0
     [.immediate none, .indirect ⟨nid + 1, 0⟩, .immediate (some .unit),
      .immediate none, .dead]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
 
 private noncomputable def s6 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 2 3
     [.immediate none, .indirect ⟨nid + 1, 0⟩, .dead, .dead, .immediate none]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
 
 private noncomputable def s7 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 2 4
     [.immediate none, .indirect ⟨nid + 1, 0⟩, .dead, .dead, vecRef nid]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
 
 private noncomputable def s8 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 3 0
     [.immediate (some retU1), .indirect ⟨nid + 1, 0⟩, .dead, .dead,
      .immediate none]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
 
 private noncomputable def s9 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 3 1
     [.immediate (some retU1), .indirect ⟨nid + 1, 0⟩, .dead, .dead, .dead]
-    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+    ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
 
 private noncomputable def s10 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 4 0
     [.immediate (some retU1), .indirect ⟨nid + 1, 0⟩, .dead, .dead, .dead]
     ⟨nid + 2, cm.allocations ++
-      [aBuf nid (.init 9 none) false, aVecUninit nid true]⟩
+      [aBuf nid (.init 9 none) false, aVecUninit nid true], []⟩
 
 private noncomputable def s11 (cm : CallerMemory) (nid : Nat) : State :=
   st cm 4 1 [.immediate (some retU1), .dead, .dead, .dead, .dead]
     ⟨nid + 2, cm.allocations ++
-      [aBuf nid (.init 9 none) false, aVecUninit nid false]⟩
+      [aBuf nid (.init 9 none) false, aVecUninit nid false], []⟩
 
 /-- `bb0`: `_1 = Vec::with_capacity(1)` allocates a 1-byte buffer. -/
 private theorem tr_withCap (cm : CallerMemory) :
@@ -1418,13 +1418,13 @@ private theorem tr_withCap (cm : CallerMemory) :
       (s1 cm (entryMemoryWithCaller cm).nextAllocId) =
       .step (s2 cm (entryMemoryWithCaller cm).nextAllocId) := by
   let nid := (entryMemoryWithCaller cm).nextAllocId
-  have hCall : execCoreCallOpWithMem ⟨nid + 0, cm.allocations⟩
+  have hCall : execCoreCallOpWithMem ⟨nid + 0, cm.allocations, []⟩
       (.vecWithCapacity (.int .i8 false))
       [(.int .isize false,
         .scalar ⟨.isize, false, truncateBits .isize (BitVec.ofNat 128 1)⟩)]
       (.vec (.int .i8 false)) =
       .ok (.vec ⟨some (nid + 0), 0, .isize⟩ 1 0,
-        ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true]⟩) := by
+        ⟨nid + 1, cm.allocations ++ [aBuf nid .uninit true], []⟩) := by
     unfold execCoreCallOpWithMem execCoreCallOpWithMemOutcome
       execAllocCoreCallOutcome evalVecWithCapacityOutcome
     rfl
@@ -1441,10 +1441,10 @@ private theorem tr_refMut (cm : CallerMemory) :
     (x := ⟨nid + 1, 3, .mut, List.replicate 24 .uninit, true⟩) rfl).2
   have hStore : storeIndirectV2
       ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true,
-        ⟨nid + 1, 3, .mut, List.replicate 24 .uninit, true⟩]⟩
+        ⟨nid + 1, 3, .mut, List.replicate 24 .uninit, true⟩], []⟩
       (.vec (.int .i8 false)) ⟨nid + 1, 0⟩
       (.vec ⟨some (nid + 0), 0, .isize⟩ 1 0) =
-      .ok ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0]⟩ := by
+      .ok ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0], []⟩ := by
     refine storeIndirectV2_ok layoutOfTyV2_vec_u8
       (encodeValV2_vec_u8 (nid + 0) 1 0) ?_
     rw [writeBytes_ok _ rfl hFindV0 rfl rfl rfl rfl]
@@ -1455,10 +1455,10 @@ private theorem tr_refMut (cm : CallerMemory) :
     rfl
   have hStore' : storeIndirectV2
       ⟨nid + 2, (cm.allocations ++ [aBuf nid .uninit true]) ++
-        [⟨nid + 1, 3, .mut, List.replicate 24 .uninit, true⟩]⟩
+        [⟨nid + 1, 3, .mut, List.replicate 24 .uninit, true⟩], []⟩
       (.vec (.int .i8 false)) ⟨nid + 1, 0⟩
       (.vec ⟨some (nid + 0), 0, .isize⟩ 1 0) =
-      .ok ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0]⟩ := by
+      .ok ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0], []⟩ := by
     rw [List.append_assoc]; exact hStore
   have hRef := (readVec_mem2 cm .uninit 0 0 true rfl
     (bufValid cm .uninit 0 0 true rfl rfl)).1
@@ -1477,10 +1477,10 @@ private theorem tr_push (cm : CallerMemory) :
   have hFind := mem2_find (cm := cm) (b := .uninit) (bl := true)
     (x := aVec nid 0) rfl
   have hWrBuf : writeBytes
-      ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0]⟩
+      ⟨nid + 2, cm.allocations ++ [aBuf nid .uninit true, aVec nid 0], []⟩
       ⟨nid + 0, UInt64.toNat 0⟩ 0 [.init 9 none] =
       .ok ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) true, aVec nid 0]⟩ := by
+        [aBuf nid (.init 9 none) true, aVec nid 0], []⟩ := by
     rw [writeBytes_ok _ rfl hFind.1 rfl rfl rfl rfl]
     dsimp only
     rw [replaceAllocation_append_nid rfl]
@@ -1489,12 +1489,12 @@ private theorem tr_push (cm : CallerMemory) :
   have hFindV1 := (mem2_find (cm := cm) (b := .init 9 none) (bl := true)
     (x := aVec nid 0) rfl).2
   have hWrVec : writeVecToRef
-      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 0]⟩
+      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 0], []⟩
       ⟨some (nid + 1), UInt64.ofNat 0, .isize⟩
       ⟨.int .i8 false, ⟨some (nid + 0), 0, .isize⟩, 1,
         UInt64.ofNat (UInt64.toNat 0 + 1)⟩ =
       .ok ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) true, aVec nid 1]⟩ := by
+        [aBuf nid (.init 9 none) true, aVec nid 1], []⟩ := by
     refine writeVecToRef_u8_ok
       (storeIndirectV2_ok layoutOfTyV2_vec_u8
         (encodeValV2_vec_u8 (nid + 0) 1 1) ?_)
@@ -1541,10 +1541,10 @@ private theorem tr_drop (cm : CallerMemory) :
   have hFind := mem2_find (cm := cm) (b := .init 9 none) (bl := true)
     (x := aVec nid 1) rfl
   have hRetire : deallocateStack
-      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1]⟩
+      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) true, aVec nid 1], []⟩
       ⟨nid + 0, 0⟩ =
       .ok ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) false, aVec nid 1]⟩ := by
+        [aBuf nid (.init 9 none) false, aVec nid 1], []⟩ := by
     rw [deallocateStack_ok _ rfl hFind.1 rfl rfl]
     rw [replaceAllocation_append_nid rfl]
     rw [replaceAllocation_cons_eq (natBeq_add_eq nid 0 0 rfl)]
@@ -1554,10 +1554,10 @@ private theorem tr_drop (cm : CallerMemory) :
   have hFindV := (mem2_find (cm := cm) (b := .init 9 none) (bl := false)
     (x := aVec nid 1) rfl).2
   have hDeinit : deinitIndirectV2
-      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) false, aVec nid 1]⟩
+      ⟨nid + 2, cm.allocations ++ [aBuf nid (.init 9 none) false, aVec nid 1], []⟩
       (.vec (.int .i8 false)) ⟨nid + 1, 0⟩ =
       .ok ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) false, aVecUninit nid true]⟩ := by
+        [aBuf nid (.init 9 none) false, aVecUninit nid true], []⟩ := by
     unfold deinitIndirectV2
     rw [layoutOfTyV2_vec_u8]; dsimp only
     apply writeUninit_ok
@@ -1580,10 +1580,10 @@ private theorem tr_deadV (cm : CallerMemory) :
     (x := aVecUninit nid true) rfl).2
   have hDealloc : deallocateStack
       ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) false, aVecUninit nid true]⟩
+        [aBuf nid (.init 9 none) false, aVecUninit nid true], []⟩
       ⟨nid + 1, 0⟩ =
       .ok ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) false, aVecUninit nid false]⟩ := by
+        [aBuf nid (.init 9 none) false, aVecUninit nid false], []⟩ := by
     rw [deallocateStack_ok _ rfl hFind rfl rfl]
     rw [replaceAllocation_append_nid rfl]
     rw [replaceAllocation_cons_ne (natBeq_add_ne nid 0 1 rfl)]
@@ -1601,7 +1601,7 @@ private theorem tr_return (cm : CallerMemory)
   let nid := (entryMemoryWithCaller cm).nextAllocId
   have hMem : extractReturnMemoryV2 cm
       ⟨nid + 2, cm.allocations ++
-        [aBuf nid (.init 9 none) false, aVecUninit nid false]⟩
+        [aBuf nid (.init 9 none) false, aVecUninit nid false], []⟩
       [.immediate (some retU1), .dead, .dead, .dead, .dead] = cm := by
     rw [extractReturnMemoryV2_append hCM]
     rw [calleeLive_cons_dead (a := aBuf nid (.init 9 none) false) rfl]

@@ -388,7 +388,7 @@ theorem structLayout_beq_self (l : StructLayout) :
 /-- `AdtTagEncoding.beq` is reflexive. -/
 theorem adtTagEncoding_beq_self : ∀ e : AdtTagEncoding,
     AdtTagEncoding.beq e e = true
-  | .single | .direct => rfl
+  | .empty | .single | .direct => rfl
   | .niche u f l st => by
       dsimp only [AdtTagEncoding.beq]
       rw [Nat.beq_refl u, Nat.beq_refl f, Nat.beq_refl l, Nat.beq_refl st]

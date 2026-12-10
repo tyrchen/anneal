@@ -109,6 +109,7 @@ fn taxonomy_and_unsafe_classifier_constants_stay_in_lockstep() {
         (UnsafeOpClass::RawPtrDeref, "term_call_core_scalar_cmp_mem_option"),
         (UnsafeOpClass::TransmutePtrIntCast, "cast_ptr_to_ptr"),
         (UnsafeOpClass::TransmutePtrIntCast, "cast_pointer_with_exposed_provenance"),
+        (UnsafeOpClass::TransmutePtrIntCast, "cast_pointer_expose_provenance"),
     ]);
     use UnsafeOpClass::*;
     let all_classes = [

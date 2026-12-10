@@ -31,4 +31,9 @@ href = "#promise"
 title = "Guidebook"
 page = "61"
 href = "#guidebook"
+
+[[extra.toc]]
+title = "Blog"
+page = "blog"
+path = "@/blog/_index.md"
 +++

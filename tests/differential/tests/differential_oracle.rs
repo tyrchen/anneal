@@ -492,26 +492,38 @@ fn stage2_fuzz_campaign_admitted_subset_and_ub_probes_pass_live() {
 mod const_generic_adt_probes;
 #[path = "differential_oracle/drop_cleanup_abort_probes.rs"]
 mod drop_cleanup_abort_probes;
+#[path = "differential_oracle/enum_uninhabited_overaligned_probes.rs"]
+mod enum_uninhabited_overaligned_probes;
+#[path = "differential_oracle/float_neg_and_cmp_probes.rs"]
+mod float_neg_and_cmp_probes;
 #[path = "differential_oracle/float_scalar_probes.rs"]
 mod float_scalar_probes;
 #[path = "differential_oracle/fmt_write_str_probes.rs"]
 mod fmt_write_str_probes;
+#[path = "differential_oracle/generic_call_probes.rs"]
+mod generic_call_probes;
 #[path = "differential_oracle/manually_drop_probes.rs"]
 mod manually_drop_probes;
 #[path = "differential_oracle/mem_swap_cmp_probes.rs"]
 mod mem_swap_cmp_probes;
+#[path = "differential_oracle/mut_str_and_range_inclusive_probes.rs"]
+mod mut_str_and_range_inclusive_probes;
 #[path = "differential_oracle/non_null_probes.rs"]
 mod non_null_probes;
 #[path = "differential_oracle/num_rotate_probes.rs"]
 mod num_rotate_probes;
 #[path = "differential_oracle/num_saturating_endian_bits_probes.rs"]
 mod num_saturating_endian_bits_probes;
+#[path = "differential_oracle/packed_struct_probes.rs"]
+mod packed_struct_probes;
 #[path = "differential_oracle/panic_fmt_abort_probes.rs"]
 mod panic_fmt_abort_probes;
 #[path = "differential_oracle/prov_scalar_and_ptr_splice_probes.rs"]
 mod prov_scalar_and_ptr_splice_probes;
 #[path = "differential_oracle/ptr_arith_probes.rs"]
 mod ptr_arith_probes;
+#[path = "differential_oracle/ptr_expose_provenance_probes.rs"]
+mod ptr_expose_provenance_probes;
 #[path = "differential_oracle/ptr_null_and_slice_from_raw_parts_probes.rs"]
 mod ptr_null_and_slice_from_raw_parts_probes;
 #[path = "differential_oracle/ptr_or_ref_struct_probes.rs"]
@@ -536,6 +548,10 @@ mod stage2_auth_probe;
 mod stage2_shrinker;
 #[path = "differential_oracle/static_closure_probes.rs"]
 mod static_closure_probes;
+#[path = "differential_oracle/stmt_intrinsic_probes.rs"]
+mod stmt_intrinsic_probes;
+#[path = "differential_oracle/subslice_probes.rs"]
+mod subslice_probes;
 #[path = "differential_oracle/track_caller_probes.rs"]
 mod track_caller_probes;
 #[path = "differential_oracle/transmute_probes.rs"]

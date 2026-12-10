@@ -1113,9 +1113,9 @@ private theorem passRawPtr_correct (q : Query)
   have hNoRo : hasEscapingRodataPtr cm m0 (.rawPtr .shared u32Ty) (.ptr pv) =
       false :=
     hasEscapingRodataPtr_false_of_allocations_eq hAllocEq _ _
-  have hMemEq : m0 = ⟨m0.nextAllocId, cm.allocations ++ []⟩ := by
+  have hMemEq : m0 = ⟨m0.nextAllocId, cm.allocations ++ [], m0.exposedAllocs⟩ := by
     cases hM : m0 with
-    | mk nid allocs =>
+    | mk nid allocs exp =>
       rw [hM] at hAllocEq
       dsimp only at hAllocEq ⊢
       rw [List.append_nil, hAllocEq]
@@ -1126,7 +1126,7 @@ private theorem passRawPtr_correct (q : Query)
     have hStep := evalStepV2_return_ok_of_noRodata
       (p := prg) (body := Captured.body_4) (defId := 4) (b := 0) (i := 1)
       (l := [.immediate (some (.ptr pv)), .immediate (some (.ptr pv))])
-      (cm := cm) (m := ⟨m0.nextAllocId, cm.allocations ++ []⟩)
+      (cm := cm) (m := ⟨m0.nextAllocId, cm.allocations ++ [], m0.exposedAllocs⟩)
       (retTy := .rawPtr .shared u32Ty) (retVal := .ptr pv)
       rfl rfl rfl rfl rfl rfl rfl rfl
       (by rw [← hMemEq]; exact hNoRo) rfl rfl rfl

@@ -624,7 +624,8 @@ theorem lawfulCodec_mem_freeze_reabsorb_roundtrip_sound {α : Type}
       live := true }
   let memPinned : MemoryState :=
     { nextAllocId := m0.nextAllocId + 1
-      allocations := m0.allocations ++ [allocPinned] }
+      allocations := m0.allocations ++ [allocPinned]
+      exposedAllocs := m0.exposedAllocs }
   let witness0 := paddedLoanWitnessCodec c 0 place
   let blkPinned : PaddedSpatialBlock :=
     ⟨1, 0, 0, .readWrite, 1, 0, c.layout, place, c.codecId⟩
@@ -902,7 +903,7 @@ discharging `hTyRefl`, `hDec`, `hValRefl`, `hFresh`, `hProvFresh`, `hValFree`,
 and `hRep` by `rfl`. -/
 theorem paddedU8U32_mem_freeze_reabsorb_roundtrip_corollary :
     let v := paddedU8U32MemCodec.encodeToSymVal ⟨0x11, BitVec.ofNat 32 0x22334455⟩
-    let m0 : MemoryState := ⟨1, []⟩
+    let m0 : MemoryState := ⟨1, [], []⟩
     let st0 : PaddedSymMemState :=
       { sym :=
           { locals := [⟨v, .mutLocked 0⟩]
@@ -1042,7 +1043,8 @@ theorem paddedStruct_mem_freeze_mutate_reabsorb_sound
       live := true }
   let memPinned : MemoryState :=
     { nextAllocId := m0.nextAllocId + 1
-      allocations := m0.allocations ++ [allocPinned] }
+      allocations := m0.allocations ++ [allocPinned]
+      exposedAllocs := m0.exposedAllocs }
   let witness0 := paddedLoanWitnessCodec paddedU8U32MemCodec 1 place
   let blkPinned : PaddedSpatialBlock :=
     ⟨1, 0, 1, .readWrite, 1, 0, ⟨8, 2⟩, place, 8032⟩
@@ -1074,13 +1076,15 @@ theorem paddedStruct_mem_freeze_mutate_reabsorb_sound
       live := true }
   let memMut : MemoryState :=
     { nextAllocId := m0.nextAllocId + 1
-      allocations := m0.allocations ++ [allocMut] }
+      allocations := m0.allocations ++ [allocMut]
+      exposedAllocs := m0.exposedAllocs }
   let stMut : PaddedSymMemState :=
     { stPinned with mem := memMut }
   let allocDealloc : Allocation := { allocMut with live := false }
   let memDealloc : MemoryState :=
     { nextAllocId := m0.nextAllocId + 1
-      allocations := m0.allocations ++ [allocDealloc] }
+      allocations := m0.allocations ++ [allocDealloc]
+      exposedAllocs := m0.exposedAllocs }
   let newStructRound : U8U32Struct := ⟨UInt8.ofNat aInit, BitVec.ofNat 32 bNew⟩
   let newSymValEq : paddedU8U32MemCodec.encodeToSymVal newStructRound = newSymVal := rfl
   let stReabsorbed : PaddedSymMemState :=
@@ -1932,7 +1936,7 @@ theorem paddedStruct_mem_freeze_mutate_reabsorb_sound
     0xAABBCCDD⟩
 
 /-- Computable empty `MemoryState` fixture (`nextAllocId = 1`). -/
-@[expose] def execMemoryEmpty : MemoryState := ⟨1, []⟩
+@[expose] def execMemoryEmpty : MemoryState := ⟨1, [], []⟩
 
 private theorem execMemoryEmpty_eq : execMemoryEmpty = MemoryState.empty := rfl
 
@@ -3229,15 +3233,15 @@ theorem padded_owner_lock_and_slice_coherence_negative_tests :
       (mkProvInitState 1) = .fail ∧
     (match freezePaddedToMem (provBodyCtx 1) 0 (provPtrPaddedMemCodec 1)
         (provPtrPaddedMemCodec_lawful 1)
-        { mkProvInitState 1 with mem := ⟨2, []⟩ } with
+        { mkProvInitState 1 with mem := ⟨2, [], []⟩ } with
      | .ok stOk => stOk.mem.nextAllocId = 3
      | .fail => False) ∧
     freezePaddedToMem sampleBodyCtx 0 paddedU8U32MemCodec paddedU8U32MemCodec_lawful
       { st0 with
-        mem := ⟨1, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩]⟩ } = .fail ∧
+        mem := ⟨1, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩], []⟩ } = .fail ∧
     freezePaddedToMem sampleBodyCtx 0 paddedU8U32MemCodec paddedU8U32MemCodec_lawful
       { st0 with
-        mem := ⟨1, [⟨2, 3, .mut, [.init 0 (some 1)], false⟩]⟩ } = .fail ∧
+        mem := ⟨1, [⟨2, 3, .mut, [.init 0 (some 1)], false⟩], []⟩ } = .fail ∧
     freezePaddedToMem sampleBodyCtx 0 paddedU8U32MemCodec paddedU8U32MemCodec_lawful
       { st0 with
         memBlocks := [⟨9, 2, 2, .readWrite, 9, 0, ⟨8, 2⟩, ⟨1, 0⟩, 8032⟩] } = .fail ∧
@@ -3297,9 +3301,9 @@ theorem padded_owner_lock_and_slice_coherence_negative_tests :
      | .ok stPinned =>
        let witness1 := paddedLoanWitnessCodec paddedU8U32MemCodec 1 ⟨1, 0⟩
        let deadMem : MemoryState :=
-         ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, false⟩]⟩
+         ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, false⟩], []⟩
        let sharedMem : MemoryState :=
-         ⟨2, [⟨1, 2, .shared, paddedU8U32Encode sampleU8U32Init, true⟩]⟩
+         ⟨2, [⟨1, 2, .shared, paddedU8U32Encode sampleU8U32Init, true⟩], []⟩
        mutatePaddedInMem sampleBodyCtx 1 1 0 0 []
          { stPinned with
            sym := { stPinned.sym with
@@ -3364,9 +3368,9 @@ theorem padded_owner_lock_and_slice_coherence_negative_tests :
      | .fail => False
      | .ok stZstPinned =>
        reabsorbPaddedFromMem zstBodyCtx 0
-         { stZstPinned with mem := ⟨2, [⟨1, 0, .mut, [], false⟩]⟩ } = .fail ∧
+         { stZstPinned with mem := ⟨2, [⟨1, 0, .mut, [], false⟩], []⟩ } = .fail ∧
        reabsorbPaddedFromMem zstBodyCtx 0
-         { stZstPinned with mem := ⟨2, [⟨1, 0, .shared, [], true⟩]⟩ } = .fail) :=
+         { stZstPinned with mem := ⟨2, [⟨1, 0, .shared, [], true⟩], []⟩ } = .fail) :=
   ⟨rfl, rfl, rfl, rfl,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    rfl, rfl, rfl,
@@ -3403,7 +3407,7 @@ theorem promoted_u32_sync_and_stale_mir_read_rejected_test :
     let blk1 : PaddedSpatialBlock :=
       ⟨1, 0, 1, .readWrite, 1, 0, ⟨4, 2⟩, ⟨1, 0⟩, 4032⟩
     let memOf (x : Nat) (live : Bool) : MemoryState :=
-      ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 x), live⟩]⟩
+      ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 x), live⟩], []⟩
     let st0 : PaddedSymMemState :=
       { sym :=
           { locals := [⟨.unit, .unborrowed⟩, ⟨v10, .mutLocked 0⟩,
@@ -3593,7 +3597,7 @@ theorem immediate_sync_memBlocks_auth_and_single_cause_guard_tests :
             nextSpatialTag := 1 }
         mirLocalTypes := [u8U32TargetSpec, .mirTy .unit]
         mirLocals := [.indirect ⟨1, 0⟩, .immediate (some .unit)]
-        mem := ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩]⟩
+        mem := ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩], []⟩
         memBlocks := []
         promotedLocals := [entryReg0] }
     let stDeallocReg1 : PaddedSymMemState :=
@@ -3606,7 +3610,7 @@ theorem immediate_sync_memBlocks_auth_and_single_cause_guard_tests :
             nextSpatialTag := 1 }
         mirLocalTypes := [.mirTy .unit, u8U32TargetSpec]
         mirLocals := [.immediate (some .unit), .indirect ⟨1, 0⟩]
-        mem := ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩]⟩
+        mem := ⟨2, [⟨1, 2, .mut, paddedU8U32Encode sampleU8U32Init, true⟩], []⟩
         memBlocks := []
         promotedLocals := [entryReg1] }
     -- 1. Unpromoted `.immediate` synchronization, `mirLocalTypes` typing,
@@ -3763,8 +3767,8 @@ theorem immediate_sync_memBlocks_auth_and_single_cause_guard_tests :
      | .fail => False) ∧
     -- Single-cause pair F: `liveMutSliceValid` enforces alignment even on
     -- zero-sized layouts (`⟨0, 2⟩`):
-    liveMutSliceValid ⟨2, [⟨1, 2, .mut, [], true⟩]⟩ ⟨1, 0⟩ ⟨0, 2⟩ = true ∧
-    liveMutSliceValid ⟨2, [⟨1, 0, .mut, [], true⟩]⟩ ⟨1, 0⟩ ⟨0, 2⟩ = false := by
+    liveMutSliceValid ⟨2, [⟨1, 2, .mut, [], true⟩], []⟩ ⟨1, 0⟩ ⟨0, 2⟩ = true ∧
+    liveMutSliceValid ⟨2, [⟨1, 0, .mut, [], true⟩], []⟩ ⟨1, 0⟩ ⟨0, 2⟩ = false := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl,
     rfl, rfl, rfl, rfl,
@@ -3876,7 +3880,7 @@ theorem mutate_prov_conservation_and_decoder_auth_tests :
              nextSpatialTag := 1 }
          mirLocalTypes := [.mirTy .unit, .mirTy (.int .i32 false)]
          mirLocals := [.immediate (some .unit), .indirect ⟨1, 0⟩]
-         mem := ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩]⟩
+         mem := ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩], []⟩
          memBlocks := []
          promotedLocals :=
            [⟨1, .mirTy (.int .i32 false), ⟨1, 0⟩, ⟨4, 2⟩,
@@ -3884,7 +3888,7 @@ theorem mutate_prov_conservation_and_decoder_auth_tests :
              encodeSymOfCodec u32MemCodec⟩] }
      let stTamperedAlign : PaddedSymMemState :=
        { stGoodU32 with
-         mem := ⟨2, [⟨1, 0, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩]⟩
+         mem := ⟨2, [⟨1, 0, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩], []⟩
          promotedLocals :=
            [⟨1, .mirTy (.int .i32 false), ⟨1, 0⟩, ⟨4, 0⟩,
              u32MemCodec.padMask, u32MemCodec.codecId,
@@ -3897,7 +3901,7 @@ theorem mutate_prov_conservation_and_decoder_auth_tests :
             [⟨1, 2, .mut,
               u32MemEncode (BitVec.ofNat 32 0) ++
                 u32MemEncode (BitVec.ofNat 32 10),
-              true⟩]⟩
+              true⟩], []⟩
          promotedLocals :=
            [⟨1, .mirTy (.int .i32 false), ⟨1, 4⟩, ⟨4, 2⟩,
              u32MemCodec.padMask, u32MemCodec.codecId,
@@ -4097,7 +4101,7 @@ theorem body_ctx_auth_uninit_dead_writes_and_aliased_alloc_tests :
           [.mirTy .unit, .mirTy (.int .i32 false), .mirTy (.int .i32 false)]
         mirLocals :=
           [.immediate (some .unit), .indirect ⟨1, 0⟩, .immediate (some v10)]
-        mem := ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩]⟩
+        mem := ⟨2, [⟨1, 2, .mut, u32MemEncode (BitVec.ofNat 32 10), true⟩], []⟩
         memBlocks := [blk1]
         promotedLocals := [entry1] }
     let stAliasedPromotedOnly : PaddedSymMemState :=

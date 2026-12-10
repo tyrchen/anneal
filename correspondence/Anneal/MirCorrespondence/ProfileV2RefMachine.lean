@@ -3416,7 +3416,9 @@ mutual
          exact h⟩
     | .never, v | .slice _, v | .str, v | .range _, v | .option _, v
     | .vec _, v | .box _, v | .unsupported, v | .struct_ _ _, v
-    | .recAdt _ _, v | .recSelf _, v | .adtEnum _ _, v | .nonZero _ _, v | .float _, v | .dynTrait _, v | .dynMetadata _, v | .fmtFormatter, v => by
+    | .recAdt _ _, v | .recSelf _, v | .adtEnum _ _, v | .nonZero _ _, v
+    | .float _, v | .dynTrait _, v | .dynMetadata _, v | .fmtFormatter, v
+    | .simd _ _ _, v => by
       cases v <;> exact ⟨fun _ => rfl, id⟩
 
   /-- Fresh-allocation push framing and monotonicity for

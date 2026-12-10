@@ -20,10 +20,10 @@ pub(crate) use crate::mir_shared::{
 
 use super::Result;
 
-/// The crate-local callee of a [`super::RawTerminator::LocalCall`] (a
-/// definition without generics, captured as itself) or
-/// [`super::RawTerminator::InstanceCall`] (a monomorphic instance of a generic
-/// function).
+/// The crate-local callee of a direct, provided-`ne`, or sysroot-forwarded
+/// call ([`super::RawTerminator::LocalCall`], `InstanceCall`, `LocalCallNe`,
+/// or `LocalCallVia`): either a definition captured without instantiation
+/// (`Def`) or a monomorphic instance of a generic function (`Instance`).
 pub(crate) enum LocalCallTarget<'tcx> {
     Def(LocalDefId),
     Instance(ty::Instance<'tcx>),

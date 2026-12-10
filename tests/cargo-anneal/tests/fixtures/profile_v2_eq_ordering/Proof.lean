@@ -28,7 +28,7 @@ private theorem extractReturnMemoryV2_append_frame2 {cm : CallerMemory}
     (hCM : validCallerMemory cm = true)
     (hF1 : natNotElem a1.allocId (frameLocalAllocIds locals) = false)
     (hF2 : natNotElem a2.allocId (frameLocalAllocIds locals) = false) :
-    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ [a1, a2]⟩ locals = cm := by
+    extractReturnMemoryV2 cm ⟨nid', cm.allocations ++ [a1, a2], []⟩ locals = cm := by
   rw [extractReturnMemoryV2_append hCM,
     calleeLiveAllocations_cons_frame hF1, calleeLiveAllocations_cons_frame hF2]
   cases cm with
@@ -472,9 +472,9 @@ private theorem body1_ok (q : Query)
   let bs2 := ptrBytes p2
   let alloc1 : Allocation := ⟨nid, 3, .mut, bs1, true⟩
   let alloc2 : Allocation := ⟨nid + 1, 3, .mut, bs2, true⟩
-  let m1 : MemoryState := ⟨nid + 1, q.callerMem.allocations ++ [alloc1]⟩
+  let m1 : MemoryState := ⟨nid + 1, q.callerMem.allocations ++ [alloc1], []⟩
   let m2 : MemoryState :=
-    ⟨nid + 2, q.callerMem.allocations ++ [alloc1, alloc2]⟩
+    ⟨nid + 2, q.callerMem.allocations ++ [alloc1, alloc2], []⟩
   have hDecBs1 := decodeValV2_ptrBytes_shared_ref_u32 p1 hW1
   have hDecBs2 := decodeValV2_ptrBytes_shared_ref_u32 p2 hW2
   have hEncBs1 := encodeValV2_shared_ref_u32 p1 hW1
@@ -512,7 +512,7 @@ private theorem body1_ok (q : Query)
     rw [hNe, Nat.beq_refl]; rfl
   have hStore1 : storeIndirectV2
       ⟨nid + 1, q.callerMem.allocations ++
-        [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+        [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
       (.ref .shared (.int .i32 false)) ⟨nid, 0⟩ (.ptr p1) = .ok m1 := by
     unfold storeIndirectV2
     rw [hEncBs1]
@@ -541,12 +541,12 @@ private theorem body1_ok (q : Query)
         (replaceAllocation
           ⟨nid, 3, .mut, bs1 ++ (List.replicate 8 .uninit).drop bs1.length, true⟩
           (q.callerMem.allocations ++
-            [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩])))) =
+            [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩])) [])) =
       Except.ok m1
     rw [hRep]; rfl
   have hStore2 : storeIndirectV2
       ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++
-        [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+        [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
       (.ref .shared (.int .i32 false)) ⟨nid + 1, 0⟩ (.ptr p2) =
       .ok m2 := by
     unfold storeIndirectV2
@@ -584,7 +584,7 @@ private theorem body1_ok (q : Query)
         (replaceAllocation
           ⟨nid + 1, 3, .mut, bs2 ++ (List.replicate 8 .uninit).drop bs2.length, true⟩
           (q.callerMem.allocations ++
-            [alloc1, ⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩])))) =
+            [alloc1, ⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩])) [])) =
       Except.ok m2
     rw [hRep]; rfl
   have hTakeBs1 : (List.drop 0 alloc1.bytes).take 8 = bs1 := by
@@ -734,7 +734,7 @@ private theorem body1_ok (q : Query)
       rw [hLayR]; dsimp only
       change (match storeIndirectV2
           ⟨nid + 1, q.callerMem.allocations ++
-            [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+            [⟨nid, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
           (.ref .shared (.int .i32 false)) ⟨nid, 0⟩ (.ptr p1) with
         | Except.error k => Except.error k
         | Except.ok mem2 => _) = _
@@ -795,7 +795,7 @@ private theorem body1_ok (q : Query)
       rw [hLayR]; dsimp only
       change (match storeIndirectV2
           ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++
-            [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩]⟩
+            [⟨nid + 1, 3, .mut, List.replicate 8 .uninit, true⟩], []⟩
           (.ref .shared (.int .i32 false)) ⟨nid + 1, 0⟩ (.ptr p2) with
         | Except.error k => Except.error k
         | Except.ok mem2 => _) = _
@@ -1153,9 +1153,9 @@ private theorem body2_ok (q : Query)
   let nid := m0.nextAllocId
   let alloc1 : Allocation := ⟨nid, 0, .mut, [], true⟩
   let alloc2 : Allocation := ⟨nid + 1, 0, .mut, [], true⟩
-  let m1 : MemoryState := ⟨nid + 1, q.callerMem.allocations ++ [alloc1]⟩
+  let m1 : MemoryState := ⟨nid + 1, q.callerMem.allocations ++ [alloc1], []⟩
   let m2 : MemoryState :=
-    ⟨nid + 2, q.callerMem.allocations ++ [alloc1, alloc2]⟩
+    ⟨nid + 2, q.callerMem.allocations ++ [alloc1, alloc2], []⟩
   have hNeNid : Nat.beq nid (nid + 1) = false := by
     cases hE : Nat.beq nid (nid + 1) with
     | false => rfl
@@ -1185,7 +1185,7 @@ private theorem body2_ok (q : Query)
     dsimp only [encodeValV2, checkValV2, encodeVal]
     rw [hFindNid_m1]; rfl
   have hStore2 : storeIndirectV2
-      ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++ [alloc2]⟩
+      ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++ [alloc2], []⟩
       .unit ⟨nid + 1, 0⟩ .unit = .ok m2 := by
     have hLayU : layoutOfTyV2 .unit = some ⟨0, 0⟩ := rfl
     rw [List.append_assoc]
@@ -1301,7 +1301,7 @@ private theorem body2_ok (q : Query)
       dsimp only [Captured.body_2, Trusted.MirSemantics.getElem?]
       rw [hLayU]; dsimp only
       change (match storeIndirectV2
-          ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++ [alloc2]⟩
+          ⟨nid + 2, (q.callerMem.allocations ++ [alloc1]) ++ [alloc2], []⟩
           .unit ⟨nid + 1, 0⟩ .unit with
         | Except.error k => Except.error k
         | Except.ok mem2 => _) = _

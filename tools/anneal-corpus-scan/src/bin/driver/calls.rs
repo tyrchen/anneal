@@ -101,11 +101,11 @@ fn size_of_arg_ok<'tcx>(tcx: TyCtxt<'tcx>, tenv: TypingEnv<'tcx>, t: Ty<'tcx>) -
     match *t.kind() {
         ty::Tuple(ts) => ts.is_empty(),
         ty::Adt(adt, args) if classify::is_core_range(tcx, adt.did()) => {
-            !tcx.is_lang_item(adt.did(), LangItem::Range)
+            !(classify::core_range_kind(tcx, adt.did()) == Some(classify::CoreRangeKind::Range)
                 && args.len() == 1
                 && args[0]
                     .as_type()
-                    .is_some_and(|x| matches!(x.kind(), ty::Uint(ty::UintTy::Usize)))
+                    .is_some_and(|x| matches!(x.kind(), ty::Uint(ty::UintTy::Usize))))
         }
         ty::Adt(adt, args) if args.len() == 1 && classify::is_core_opt(tcx, adt.did()) => {
             args[0].as_type().is_some_and(|i| {
@@ -311,6 +311,27 @@ fn core_call_supported<'tcx>(
         }
         "core::mem::size_of_val" => size_of_val_arg_ok(tcx, tenv, ta(0)?).then_some((SC, false)),
         "core::str::<impl str>::as_bytes" => gargs.is_empty().then_some((SC, false)),
+        "core::intrinsics::simd::simd_splat"
+        | "core::core_simd::vector::Simd::<T, N>::splat"
+        | "core::simd::Simd::<T, N>::splat"
+        | "core::core_simd::vector::Simd::<T, N>::from_array"
+        | "core::simd::Simd::<T, N>::from_array"
+        | "core::core_simd::vector::Simd::<T, N>::to_array"
+        | "core::simd::Simd::<T, N>::to_array" => {
+            let sig = tcx
+                .try_normalize_erasing_regions(tenv, tcx.fn_sig(def).instantiate(tcx, gargs))
+                .ok()?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [in_ty] = sig.inputs() else {
+                return None;
+            };
+            let simd_ty = if path.ends_with("::to_array") { *in_ty } else { sig.output() };
+            let ty::Adt(adt, a) = *simd_ty.kind() else {
+                return None;
+            };
+            classify::is_admitted_packed_simd_ty(tcx, simd_ty, adt, a)
+                .then_some((SC, path == "core::intrinsics::simd::simd_splat"))
+        }
         _ if tcx.item_name(def).as_str() == "write_str"
             && tcx.opt_associated_item(def).is_some_and(|item| {
                 item.trait_item_def_id().is_none()
@@ -437,12 +458,21 @@ fn core_call_supported<'tcx>(
         "core::ptr::read"
         | "core::ptr::const_ptr::<impl *const T>::read"
         | "core::ptr::mut_ptr::<impl *mut T>::read"
+        | "core::ptr::read_unaligned"
+        | "core::ptr::const_ptr::<impl *const T>::read_unaligned"
+        | "core::ptr::mut_ptr::<impl *mut T>::read_unaligned"
         | "core::ptr::write"
         | "core::ptr::mut_ptr::<impl *mut T>::write"
+        | "core::ptr::write_unaligned"
+        | "core::ptr::mut_ptr::<impl *mut T>::write_unaligned"
         | "core::ptr::copy"
         | "core::ptr::const_ptr::<impl *const T>::copy_to"
         | "core::ptr::mut_ptr::<impl *mut T>::copy_to"
         | "core::ptr::mut_ptr::<impl *mut T>::copy_from"
+        | "core::ptr::copy_nonoverlapping"
+        | "core::ptr::const_ptr::<impl *const T>::copy_to_nonoverlapping"
+        | "core::ptr::mut_ptr::<impl *mut T>::copy_to_nonoverlapping"
+        | "core::ptr::mut_ptr::<impl *mut T>::copy_from_nonoverlapping"
         | "core::ptr::swap"
         | "core::ptr::mut_ptr::<impl *mut T>::swap" => {
             let pt = ta(0)?;
@@ -454,6 +484,27 @@ fn core_call_supported<'tcx>(
                 && (is_sized_no_ref(tcx, pt, 0)
                     || walker::is_const_plain_data(tcx, pt, &mut Vec::new(), 0)))
             .then_some((SC, true))
+        }
+        "core::ptr::const_ptr::<impl *const T>::is_null"
+        | "core::ptr::mut_ptr::<impl *mut T>::is_null" => {
+            let mutab = if path.contains("mut_ptr") { Mutability::Mut } else { Mutability::Not };
+            let pt = ta(0)?;
+            let pt_ok = matches!(*pt.kind(), ty::Slice(_))
+                || tcx.layout_of(tenv.as_query_input(pt)).is_ok_and(|l| !l.is_unsized());
+            (pt_ok && !classify::has_ty_blockers(tcx, Ty::new_ptr(tcx, pt, mutab)))
+                .then_some((SC, false))
+        }
+        "core::ptr::const_ptr::<impl *const T>::is_aligned"
+        | "core::ptr::mut_ptr::<impl *mut T>::is_aligned" => {
+            let pt = ta(0)?;
+            let sized = tcx
+                .layout_of(tenv.as_query_input(pt))
+                .is_ok_and(|l| !l.is_unsized() && usize::try_from(l.size.bytes()).is_ok());
+            (sized
+                && !classify::has_ty_blockers(tcx, Ty::new_imm_ptr(tcx, pt))
+                && (is_sized_no_ref(tcx, pt, 0)
+                    || walker::is_const_plain_data(tcx, pt, &mut Vec::new(), 0)))
+            .then_some((SC, false))
         }
         "core::ptr::const_ptr::<impl *const T>::cast"
         | "core::ptr::mut_ptr::<impl *mut T>::cast" => {
@@ -645,7 +696,7 @@ fn default_local_cmp_callee<'tcx>(
     did: DefId,
     gargs: ty::GenericArgsRef<'tcx>,
     resolved: Option<ty::Instance<'tcx>>,
-) -> Option<LocalDefId> {
+) -> Option<(LocalDefId, ty::GenericArgsRef<'tcx>)> {
     if Some(did.krate) != ctfe::sysroot_core_crate(tcx) {
         return None;
     }
@@ -663,7 +714,8 @@ fn default_local_cmp_callee<'tcx>(
     let ty::Adt(adt, args) = *s.kind() else { return None };
     if s != r
         || !adt.did().is_local()
-        || !args.is_empty()
+        || args.has_non_region_param()
+        || args.has_aliases()
         || (!adt.is_enum() && !adt.is_struct())
         || adt.variants().is_empty()
         || classify::has_ty_blockers(tcx, s)
@@ -680,7 +732,7 @@ fn default_local_cmp_callee<'tcx>(
     })?;
     let inst = ty::Instance::try_resolve(tcx, tenv, target_did, gargs).ok().flatten()?;
     let ty::InstanceKind::Item(imp) = inst.def else { return None };
-    imp.as_local()
+    imp.as_local().map(|local| (local, inst.args))
 }
 
 fn ref_forwarded_local_partial_eq<'tcx>(
@@ -689,7 +741,7 @@ fn ref_forwarded_local_partial_eq<'tcx>(
     did: DefId,
     gargs: ty::GenericArgsRef<'tcx>,
     resolved: Option<ty::Instance<'tcx>>,
-) -> Option<LocalDefId> {
+) -> Option<(LocalDefId, ty::GenericArgsRef<'tcx>)> {
     let core = ctfe::sysroot_core_crate(tcx)?;
     if did.krate != core {
         return None;
@@ -708,7 +760,8 @@ fn ref_forwarded_local_partial_eq<'tcx>(
     let ty::Adt(adt, args) = *pt.kind() else { return None };
     if pt != rpt
         || !adt.did().is_local()
-        || !args.is_empty()
+        || args.has_non_region_param()
+        || args.has_aliases()
         || (!adt.is_enum() && !adt.is_struct())
         || adt.variants().is_empty()
         || classify::has_ty_blockers(tcx, pt)
@@ -727,7 +780,7 @@ fn ref_forwarded_local_partial_eq<'tcx>(
     if is_ne && inner_did == did {
         return default_local_cmp_callee(tcx, tenv, did, inner_args, Some(inner_inst));
     }
-    inner_did.as_local()
+    inner_did.as_local().map(|local| (local, inner_inst.args))
 }
 
 fn local_box_clone<'tcx>(
@@ -736,7 +789,7 @@ fn local_box_clone<'tcx>(
     did: DefId,
     gargs: ty::GenericArgsRef<'tcx>,
     resolved: Option<ty::Instance<'tcx>>,
-) -> Option<LocalDefId> {
+) -> Option<(LocalDefId, ty::GenericArgsRef<'tcx>)> {
     if Some(did.krate) != ctfe::sysroot_core_crate(tcx)
         || ctfe::core_or_alloc_def_path(tcx, did).as_deref() != Some("core::clone::Clone::clone")
     {
@@ -764,14 +817,14 @@ fn local_box_clone<'tcx>(
     let clone_args = tcx.mk_args(&[pointee.into()]);
     let clone_inst = ty::Instance::try_resolve(tcx, tenv, did, clone_args).ok().flatten()?;
     let ty::InstanceKind::Item(clone_did) = clone_inst.def else { return None };
-    clone_did.as_local()
+    clone_did.as_local().map(|local| (local, clone_inst.args))
 }
 
 fn record_local_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     rec: &mut anneal_corpus_scan::RawFunctionInput,
     eff: DefId,
-    strict_empty_args: bool,
+    resolved_item: bool,
     check_args: ty::GenericArgsRef<'tcx>,
     dest_projected: bool,
     sp: Span,
@@ -787,7 +840,15 @@ fn record_local_callee<'tcx>(
         blk(rec, "term_call_intra_unsafe_fn_callee");
         uop(rec, UnsafeCls::FfiExternUnsafeFn, "term_call_intra_unsafe_fn_callee", sp);
     }
-    if tcx.generics_of(eff).count() != 0 || (strict_empty_args && !check_args.is_empty()) {
+    // Concrete calls to generic local functions, trait impls, and forwarded
+    // `CallNe`/`CallVia` targets monomorphize transitively in `rustc-capture`,
+    // so only unmonomorphizable calls (unresolved or carrying type/const
+    // params or aliases) stay blocked on `term_call_generic_callee`.
+    let concrete_mono = resolved_item
+        && !check_args.has_non_region_param()
+        && !check_args.has_aliases()
+        && !check_args.references_error();
+    if (tcx.generics_of(eff).count() != 0 || !check_args.is_empty()) && !concrete_mono {
         blk(rec, "term_call_generic_callee");
     }
     if tcx.def_kind(eff).has_codegen_attrs() && has_unmodeled_codegen_attrs(tcx, eff) {
@@ -867,6 +928,76 @@ pub(super) fn walk_call<'tcx>(
     let resolved = (!gargs.has_param() && !gargs.has_aliases())
         .then(|| ty::Instance::try_resolve(tcx, tenv, did, gargs).ok().flatten())
         .flatten();
+    let dest_proj = !dest.projection.is_empty();
+    // Static `Fn::call`, `FnMut::call_mut`, and `FnOnce::call_once` calls on
+    // resolved crate-local static closures (including `(Fn, FnMut)` reborrows
+    // and drop-free `ClosureOnceShim` adapters) lower directly to the closure
+    // body in `extract/closures.rs#closure_call`.
+    if let Some(trait_did) = tcx.trait_of_assoc(did)
+        && let Some(trait_kind) = tcx.fn_trait_kind_from_def_id(trait_did)
+        && let Some(self_ty) = gargs.types().next()
+        && let ty::Closure(closure_def, closure_args) = *self_ty.kind()
+    {
+        if dest_proj {
+            blk(rec, "proj_subslice_opaquecast_subtype_unwrap_binder");
+        }
+        let mono = TypingEnv::fully_monomorphized();
+        let norm_self = tcx
+            .try_normalize_erasing_regions(mono, ty::Unnormalized::new(self_ty))
+            .unwrap_or(self_ty);
+        let ckind = closure_args.as_closure().kind_ty().to_opt_closure_kind();
+        let has_ptr_or_ref = classify::ty_has_ptr_or_ref_leaf(tcx, norm_self, &mut Vec::new(), 0);
+        let args_ok = args.len() == 2
+            && !classify::mentions_closure(dest.ty(&body.local_decls, tcx).ty)
+            && match *args[1].node.ty(&body.local_decls, tcx).kind() {
+                ty::Tuple(elems) => {
+                    matches!(args[1].node, mir::Operand::Move(_))
+                        || (matches!(args[1].node, mir::Operand::Constant(_)) && elems.is_empty())
+                }
+                _ => false,
+            };
+        let resolved_ok = match (ckind, trait_kind, resolved) {
+            (
+                Some(ty::ClosureKind::Fn),
+                ty::ClosureKind::Fn | ty::ClosureKind::FnMut,
+                Some(ty::Instance { def: ty::InstanceKind::Item(d), .. }),
+            )
+            | (
+                Some(ty::ClosureKind::FnMut),
+                ty::ClosureKind::FnMut,
+                Some(ty::Instance { def: ty::InstanceKind::Item(d), .. }),
+            )
+            | (
+                Some(ty::ClosureKind::FnOnce),
+                ty::ClosureKind::FnOnce,
+                Some(ty::Instance { def: ty::InstanceKind::Item(d), .. }),
+            ) => d == closure_def,
+            (
+                Some(ty::ClosureKind::Fn | ty::ClosureKind::FnMut),
+                ty::ClosureKind::FnOnce,
+                Some(ty::Instance {
+                    def: ty::InstanceKind::ClosureOnceShim { call_once, track_caller: false },
+                    args: rargs,
+                }),
+            ) => call_once == did && rargs.len() == 2,
+            _ => false,
+        };
+        let closure_ok = classify::is_static_closure_def(tcx, closure_def)
+            && !norm_self.has_non_region_param()
+            && !norm_self.has_non_region_infer()
+            && !norm_self.references_error()
+            && !norm_self.needs_drop(tcx, mono)
+            && norm_self.is_freeze(tcx, mono)
+            && norm_self.is_unpin(tcx, mono)
+            && !(has_ptr_or_ref && ckind != Some(ty::ClosureKind::FnOnce))
+            && args_ok
+            && resolved_ok;
+        if closure_ok && let Some(local_def) = closure_def.as_local() {
+            rec.callees.insert(local_def.local_def_index.as_u32());
+            return;
+        }
+        return blk(rec, "term_call_closure_or_fnptr");
+    }
     let eff = match resolved {
         Some(inst) => match inst.def {
             ty::InstanceKind::Item(d) => d,
@@ -881,7 +1012,8 @@ pub(super) fn walk_call<'tcx>(
         },
         None => did,
     };
-    let dest_proj = !dest.projection.is_empty();
+    let resolved_item =
+        matches!(resolved, Some(ty::Instance { def: ty::InstanceKind::Item(_), .. }));
     if eff.is_local() {
         if is_trait && resolved.is_none() {
             if dest_proj {
@@ -895,28 +1027,20 @@ pub(super) fn walk_call<'tcx>(
         }
         let local_trait = is_trait && eff != did;
         let check_args = if local_trait { resolved.map_or(gargs, |i| i.args) } else { gargs };
-        return record_local_callee(tcx, rec, eff, !local_trait, check_args, dest_proj, sp);
+        return record_local_callee(tcx, rec, eff, resolved_item, check_args, dest_proj, sp);
     }
-    if let Some(cmp_local) = default_local_cmp_callee(tcx, tenv, did, gargs, resolved)
+    if let Some((cmp_local, cmp_args)) = default_local_cmp_callee(tcx, tenv, did, gargs, resolved)
         .or_else(|| ref_forwarded_local_partial_eq(tcx, tenv, did, gargs, resolved))
     {
-        return record_local_callee(
-            tcx,
-            rec,
-            cmp_local.to_def_id(),
-            false,
-            ty::List::empty(),
-            dest_proj,
-            sp,
-        );
+        return record_local_callee(tcx, rec, cmp_local.to_def_id(), true, cmp_args, dest_proj, sp);
     }
-    if let Some(clone_local) = local_box_clone(tcx, tenv, did, gargs, resolved) {
+    if let Some((clone_local, clone_args)) = local_box_clone(tcx, tenv, did, gargs, resolved) {
         return record_local_callee(
             tcx,
             rec,
             clone_local.to_def_id(),
-            false,
-            ty::List::empty(),
+            true,
+            clone_args,
             dest_proj,
             sp,
         );

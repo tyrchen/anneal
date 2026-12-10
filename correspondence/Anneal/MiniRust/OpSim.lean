@@ -3061,7 +3061,7 @@ theorem evalRvalue_sim (exact : Bool) (bodyLocals : List MirTy)
                         | intro ov1 hov1 => exact hrs.2.2.2.2.1 i ov1 hov1
   | cast kind opnd castTy =>
     cases kind with
-    | ptrToPtr | intToPtr | unsize | boxAsRef | transmute | unsupported => cases hadm
+    | ptrToPtr | intToPtr | ptrToInt | unsize | boxAsRef | transmute | unsupported => cases hadm
     | intToInt =>
       dsimp only [rvalueAdmitted] at hadm
       cases hoa : operandAdmitted exact bodyLocals opnd with

@@ -62,6 +62,10 @@ fn cargo_shortcut_pins_resolved_cargo_home_for_metadata() {
     assert_eq!(home_rec["status"], "unsupported", "{home_rec}");
     assert_eq!(home_rec["phase"], "cargo", "{home_rec}");
     assert!(home_rec["detail"].as_str().unwrap_or("").contains("table [build]"), "{home_rec}");
+    let home_hint = home_rec["hint"].as_str().unwrap_or("");
+    assert!(home_hint.contains("config.toml"), "{home_rec}");
+    assert!(home_hint.contains("table [build]"), "{home_rec}");
+    assert!(home_hint.contains("CARGO_HOME=$(mktemp -d) cargo anneal verify"), "{home_rec}");
 
     // (b) Relative `CARGO_HOME` containing `[build]` is refused regardless of
     //     `cargo metadata`'s isolated probe cwd.

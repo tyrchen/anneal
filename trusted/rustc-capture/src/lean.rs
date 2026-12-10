@@ -289,6 +289,11 @@ fn ty_at(tys: &TyDefs, t: &Ty, indent: usize) -> String {
         Ty::Slice { elem } => format!("(Trusted.MirAst.MirTy.slice {})", ty_at(tys, elem, indent)),
         Ty::Str => "Trusted.MirAst.MirTy.str".into(),
         Ty::FmtFormatter => "Trusted.MirAst.MirTy.fmtFormatter".into(),
+        Ty::Simd {
+            elem,
+            lanes,
+            align_log2,
+        } => format!("(Trusted.MirAst.MirTy.simd {} {lanes} {align_log2})", elem.lean_expr()),
         Ty::Array { elem, len } => {
             format!("(Trusted.MirAst.MirTy.array {} {len})", ty_at(tys, elem, indent))
         }
@@ -328,6 +333,7 @@ fn ty_at(tys: &TyDefs, t: &Ty, indent: usize) -> String {
             let indent = 2;
             let l = aty.layout();
             let encoding = match l.encoding() {
+                ir::AdtTagEncoding::Empty => "Trusted.MirAst.AdtTagEncoding.empty".into(),
                 ir::AdtTagEncoding::Single => "Trusted.MirAst.AdtTagEncoding.single".into(),
                 ir::AdtTagEncoding::Direct => "Trusted.MirAst.AdtTagEncoding.direct".into(),
                 ir::AdtTagEncoding::Niche { untagged, first, last, start } => format!(
@@ -449,6 +455,13 @@ fn place_at(tys: &TyDefs, place: &Place, indent: usize) -> String {
             } => format!(
                 "(Trusted.MirAst.ProjectionElem.constantIndex {offset} {min_length} {from_end})"
             ),
+            PlaceElem::Subslice {
+                from,
+                to,
+                from_end,
+            } => format!(
+                "(Trusted.MirAst.ProjectionElem.subslice {from} {to} {from_end})"
+            ),
             PlaceElem::Downcast { variant_idx } => {
                 format!("(Trusted.MirAst.ProjectionElem.downcast {variant_idx})")
             }
@@ -495,6 +508,7 @@ fn cast_kind(kind: CastKind) -> &'static str {
         CastKind::IntToInt => "intToInt",
         CastKind::PtrToPtr => "ptrToPtr",
         CastKind::IntToPtr => "intToPtr",
+        CastKind::PtrToInt => "ptrToInt",
         CastKind::Unsize => "unsize",
         CastKind::BoxAsRawPtr => unreachable!("refused by ir::check_cast_types"),
         CastKind::BoxAsRef => "boxAsRef",
@@ -676,6 +690,22 @@ fn statement_at(tys: &TyDefs, stmt: &Statement, indent: usize) -> String {
         Statement::PlaceMentionPlace { place } => {
             format!("(Trusted.MirAst.StatementKind.placeMention {})", place_at(tys, place, indent))
         }
+        Statement::IntrinsicAssume { cond } => format!(
+            "(Trusted.MirAst.StatementKind.intrinsicAssume {})",
+            operand_at(tys, cond, indent)
+        ),
+        Statement::IntrinsicCopyNonoverlapping {
+            elem,
+            src,
+            dst,
+            count,
+        } => format!(
+            "(Trusted.MirAst.StatementKind.intrinsicCopyNonoverlapping {} {} {} {})",
+            ty_at(tys, elem, indent),
+            operand_at(tys, src, indent),
+            operand_at(tys, dst, indent),
+            operand_at(tys, count, indent),
+        ),
     }
 }
 
@@ -1118,6 +1148,15 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         }
         CoreCallOp::StrAsBytes => "Trusted.MirAst.CoreCallOp.strAsBytes".into(),
         CoreCallOp::FmtWriteStr => "Trusted.MirAst.CoreCallOp.fmtWriteStr".into(),
+        CoreCallOp::SimdSplat { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdSplat {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdFromArray { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdFromArray {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdToArray { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdToArray {})", ty_at(tys, ty, indent))
+        }
         CoreCallOp::PtrCast { mutability } => format!(
             "(Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.{})",
             mutability.lean_name()

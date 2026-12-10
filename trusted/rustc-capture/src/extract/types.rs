@@ -10,8 +10,8 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use rustc_abi::{
-    FieldIdx, FieldsShape, HasDataLayout, Integer, Primitive, Size, TagEncoding, VariantIdx,
-    Variants,
+    BackendRepr, FieldIdx, FieldsShape, HasDataLayout, Integer, Primitive, Size, TagEncoding,
+    VariantIdx, Variants,
 };
 use rustc_ast::Mutability;
 use rustc_hir as hir;
@@ -138,21 +138,50 @@ fn empty_enum_ty<'tcx>(
     let layout = tcx
         .layout_of(TypingEnv::fully_monomorphized().as_query_input(t))
         .map_err(|err| format!("failed to compute enum layout for {t:?}: {err}"))?;
-    if !layout.is_uninhabited()
-        || !matches!(layout.variants, Variants::Empty)
-        || layout.size.bytes() != 0
-        || layout.align.abi.bytes() != 1
+    if layout.is_uninhabited()
+        && matches!(layout.variants, Variants::Empty)
+        && layout.size.bytes() == 0
+        && layout.align.abi.bytes() == 1
     {
-        return Err(format!(
-            "zero-variant enum layout (size {}, align {}, variants {:?}, uninhabited {}) \
-             disagrees with uninhabited 1-aligned ZST: {t:?}",
-            layout.size.bytes(),
-            layout.align.abi.bytes(),
-            layout.variants,
-            layout.is_uninhabited(),
-        ));
+        return Ok(ir::Ty::Never);
     }
-    Ok(ir::Ty::Never)
+    // Overaligned crate-local zero-variant enums (`#[repr(align(N))] enum E`)
+    // carry alignment > 1, so lowering them to 1-aligned `MirTy.never` would
+    // lose pointer/access alignment. Lower them to `MirTy.adtEnum` with
+    // `AdtTagEncoding::Empty` and exact `align_log2`.
+    if adt.did().is_local()
+        && !adt.repr().packed()
+        && layout.is_uninhabited()
+        && matches!(layout.variants, Variants::Empty)
+        && layout.size.bytes() == 0
+    {
+        let discr = int_ty(t.discriminant_ty(tcx))
+            .map_err(|err| format!("unsupported enum discriminant type for {t:?}: {err}"))?;
+        let align_log2 = layout.align.abi.bytes().trailing_zeros();
+        let aty = ir::AdtEnumTy::try_new(
+            enum_id(tcx, adt.did()),
+            true,
+            0,
+            align_log2,
+            discr,
+            Vec::new(),
+            0,
+            IntTy { width: IntWidth::I8, signed: false },
+            (0, 0),
+            ir::AdtTagEncoding::Empty,
+            Vec::new(),
+        )
+        .map_err(|reason| format!("{reason}: {t:?}"))?;
+        return Ok(ir::Ty::AdtEnum(Box::new(aty)));
+    }
+    Err(format!(
+        "zero-variant enum layout (size {}, align {}, variants {:?}, uninhabited {}) \
+         disagrees with uninhabited 1-aligned ZST: {t:?}",
+        layout.size.bytes(),
+        layout.align.abi.bytes(),
+        layout.variants,
+        layout.is_uninhabited(),
+    ))
 }
 
 /// Extract the in-memory tag representation of a fieldless enum from `rustc`'s
@@ -648,31 +677,49 @@ pub(super) fn ty_in<'tcx>(
         // `MirTy.{rangeTo,rangeFrom,range}` for `Idx = usize` so existing
         // `SliceIndex` contracts stay unchanged. For every other owned-data
         // index type with a Profile v2 layout (`Idx != usize`, such as `u64`,
-        // `u32`, `i64`, etc.), lower to a `tcx.layout_of`-verified synthetic
-        // `MirTy.struct_` (`StructTy::try_new_synthetic`) so `#[repr(Rust)]`
-        // field offsets come directly from `rustc` without extending Ring-0
-        // Lean AST/semantics. Non-owned-data or layout-less index types (such
-        // as `&u64`, `*const u64`, or `(u8, u16)`) fail closed. They are
-        // identified by lang item within the authenticated sysroot `core`
+        // `u32`, `i64`, etc.), and for `RangeInclusive<Idx>`,
+        // `RangeToInclusive<Idx>` (for all owned-data index types including
+        // `usize`), and `RangeFull`, lower to a `tcx.layout_of`-verified
+        // synthetic `MirTy.struct_` (`StructTy::try_new_synthetic`) so
+        // `#[repr(Rust)]` field offsets come directly from `rustc` without
+        // extending Ring-0 Lean AST/semantics. Non-owned-data or layout-less
+        // index types (such as `&u64`, `*const u64`, or `(u8, u16)`) fail
+        // closed. They are identified within the authenticated sysroot `core`
         // crate ([`core_range`]), never by printed path, so a look-alike local
         // struct or enum cannot acquire these range types.
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/ops/range.rs#L77-L89
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/ops/range.rs#L192-L201
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/ops/range.rs#L276-L285
-        ty::Adt(adt, args)
-            if args.len() == 1 && adt.is_struct() && core_range(tcx, adt.did()).is_some() =>
-        {
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/ops/range.rs#L353-L370
+        ty::Adt(adt, args) if adt.is_struct() && core_range(tcx, adt.did()).is_some() => {
             let range = core_range(tcx, adt.did()).expect("checked above");
+            if matches!(range, CoreRange::Full) {
+                if !args.is_empty() {
+                    return Err(format!("unsupported core ADT argument: {t:?}"));
+                }
+                return struct_ty_with_args(
+                    tcx,
+                    t,
+                    adt,
+                    args,
+                    StructIdentity::Synthetic(std_adt_key(t)),
+                    visiting,
+                );
+            }
+            if args.len() != 1 {
+                return Err(format!("unsupported core ADT argument: {t:?}"));
+            }
             let Some(arg_ty) = args[0].as_type() else {
                 return Err(format!("unsupported core ADT argument: {t:?}"));
             };
             let elem = ty_in(tcx, arg_ty, visiting)?;
             if elem == ir::Ty::Int(IntTy { width: IntWidth::Isize, signed: false }) {
-                return match range {
-                    CoreRange::To => Ok(ir::Ty::RangeTo { elem: Box::new(elem) }),
-                    CoreRange::From => Ok(ir::Ty::RangeFrom { elem: Box::new(elem) }),
-                    CoreRange::Range => Ok(ir::Ty::Range { elem: Box::new(elem) }),
-                };
+                match range {
+                    CoreRange::To => return Ok(ir::Ty::RangeTo { elem: Box::new(elem) }),
+                    CoreRange::From => return Ok(ir::Ty::RangeFrom { elem: Box::new(elem) }),
+                    CoreRange::Range => return Ok(ir::Ty::Range { elem: Box::new(elem) }),
+                    CoreRange::Inclusive | CoreRange::ToInclusive | CoreRange::Full => {}
+                }
             }
             if !elem.is_owned_data() || elem.v2_layout().is_none() {
                 return Err(format!("unsupported range index type in {t:?}"));
@@ -866,6 +913,19 @@ pub(super) fn ty_in<'tcx>(
             }
             Ok(ir::Ty::DynMetadata { trait_id })
         }
+        // Fixed-width packed `#[repr(simd)]` structs from sysroot `core`
+        // (`core::arch::*` vectors and `core::simd::Simd<T, N>`) or the local
+        // crate lower to `MirTy.simd` after verifying `FieldsShape::Array`,
+        // zero trailing padding, and natural lane layout against `layout_of`.
+        // `compiler/rustc_ty_utils/src/layout.rs`, `rust-lang/rust`
+        // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`.
+        ty::Adt(adt, args)
+            if adt.is_struct()
+                && adt.repr().simd()
+                && (adt.did().is_local() || core_def_path(tcx, adt.did()).is_some()) =>
+        {
+            simd_ty(tcx, t, adt, args)
+        }
         // `Trusted.MirAst.EnumTy` keys nominal enum identity by the `u32` that
         // `enum_id` derives from the enum's semantic path, so the key does not
         // move when unrelated items shift compiler indices. This arm admits
@@ -919,6 +979,17 @@ pub(super) fn ty_in<'tcx>(
                 } else {
                     aty
                 });
+            }
+            if adt.repr().align.is_some()
+                && enum_tag_repr(tcx, t, adt.variants().len()).is_err()
+            {
+                // Overaligned fieldless enums (`#[repr(uN, align(N))]`,
+                // `#[repr(align(N))]`) have a layout size or alignment larger
+                // than their tag, so Profile v1's padding-free `MirTy.enum`
+                // cannot model them. Lower them to Profile v2 `MirTy.adtEnum`
+                // with exact size, alignment, tag offset, and uninitialized
+                // padding bytes.
+                return adt_enum_ty(tcx, t, adt, args, enum_id(tcx, adt.did()), true, visiting);
             }
             let ety = fieldless_enum_ty(tcx, t, adt, enum_id(tcx, adt.did()))?;
             Ok(ir::Ty::Enum(ety))
@@ -980,6 +1051,211 @@ pub(super) fn ty_in<'tcx>(
         }
         _ => Err(format!("unsupported type: {t:?}")),
     }
+}
+
+/// Lower a fixed-width packed `#[repr(simd)]` struct from sysroot `core` or the
+/// local crate into [`ir::Ty::Simd`], verifying zero trailing padding,
+/// packed lane stride, and natural lane scalar layout against `rustc`'s
+/// `layout_of`.
+///
+/// Scalable vectors (`#[repr(scalable)]`), non-packed non-power-of-two SIMD
+/// structs with trailing padding (`layout.size != lanes * elem.byte_size()`),
+/// pointer/`bool`/`char`/`f16`/`f128` lanes, `Drop`, unsafe fields, `!Freeze`,
+/// and `!Unpin` types all fail closed.
+fn simd_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if adt.repr().scalable() {
+        return Err(format!("scalable SIMD vectors are unsupported: {t:?}"));
+    }
+    if adt.has_dtor(tcx) {
+        return Err(format!("SIMD structs with a Drop impl are unsupported: {t:?}"));
+    }
+    if t.has_unsafe_fields() || !t.is_freeze(tcx, typing_env) {
+        return Err(format!(
+            "interior-mutable or unsafe-field SIMD structs are unsupported: {t:?}"
+        ));
+    }
+    if !t.is_unpin(tcx, typing_env) {
+        return Err(format!("!Unpin SIMD structs are unsupported: {t:?}"));
+    }
+    if t.has_non_region_param()
+        || t.has_non_region_infer()
+        || t.has_escaping_bound_vars()
+        || t.references_error()
+    {
+        return Err(format!("non-monomorphic SIMD type is unsupported: {t:?}"));
+    }
+    let layout = tcx
+        .layout_of(typing_env.as_query_input(t))
+        .map_err(|err| format!("failed to compute SIMD layout for {t:?}: {err}"))?;
+    if layout.is_unsized() || layout.is_uninhabited() {
+        return Err(format!("unsized or uninhabited SIMD type is unsupported: {t:?}"));
+    }
+    if !matches!(layout.variants, Variants::Single { index } if index.as_usize() == 0) {
+        return Err(format!("unexpected SIMD variant layout: {t:?}"));
+    }
+    if matches!(layout.backend_repr, BackendRepr::SimdScalableVector { .. }) {
+        return Err(format!("scalable SIMD vectors are unsupported: {t:?}"));
+    }
+    let variant = adt.non_enum_variant();
+    let field_defs: Vec<_> = variant.fields.iter().collect();
+    let (elem_raw, count, stride_bytes) = match (&layout.fields, field_defs.as_slice()) {
+        (FieldsShape::Arbitrary { offsets, .. }, [single])
+            if offsets.len() == 1 && offsets[FieldIdx::ZERO].bytes() == 0 =>
+        {
+            let field_ty = tcx
+                .try_normalize_erasing_regions(typing_env, single.ty(tcx, args))
+                .map_err(|_| format!("unnormalizable SIMD field type in {t:?}"))?;
+            let ty::Array(arr_elem, len_const) = *field_ty.kind() else {
+                return Err(format!(
+                    "single-field SIMD struct lacks array field: {t:?}"
+                ));
+            };
+            let arr_len = len_const
+                .try_to_target_usize(tcx)
+                .ok_or_else(|| format!("non-constant SIMD array length in {t:?}"))?;
+            let field_layout = tcx
+                .layout_of(typing_env.as_query_input(field_ty))
+                .map_err(|err| format!("failed to compute SIMD array field layout for {t:?}: {err}"))?;
+            let FieldsShape::Array { stride, count } = &field_layout.fields else {
+                return Err(format!("unexpected SIMD inner array layout: {t:?}"));
+            };
+            if *count != arr_len {
+                return Err(format!(
+                    "SIMD array length {arr_len} disagrees with layout count {count}: {t:?}"
+                ));
+            }
+            match layout.backend_repr {
+                BackendRepr::SimdVector { count: vec_count, .. } if vec_count == arr_len => {}
+                BackendRepr::Memory { sized: true }
+                    if adt.repr().packed() && !arr_len.is_power_of_two() => {}
+                _ => {
+                    return Err(format!("unexpected SIMD backend repr for {t:?}"));
+                }
+            }
+            let elem_raw = tcx
+                .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(arr_elem))
+                .map_err(|_| format!("unnormalizable SIMD lane type in {t:?}"))?;
+            (elem_raw, arr_len, stride.bytes())
+        }
+        (FieldsShape::Array { stride, count }, fields) => {
+            let lanes = usize::try_from(*count)
+                .map_err(|_| format!("SIMD lane count {count} exceeds host usize: {t:?}"))?;
+            if lanes == 0 || lanes > ir::MAX_SIMD_LANES {
+                return Err(format!("unsupported SIMD lane count {lanes} in {t:?}"));
+            }
+            let elem_raw = match fields {
+                [single] => {
+                    let field_ty = tcx
+                        .try_normalize_erasing_regions(typing_env, single.ty(tcx, args))
+                        .map_err(|_| format!("unnormalizable SIMD field type in {t:?}"))?;
+                    match *field_ty.kind() {
+                        ty::Array(arr_elem, len_const) => {
+                            let arr_len = len_const
+                                .try_to_target_usize(tcx)
+                                .ok_or_else(|| format!("non-constant SIMD array length in {t:?}"))?;
+                            if arr_len != *count {
+                                return Err(format!(
+                                    "SIMD array length {arr_len} disagrees with layout count {count}: {t:?}"
+                                ));
+                            }
+                            tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(arr_elem))
+                                .map_err(|_| format!("unnormalizable SIMD lane type in {t:?}"))?
+                        }
+                        _ if lanes == 1 => field_ty,
+                        _ => {
+                            return Err(format!(
+                                "single-field SIMD struct with {lanes} lanes lacks array field: {t:?}"
+                            ));
+                        }
+                    }
+                }
+                fields if fields.len() == lanes => {
+                    let first = tcx
+                        .try_normalize_erasing_regions(typing_env, fields[0].ty(tcx, args))
+                        .map_err(|_| format!("unnormalizable SIMD lane type in {t:?}"))?;
+                    for field in &fields[1..] {
+                        let next = tcx
+                            .try_normalize_erasing_regions(typing_env, field.ty(tcx, args))
+                            .map_err(|_| format!("unnormalizable SIMD lane type in {t:?}"))?;
+                        if next != first {
+                            return Err(format!("heterogeneous SIMD fields are unsupported: {t:?}"));
+                        }
+                    }
+                    first
+                }
+                _ => {
+                    return Err(format!(
+                        "SIMD struct field count disagrees with {lanes} lanes: {t:?}"
+                    ));
+                }
+            };
+            (elem_raw, *count, stride.bytes())
+        }
+        _ => {
+            return Err(format!("unexpected SIMD field layout: {t:?}"));
+        }
+    };
+    let lanes = usize::try_from(count)
+        .map_err(|_| format!("SIMD lane count {count} exceeds host usize: {t:?}"))?;
+    if lanes == 0 || lanes > ir::MAX_SIMD_LANES {
+        return Err(format!("unsupported SIMD lane count {lanes} in {t:?}"));
+    }
+    let elem = match *elem_raw.kind() {
+        ty::Int(_) | ty::Uint(_) => ir::SimdElemTy::Int(int_ty(elem_raw)?),
+        ty::Float(ty::FloatTy::F32) => ir::SimdElemTy::Float {
+            width: ir::FloatWidth::F32,
+        },
+        ty::Float(ty::FloatTy::F64) => ir::SimdElemTy::Float {
+            width: ir::FloatWidth::F64,
+        },
+        _ => return Err(format!("unsupported SIMD lane type {elem_raw:?} in {t:?}")),
+    };
+    let elem_layout = tcx
+        .layout_of(typing_env.as_query_input(elem_raw))
+        .map_err(|err| format!("failed to compute SIMD lane layout for {elem_raw:?}: {err}"))?;
+    let elem_bytes = elem.byte_size() as u64;
+    if elem_layout.size.bytes() != elem_bytes
+        || elem_layout.align.abi.bytes() != (1u64 << elem.align_log2())
+    {
+        return Err(format!(
+            "SIMD lane layout disagrees with natural scalar layout for {t:?}"
+        ));
+    }
+    if stride_bytes != elem_bytes {
+        return Err(format!(
+            "SIMD lane stride {stride_bytes} disagrees with packed lane size {elem_bytes}: {t:?}"
+        ));
+    }
+    let expected_size = count
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| format!("SIMD byte size overflow for {t:?}"))?;
+    if layout.size.bytes() != expected_size {
+        return Err(format!(
+            "SIMD struct with trailing padding (size {} != {expected_size}) is unsupported: {t:?}",
+            layout.size.bytes()
+        ));
+    }
+    let align_bytes = layout.align.abi.bytes();
+    if !align_bytes.is_power_of_two() {
+        return Err(format!("non-power-of-two SIMD alignment {align_bytes}: {t:?}"));
+    }
+    let align_log2 = align_bytes.trailing_zeros();
+    if !ir::simd_admitted(elem, lanes, align_log2) {
+        return Err(format!(
+            "SIMD layout ({elem:?}, lanes={lanes}, align_log2={align_log2}) is not admitted: {t:?}"
+        ));
+    }
+    Ok(ir::Ty::Simd {
+        elem,
+        lanes,
+        align_log2,
+    })
 }
 
 /// Translate a crate-local fieldless enum (non-generic or generic
@@ -1536,8 +1812,8 @@ pub(super) fn tuple_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>, fields: Vec<ir:
 
 /// Canonical pre-hash identity key for a monomorphic sysroot ADT instantiation
 /// (`Result<T, E>`, an `Option<T>` without a `MirTy.option` layout,
-/// `ControlFlow<B, C>`, or a non-`usize` `Range`/`RangeTo`/`RangeFrom<I>`
-/// lowered to a synthetic struct), using defining paths
+/// `ControlFlow<B, C>`, or a `core::ops::Range*` lowered to a synthetic
+/// struct), using defining paths
 /// (`with_no_trimmed_paths` and `with_no_visible_paths`) so visible re-exports
 /// (such as `std::ops::Range` vs `core::ops::range::Range`) cannot alter the
 /// key.
@@ -1564,19 +1840,22 @@ pub(super) fn variant_struct_id(id: u32, vidx: usize) -> u32 {
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
-/// Translate the payload enum `t` (a crate-local enum, or a concrete
-/// instantiation of a generic one, with a
-/// variant that has fields, `Result<T, E>`, or an `Option<T>` without a
-/// `MirTy.option` layout) into [`ir::Ty::AdtEnum`], reading its tag and
-/// every variant's field offsets from `rustc`'s layout (`Variants::Single`,
-/// or `Variants::Multiple { tag, tag_encoding, tag_field, .. }`).
+/// Translate the payload or overaligned/uninhabited enum `t` (a crate-local
+/// enum, a concrete instantiation of a generic one, `Result<T, E>`,
+/// `ControlFlow<B, C>`, or an `Option<T>` without a `MirTy.option` layout)
+/// into [`ir::Ty::AdtEnum`], reading its tag and every variant's field offsets
+/// from `rustc`'s layout (`Variants::Empty`, `Variants::Single`, or
+/// `Variants::Multiple { tag, tag_encoding, tag_field, .. }`).
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_abi/src/lib.rs#L1937-L2000
 ///
 /// As for structs ([`struct_ty`]), admission refuses a `Drop` impl, unsafe
 /// fields, interior mutability, `packed` representations, references and raw
-/// pointers in fields, and fields outside the owned data fragment; it also
-/// refuses uninhabited variants and `Variants::Empty`. Each field's model
-/// layout must agree with `rustc`'s layout of its type, and
+/// pointers in fields (other than shared references in `Result<&T, E>`-shaped
+/// enums), and fields outside the owned data fragment. Completely uninhabited
+/// enums lower with [`ir::AdtTagEncoding::Empty`], and uninhabited variants of
+/// inhabited `Variants::Single` and `Variants::Multiple` enums lower via
+/// [`ir::StructTy::try_new_uninhabited_variant`]. Each field's model layout
+/// must agree with `rustc`'s layout of its type, and
 /// [`ir::AdtEnumTy::try_new`] checks the rest of
 /// `Trusted.MirSemantics.adtEnumHeadWfV2` and `adtVariantsWfV2`.
 pub(super) fn adt_enum_ty<'tcx>(
@@ -1607,10 +1886,9 @@ pub(super) fn adt_enum_ty<'tcx>(
     let layout = tcx
         .layout_of(typing_env.as_query_input(t))
         .map_err(|err| format!("failed to compute enum layout for {t:?}: {err}"))?;
-    if layout.is_uninhabited() {
-        return Err(format!("uninhabited enums are unsupported: {t:?}"));
-    }
     let n = adt.variants().len();
+    let uninhabited_enum = layout.is_uninhabited();
+    let all_fieldless = adt.variants().iter().all(|v| v.fields.is_empty());
     let int_tag = |prim: Primitive| -> Result<IntTy> {
         match prim {
             Primitive::Int(integer, signed) => Ok(IntTy {
@@ -1632,55 +1910,90 @@ pub(super) fn adt_enum_ty<'tcx>(
             other => Err(format!("non-integer enum tag primitive {other:?}: {t:?}")),
         }
     };
-    // `Variants::Single { index }` holds one inhabited variant, recorded in
-    // the tag range; its other variants must be uninhabited (checked below
-    // and in [`ir::AdtEnumTy::try_new`]).
-    let single = match &layout.variants {
-        Variants::Single { index } => Some(index.as_usize()),
-        _ => None,
+    // `Variants::Single { index }` on an inhabited enum holds one inhabited
+    // variant, recorded in the tag range; its other variants must be
+    // uninhabited (checked below and in [`ir::AdtEnumTy::try_new`]). An
+    // uninhabited enum (`Variants::Empty`, or `Variants::Single` with
+    // `layout.is_uninhabited()`) lowers to `AdtTagEncoding::Empty`.
+    let single = if uninhabited_enum {
+        None
+    } else {
+        match &layout.variants {
+            Variants::Single { index } => Some(index.as_usize()),
+            _ => None,
+        }
     };
-    let (encoding, tag_offset, tag, tag_valid_range) = match &layout.variants {
-        Variants::Single { index } if index.as_usize() < n => (
-            ir::AdtTagEncoding::Single,
+    let (encoding, tag_offset, tag, tag_valid_range) = if uninhabited_enum {
+        match &layout.variants {
+            Variants::Empty => {}
+            Variants::Single { index } if index.as_usize() < n => {}
+            other => {
+                return Err(format!(
+                    "unsupported uninhabited enum variant layout {other:?}: {t:?}"
+                ));
+            }
+        }
+        (
+            ir::AdtTagEncoding::Empty,
             0,
             IntTy {
                 width: IntWidth::I8,
                 signed: false,
             },
-            (index.as_u32() as u128, index.as_u32() as u128),
-        ),
-        Variants::Multiple {
-            tag,
-            tag_encoding,
-            tag_field,
-            ..
-        } => {
-            let tag_ty = int_tag(tag.primitive())?;
-            let FieldsShape::Arbitrary { offsets, .. } = &layout.fields else {
-                return Err(format!("unexpected enum field layout: {t:?}"));
-            };
-            let tag_offset = offsets
-                .get(*tag_field)
-                .ok_or_else(|| format!("no layout for the tag field of {t:?}"))?;
-            let tag_offset = usize::try_from(tag_offset.bytes())
-                .map_err(|_| format!("enum tag offset overflows usize in {t:?}"))?;
-            let range = tag.valid_range(&tcx);
-            let encoding = match tag_encoding {
-                TagEncoding::Direct => ir::AdtTagEncoding::Direct,
-                TagEncoding::Niche {
-                    untagged_variant,
-                    niche_variants,
-                    niche_start,
-                } => ir::AdtTagEncoding::Niche {
-                    untagged: untagged_variant.as_u32(),
-                    first: niche_variants.start.as_u32(),
-                    last: niche_variants.last.as_u32(),
-                    start: *niche_start,
-                },
-            };
-            (encoding, tag_offset, tag_ty, (range.start, range.end))
+            (0, 0),
+        )
+    } else {
+        match &layout.variants {
+            Variants::Single { index } if index.as_usize() < n => {
+                if all_fieldless && layout.size.bytes() != 0 {
+                    return Err(format!(
+                        "non-zero-sized single-variant fieldless enum layout is unsupported: {t:?}"
+                    ));
+                }
+                (
+                    ir::AdtTagEncoding::Single,
+                    0,
+                    IntTy {
+                        width: IntWidth::I8,
+                        signed: false,
+                    },
+                    (index.as_u32() as u128, index.as_u32() as u128),
+                )
+            }
+            Variants::Multiple {
+                tag,
+                tag_encoding,
+                tag_field,
+                ..
+            } => {
+                let tag_ty = int_tag(tag.primitive())?;
+                let tag_offset = match &layout.fields {
+                    FieldsShape::Arbitrary { offsets, .. } => *offsets
+                        .get(*tag_field)
+                        .ok_or_else(|| format!("no layout for the tag field of {t:?}"))?,
+                    FieldsShape::Primitive if tag_field.as_usize() == 0 => Size::ZERO,
+                    _ => return Err(format!("unexpected enum field layout: {t:?}")),
+                };
+                let tag_offset = usize::try_from(tag_offset.bytes())
+                    .map_err(|_| format!("enum tag offset overflows usize in {t:?}"))?;
+                let range = tag.valid_range(&tcx);
+                let encoding = match tag_encoding {
+                    TagEncoding::Direct => ir::AdtTagEncoding::Direct,
+                    TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } => ir::AdtTagEncoding::Niche {
+                        untagged: untagged_variant.as_u32(),
+                        first: niche_variants.start.as_u32(),
+                        last: niche_variants.last.as_u32(),
+                        start: *niche_start,
+                    },
+                };
+                (encoding, tag_offset, tag_ty, (range.start, range.end))
+            }
+            other => return Err(format!("unsupported enum variant layout {other:?}: {t:?}")),
         }
-        other => return Err(format!("unsupported enum variant layout {other:?}: {t:?}")),
     };
     let discr = int_ty(t.discriminant_ty(tcx))
         .map_err(|err| format!("unsupported enum discriminant type for {t:?}: {err}"))?;
@@ -1707,22 +2020,40 @@ pub(super) fn adt_enum_ty<'tcx>(
     let cx = rustc_middle::ty::layout::LayoutCx::new(tcx, typing_env);
     let mut variants = Vec::with_capacity(n);
     for (vidx, variant) in adt.variants().iter_enumerated() {
-        let vlayout = layout.for_variant(&cx, vidx);
-        // Only a variant that a `Variants::Single` layout does not hold may be
-        // uninhabited, such as `Ok(Infallible)` of `Result<Infallible, E>`.
-        if vlayout.is_uninhabited() && single.is_none_or(|i| i == vidx.as_usize()) {
-            return Err(format!("uninhabited enum variants are unsupported: {t:?}"));
-        }
-        // An uninhabited variant of a `Variants::Single` enum has the
-        // `uninhabited_variant` layout: its fields all at offset 0
-        // (`FieldsShape::Union`), or none.
-        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_abi/src/layout/simple.rs#L128-L139
-        let offsets: Vec<rustc_abi::Size> = match &vlayout.fields {
-            FieldsShape::Arbitrary { offsets, .. } => offsets.iter().copied().collect(),
-            FieldsShape::Union(count) if vlayout.is_uninhabited() => {
-                vec![rustc_abi::Size::ZERO; count.get()]
+        // Never call `layout.for_variant` on `Variants::Empty` (rustc panics).
+        // When the whole enum is uninhabited, every variant is uninhabited and
+        // its unlaid-out fields sit at synthetic offset 0.
+        let (variant_uninhabited, offsets): (bool, Vec<Size>) = if uninhabited_enum {
+            (true, vec![Size::ZERO; variant.fields.len()])
+        } else {
+            let vlayout = layout.for_variant(&cx, vidx);
+            let var_uninhab = vlayout.is_uninhabited();
+            if var_uninhab
+                && (single == Some(vidx.as_usize())
+                    || matches!(
+                        encoding,
+                        ir::AdtTagEncoding::Niche { untagged, .. }
+                            if untagged as usize == vidx.as_usize()
+                    ))
+            {
+                return Err(format!(
+                    "uninhabited variant {} cannot be the untagged variant of {t:?}",
+                    vidx.as_usize()
+                ));
             }
-            _ => return Err(format!("unexpected enum variant field layout: {t:?}")),
+            // An uninhabited variant has `rustc_abi`'s `uninhabited_variant`
+            // layout: its fields all at offset 0 (`FieldsShape::Union`), or
+            // none.
+            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_abi/src/layout/simple.rs#L128-L139
+            let offs = match &vlayout.fields {
+                FieldsShape::Arbitrary { offsets, .. } => offsets.iter().copied().collect(),
+                FieldsShape::Union(count) if var_uninhab => {
+                    vec![Size::ZERO; count.get()]
+                }
+                FieldsShape::Primitive if variant.fields.is_empty() => Vec::new(),
+                _ => return Err(format!("unexpected enum variant field layout: {t:?}")),
+            };
+            (var_uninhab, offs)
         };
         if offsets.len() != variant.fields.len() {
             return Err(format!("enum variant layout field count disagrees with {t:?}"));
@@ -1774,13 +2105,33 @@ pub(super) fn adt_enum_ty<'tcx>(
             fields.push(field_ty);
             field_offsets.push(offset);
         }
-        let sty = ir::StructTy::try_new_variant(
-            variant_struct_id(id, vidx.as_usize()),
-            size,
-            align_log2,
-            field_offsets,
-            fields,
-        )
+        // Fail closed if `rustc`'s variant inhabitedness disagrees with the
+        // model's `is_inhabited_v2` predicate (e.g. a field whose model
+        // inhabitedness differs from `rustc`).
+        let model_uninhabited = !fields.iter().all(ir::Ty::is_inhabited_v2);
+        if variant_uninhabited != model_uninhabited {
+            return Err(format!(
+                "enum variant {} inhabitedness disagrees with model in {t:?}",
+                vidx.as_usize()
+            ));
+        }
+        let sty = if variant_uninhabited {
+            ir::StructTy::try_new_uninhabited_variant(
+                variant_struct_id(id, vidx.as_usize()),
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
+        } else {
+            ir::StructTy::try_new_variant(
+                variant_struct_id(id, vidx.as_usize()),
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
+        }
         .map_err(|reason| format!("enum variant {}: {reason}: {t:?}", vidx.as_usize()))?;
         variants.push(ir::Ty::Struct(sty));
     }
@@ -2049,10 +2400,12 @@ pub(super) fn struct_ty<'tcx>(
 ///
 /// Admission refuses structs whose values carry behavior or invariants the
 /// model lacks: a `Drop` impl, unsafe fields, interior mutability (`!Freeze`),
-/// `packed`, `simd`, or `scalable` representations, uninhabited layouts, and
-/// open recursive back edges inside synthetic structs. Crate-local structs and
-/// their concrete generic instantiations admit owned-data fields or 1-level
-/// borrowed reference / raw-pointer fields (checked by
+/// `simd` or `scalable` representations, uninhabited layouts, and open
+/// recursive back edges inside synthetic structs. `#[repr(packed)]` /
+/// `#[repr(packed(N))]` structs are admitted with effective field alignment
+/// `min(field_align, struct_align)`. Crate-local structs and their concrete
+/// generic instantiations admit owned-data fields or 1-level borrowed
+/// reference / raw-pointer fields (checked by
 /// [`ir::StructTy::try_new_ptr_or_ref`] /
 /// [`ir::StructTy::try_new_synthetic_ptr_or_ref`] and
 /// [`ir::Ty::is_supported_v2_local`]), while non-local synthetic structs refuse
@@ -2083,9 +2436,9 @@ pub(super) fn struct_ty_with_args<'tcx>(
         return Err(format!("!Unpin structs are unsupported: {t:?}"));
     }
     let repr = adt.repr();
-    if repr.packed() || repr.simd() || repr.scalable() {
+    if repr.simd() || repr.scalable() {
         return Err(format!(
-            "packed, simd, or scalable struct representations are unsupported: {t:?}"
+            "simd or scalable struct representations are unsupported: {t:?}"
         ));
     }
     let layout = tcx

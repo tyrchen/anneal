@@ -255,6 +255,11 @@ private theorem rc_isizeMax_lt_two_pow_64 :
 @[expose] def rcMax (a b : Nat) : Nat :=
   if Nat.ble a b then b else a
 
+private theorem rc_min_eq_left {a b : Nat} (h : a ≤ b) :
+    Nat.min a b = a := by
+  unfold Nat.min
+  exact ite_eq_left h
+
 private theorem rc_max_le_left {a b c : Nat} (h : rcMax a b ≤ c) :
     a ≤ c := by
   unfold rcMax at h
@@ -783,15 +788,16 @@ alignment, `CoreCallOp.memSizeOf`, `encodeValV2`, and `decodeValV2`. -/
     have hFit : Nat.ble (0 + sz) sz = true := by
       rw [Nat.zero_add]
       exact Nat.ble_eq.mpr (Nat.le_refl sz)
-    have hAlignRefl : Nat.ble inner.alignLog2 inner.alignLog2 = true :=
-      Nat.ble_eq.mpr (Nat.le_refl inner.alignLog2)
+    have hMinRefl : Nat.min inner.alignLog2 inner.alignLog2 = inner.alignLog2 :=
+      rc_min_eq_left (Nat.le_refl inner.alignLog2)
     have hMod0 : Nat.beq (Nat.mod 0 (Nat.pow 2 inner.alignLog2)) 0 = true := by
       rw [nat_zero_mod]
       rfl
     have hSpanCond :
-        (Nat.ble (0 + sz) sz && Nat.ble inner.alignLog2 inner.alignLog2 &&
-          Nat.beq (Nat.mod 0 (Nat.pow 2 inner.alignLog2)) 0) = true := by
-      rw [hFit, hAlignRefl, hMod0]
+        (Nat.ble (0 + sz) sz &&
+          Nat.beq (Nat.mod 0 (Nat.pow 2 (Nat.min inner.alignLog2 inner.alignLog2))) 0) =
+          true := by
+      rw [hFit, hMinRefl, hMod0]
       rfl
     rw [ite_true_of hSpanCond]
     have hLt : Nat.blt sz structSizeBound = true :=
@@ -828,8 +834,8 @@ alignment, `CoreCallOp.memSizeOf`, `encodeValV2`, and `decodeValV2`. -/
       rw [inner.ownedData]
       rfl
     supportedLocal := by
-      change isOwnedDataTyV2 (.struct_ (reprTransparentLayout id sz inner.alignLog2) [innerTy]) ||
-        isPtrOrRefStructTyV2 (.struct_ (reprTransparentLayout id sz inner.alignLog2) [innerTy]) = true
+      change (isOwnedDataTyV2 (.struct_ (reprTransparentLayout id sz inner.alignLog2) [innerTy]) ||
+        isPtrOrRefStructTyV2 (.struct_ (reprTransparentLayout id sz inner.alignLog2) [innerTy])) = true
       rw [show isOwnedDataTyV2 (.struct_ (reprTransparentLayout id sz inner.alignLog2) [innerTy]) = true from by
         change isOwnedDataTyV2 innerTy && true = true
         rw [inner.ownedData]; rfl]
@@ -1176,11 +1182,13 @@ private theorem structFieldSpansV2_eq {endian : TargetEndian}
     unfold structFieldSpansV2
     rw [head.layoutArray_eq, hTail]
     dsimp only
+    have hMin : Nat.min head.alignLog2 alignLog2 = head.alignLog2 :=
+      rc_min_eq_left hHeadAlign
     have hCond :
-        (Nat.ble (start + fsz) total && Nat.ble head.alignLog2 alignLog2 &&
-          Nat.beq (Nat.mod start (Nat.pow 2 head.alignLog2)) 0) = true := by
-      rw [Nat.ble_eq.mpr hHeadFit, Nat.ble_eq.mpr hHeadAlign,
-          (nat_beq_iff _ _).mpr hMod]
+        (Nat.ble (start + fsz) total &&
+          Nat.beq (Nat.mod start (Nat.pow 2 (Nat.min head.alignLog2 alignLog2))) 0) =
+          true := by
+      rw [hMin, Nat.ble_eq.mpr hHeadFit, (nat_beq_iff _ _).mpr hMod]
       rfl
     exact ite_true_of hCond
 

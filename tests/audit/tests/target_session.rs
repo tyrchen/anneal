@@ -17,7 +17,7 @@ use std::{
 };
 
 use anneal_testkit::{LeanAuditFixture, OleanCachePolicy};
-use anneal_lean_host::{
+use cargo_anneal::{
     Checker, ImportEdge, Json, ModuleAdmission, ModuleArtifacts, PrefixOrigin, TargetAuditRequest,
     TargetBindings, TargetModule, TargetRole, is_prefix_module, sha256_bytes,
 };

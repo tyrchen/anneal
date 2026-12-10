@@ -85,7 +85,7 @@ allocation (`allocId = 2`, 4-byte aligned) holding six big-endian `u32` fields.
   ⟨3, [⟨2, 2, .mut,
     wfEncodeU32BeSlice e ++ wfEncodeU32BeSlice ac ++ wfEncodeU32BeSlice s0 ++
     wfEncodeU32BeSlice s1 ++ wfEncodeU32BeSlice s2 ++ wfEncodeU32BeSlice s3,
-    true⟩]⟩
+    true⟩], []⟩
 
 /-- Concrete 24-byte initial memory fixture (`epoch = 10`, `activeCount = 0`).
 -/

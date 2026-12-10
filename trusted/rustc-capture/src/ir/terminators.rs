@@ -208,6 +208,19 @@ pub enum CoreCallOp {
     /// modeled as a 3-way demonic choice (`Ok(())`, `Err(fmt::Error)`, or
     /// panic/abort) after validating `&mut Formatter` and `&str`.
     FmtWriteStr,
+    /// `core::intrinsics::simd::simd_splat` or
+    /// `core::simd::Simd::<T, N>::splat`.
+    SimdSplat {
+        ty: Ty,
+    },
+    /// `core::simd::Simd::<T, N>::from_array`.
+    SimdFromArray {
+        ty: Ty,
+    },
+    /// `core::simd::Simd::<T, N>::to_array`.
+    SimdToArray {
+        ty: Ty,
+    },
     PtrCast {
         mutability: Mutability,
     },
@@ -795,6 +808,9 @@ impl Terminator {
                     | CoreCallOp::ManuallyDropDeref { ty, .. }
                     | CoreCallOp::MemSizeOf { ty }
                     | CoreCallOp::MemZeroed { ty }
+                    | CoreCallOp::SimdSplat { ty }
+                    | CoreCallOp::SimdFromArray { ty }
+                    | CoreCallOp::SimdToArray { ty }
                     | CoreCallOp::PtrReadUnaligned { ty, .. }
                     | CoreCallOp::PtrWriteUnaligned { ty }
                     | CoreCallOp::PtrRead { ty, .. }
@@ -959,6 +975,7 @@ pub(super) fn check_switch_targets(discr_ty: &Ty, targets: &[(u128, u32)]) -> Re
         | Ty::Slice { .. }
         | Ty::Str
         | Ty::FmtFormatter
+        | Ty::Simd { .. }
         | Ty::Vec { .. }
         | Ty::Box { .. }
         | Ty::RangeTo { .. }

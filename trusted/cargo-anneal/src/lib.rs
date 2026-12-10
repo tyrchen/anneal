@@ -49,22 +49,25 @@
 //! shared libraries for every pinned triple (`LOCKED_LEAN_RUNTIMES`).
 
 #[doc(hidden)]
-pub use anneal_lean_host::{
-    EMBEDDED_BUNDLE_SOURCES, EMBEDDED_THEORY_BUNDLE_JSON, bundle, core, ndjson_comparator,
-    olean_cache, sandbox, stage, sys_util, target, theory_bundle, toolchain, trusted_bundle,
-};
+pub mod bundle;
 mod cargo_config;
 #[doc(hidden)]
 pub mod cli;
+#[doc(hidden)]
+pub mod core;
 mod diagnostics;
 mod init;
-#[doc(hidden)]
-pub mod inspect;
+mod inspect;
+#[forbid(unsafe_code)]
+pub mod ndjson_comparator;
+mod olean_cache;
 #[doc(hidden)]
 pub mod output;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
 pub mod prelude_lib;
+#[doc(hidden)]
+pub mod sandbox;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
 pub mod scan;
@@ -72,38 +75,48 @@ pub mod scan;
 #[doc(hidden)]
 pub mod setup;
 mod shard;
-#[forbid(unsafe_code)]
+mod stage;
 #[doc(hidden)]
-pub mod unstable;
+pub mod sys_util;
+mod target;
+mod theory_bundle;
+mod toolchain;
+mod trusted_bundle;
+#[forbid(unsafe_code)]
+mod unstable;
 mod verify;
 
 #[doc(hidden)]
 pub use verify::check_bundled_model_audit;
-
-pub use anneal_lean_host::Failure;
 #[doc(hidden)]
-pub use anneal_lean_host::{
+pub const EMBEDDED_BUNDLE_SOURCES: &[(&str, &str)] = bundle::EMBEDDED_BUNDLE_SOURCES;
+#[doc(hidden)]
+pub const EMBEDDED_THEORY_BUNDLE_JSON: &str = bundle::EMBEDDED_THEORY_BUNDLE_JSON;
+
+pub use core::Failure;
+#[doc(hidden)]
+pub use core::{
     IR_PARTS, ImportEdge, ModuleArtifacts, OLEAN_PARTS, PARTS, SPECIFICATION_MANIFEST_VERSION,
     is_clean_relative_path, is_lean_ident, is_sha256_hex, sha256_bytes,
     specification_manifest_sha256, topo_sort_modules,
 };
 
-pub use anneal_lean_host::{
+pub use ndjson_comparator::{
     CanonicalClosureParity, ClosureEntry, NdjsonAuditVerdict, PINNED_INIT_PRIMITIVES,
     PINNED_SYSTEM_PLATFORM_DECLS, STANDARD_PERMITTED_AXIOMS, SkippedKernel,
     StructuralCompareRequest, StructuralCompareSummary,
 };
-pub use anneal_lean_host::{ActiveSandbox, SandboxMode};
-pub use anneal_lean_host::{Checker, source_starts_with_module_keyword};
+pub use sandbox::{ActiveSandbox, SandboxMode};
+pub use stage::{Checker, source_starts_with_module_keyword};
 #[doc(hidden)]
-pub use anneal_lean_host::{SafeFs, SysSanitizer, TempFileGuard};
+pub use sys_util::{SafeFs, SysSanitizer, TempFileGuard};
 #[doc(hidden)]
-pub use anneal_lean_host::{
+pub use target::{
     ModuleAdmission, PrefixOrigin, PreparedSessionObligation, TargetProgress, is_prefix_module,
 };
-pub use anneal_lean_host::{TargetAuditRequest, TargetBindings, TargetModule, TargetRole};
+pub use target::{TargetAuditRequest, TargetBindings, TargetModule, TargetRole};
 #[doc(hidden)]
-pub use anneal_lean_host::{
+pub use toolchain::{
     AdmittedToolchain, CandidateFeature, FOUNDATION_AXIOMS, LOCKED_LEAN_RUNTIMES,
     LOCKED_LEAN_SHA256, LOCKED_LEAN_X86_64_LINUX_RUNTIME_LIBS, LOCKED_LEAN_X86_64_LINUX_SHA256,
     LOCKED_SYSROOT_FOUNDATION_MANIFEST_SHA256, LockedLeanRuntime, NdjsonComparatorTools,
@@ -113,4 +126,4 @@ pub use anneal_lean_host::{
     run_parallel_dag, sha256_file, sha256_file_deref, stage_regular_file,
     verify_sysroot_foundation_dir, verify_sysroot_runtime_libs_for_sha,
 };
-pub use anneal_lean_host::{Json, default_lean_path};
+pub use toolchain::{Json, default_lean_path};

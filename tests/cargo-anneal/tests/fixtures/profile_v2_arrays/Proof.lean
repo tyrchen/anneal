@@ -706,10 +706,11 @@ private theorem repeat_unsize_len_correct (q : Query)
                          .init (UInt8.ofNat bits.toNat) none] ++
                         List.drop 3 [.uninit, .uninit, .uninit])
                       true)
-                    ((entryMemoryWithCaller q.callerMem).allocations ++ [uninitAlloc]))) : Except FaultKind MemoryState)) = _
+                    ((entryMemoryWithCaller q.callerMem).allocations ++ [uninitAlloc])) []) : Except FaultKind MemoryState)) = _
               rw [ite_bool_false rfl]
               dsimp only [List.take, List.drop]
               rw [List.nil_append, List.append_nil, hReplRaw]
+            rw [show (entryMemoryWithCaller q.callerMem).exposedAllocs = [] from rfl]
             rw [hWB]
             dsimp only [Trusted.MirSemantics.setElem?]
             rw [ite_bool_false]; rotate_left; decide
@@ -853,7 +854,7 @@ private theorem repeat_unsize_len_correct (q : Query)
                 | tail _ h' => cases h'
             rw [extractReturnMemoryV2_of_sub_or_dead (mem := ⟨stackAid + 1,
               replaceAllocation { stackAlloc with live := false }
-                (q.callerMem.allocations ++ [stackAlloc])⟩) _ hIdsM]
+                (q.callerMem.allocations ++ [stackAlloc]), []⟩) _ hIdsM]
             rw [hCallerUnchanged]
             rfl)
           rfl
@@ -1942,6 +1943,7 @@ private theorem matches_pattern_correct (q : Query)
                     [AllocByte.init 1, AllocByte.init 2, AllocByte.init 3, AllocByte.init 4] 0) =
                   false by decide, Bool.false_eq_true, ite_false]
               rw [show (entryMemoryWithCaller q.callerMem).allocations = q.callerMem.allocations from rfl]
+              rw [show (entryMemoryWithCaller q.callerMem).exposedAllocs = [] from rfl]
               have hFindRo : findAllocation roAid (roAlloc :: q.callerMem.allocations) = some roAlloc := by
                 change (if Nat.beq roAid roAid then some roAlloc else _) = some roAlloc
                 rw [Nat.beq_refl]; rfl

@@ -168,7 +168,7 @@ private theorem writeBytes_ok_of_valid (m : MemoryState) (place : MemPlace)
             (a.bytes.take place.offset ++ bs ++
               a.bytes.drop (place.offset + bs.length))
             true)
-          m.allocations)) := by
+          m.allocations) m.exposedAllocs) := by
   dsimp only [writeBytes]
   rw [hFind]
   dsimp only
@@ -216,7 +216,7 @@ theorem byteSubLensPut_eq_some_of_valid (L : ByteSubLens) (m : MemoryState)
       (Allocation.mk a.allocId a.alignLog2 .mut
         (a.bytes.take L.offset ++ bs ++ a.bytes.drop (L.offset + bs.length))
         true)
-      m.allocations)
+      m.allocations) m.exposedAllocs
   have hWrite : writeBytes m ⟨L.allocId, L.offset⟩ L.alignLog2 bs = .ok m' :=
     writeBytes_ok_of_valid m ⟨L.allocId, L.offset⟩ L.alignLog2 bs a
       hBsPos hFind hMut hLive hBsBounds hAlign

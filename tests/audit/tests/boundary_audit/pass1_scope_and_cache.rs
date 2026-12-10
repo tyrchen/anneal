@@ -69,7 +69,7 @@ fn cli_rejects_invalid_and_conflicting_pass1_scope_and_cache_flags() {
 }
 
 /// Compute `anneal-olean-transitive-v1` Merkle digest matching
-/// `anneal_lean_host::olean_cache::compute_direct_transitive_sha256`.
+/// `cargo_anneal::olean_cache::compute_direct_transitive_sha256`.
 fn merkle_transitive_sha256(
     part_shas: &[&str],
     imports: &[(&str, bool, bool, bool, &str)],

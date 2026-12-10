@@ -19,9 +19,11 @@ pub(super) use crate::mir_shared::{
 };
 
 use super::Result;
+use super::atomic::mentions_core_atomic;
 use super::calls::{
     CoreRange, check_non_null_rvalue, core_def_path, core_or_alloc_def_path, core_range,
     is_core_option, is_global_allocator, is_nonnull_ptr_ty, is_unique_ptr_ty,
+    verify_pointee_v2_layout,
 };
 use super::places::place;
 use super::types::{adt_enum_aggregate, int_ty, ty};
@@ -155,6 +157,11 @@ pub(super) fn operand<'tcx>(
                     return Ok(ir::Operand::Constant { ty: t, lit });
                 }
                 ir::Ty::RecAdt { defn, .. } if matches!(&**defn, ir::Ty::AdtEnum(_)) => {
+                    let lit = decode_rodata_bytes_lit(tcx, typing_env, const_val, raw_ty, &t)?;
+                    ir::validate_constant(&t, &lit)?;
+                    return Ok(ir::Operand::Constant { ty: t, lit });
+                }
+                ir::Ty::Simd { .. } => {
                     let lit = decode_rodata_bytes_lit(tcx, typing_env, const_val, raw_ty, &t)?;
                     ir::validate_constant(&t, &lit)?;
                     return Ok(ir::Operand::Constant { ty: t, lit });
@@ -340,6 +347,54 @@ pub(super) fn rvalue<'tcx>(
                 }
             }
         }
+        // `CastKind::Subtype` ("This cast doesn't impact the runtime behavior
+        // of the program except for potentially changing some type metadata")
+        // is inserted by `Subtyper` (`add_subtyping_projections.rs`) after
+        // `PostAnalysisNormalize` and executes in Miri via
+        // `copy_op_allow_transmute` under ambient `RetagMode::Default`. When
+        // both source and target lower to the identical erased-region `ir::Ty`
+        // with matching sized `rustc` layouts, it lowers identically to
+        // `Rvalue::Use(_, WithRetag::Yes)` (`UseRetag` or retag-noop `Use`);
+        // distinct lowered types or mismatched layouts stay fail-closed.
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1521-L1531
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/cast.rs#L136-L151
+        mir::Rvalue::Cast(mir::CastKind::Subtype, value, target_ty) => {
+            let src_raw = value.ty(local_decls, tcx);
+            let src_ir = ty(tcx, src_raw)?;
+            let dst_ir = ty(tcx, *target_ty)?;
+            if src_ir != dst_ir {
+                return Err(format!(
+                    "unsupported CastKind::Subtype with distinct lowered types \
+                     {src_ir:?} -> {dst_ir:?}"
+                ));
+            }
+            let src_layout = tcx
+                .layout_of(typing_env.as_query_input(tcx.erase_and_anonymize_regions(src_raw)))
+                .map_err(|err| format!("failed to compute Subtype source layout: {err}"))?;
+            let dst_layout = tcx
+                .layout_of(typing_env.as_query_input(tcx.erase_and_anonymize_regions(*target_ty)))
+                .map_err(|err| format!("failed to compute Subtype target layout: {err}"))?;
+            if src_layout.is_unsized()
+                || dst_layout.is_unsized()
+                || src_layout.size != dst_layout.size
+                || src_layout.align.abi != dst_layout.align.abi
+            {
+                return Err(format!(
+                    "unsupported CastKind::Subtype layout mismatch: {src_raw:?} -> {target_ty:?}"
+                ));
+            }
+            let operand_ir = operand(tcx, typing_env, value)?;
+            if !dst_ir.is_retag_noop() {
+                ir::Rvalue::UseRetag {
+                    operand: operand_ir,
+                }
+            } else {
+                ir::Rvalue::Use {
+                    operand: operand_ir,
+                    with_retag: true,
+                }
+            }
+        }
         mir::Rvalue::Cast(kind, value, target_ty) => ir::Rvalue::Cast {
             cast_kind: cast_kind(*kind)?,
             operand: operand(tcx, typing_env, value)?,
@@ -479,16 +534,15 @@ pub(super) fn rvalue<'tcx>(
                 let enum_raw = ty::Ty::new_adt(tcx, tcx.adt_def(*adt_did), substs);
                 adt_enum_aggregate(tcx, typing_env, enum_raw, *variant, &ops.raw)?
             }
-            // A variant of a crate-local fieldless enum (`ty` admits it as
-            // `ir::Ty::Enum` only when no variant has fields, see above). Its
-            // aggregate has no operands, and its value is the variant itself
-            // (`Trusted.MirSemantics.evalFieldlessEnumAggregateV2`), whose
-            // discriminant becomes the tag only when the value is stored.
+            // A variant of a crate-local fieldless enum (`ty` lowers it to
+            // `ir::Ty::Enum` when its layout matches its tag, or to
+            // `ir::Ty::AdtEnum` when overaligned via `#[repr(align(N))]`). Its
+            // aggregate has no operands, and its value is the variant itself.
             mir::AggregateKind::Adt(adt_did, variant, substs, _, None)
                 if adt_did.is_local() && tcx.adt_def(*adt_did).is_enum() =>
             {
                 let enum_ir = ty(tcx, ty::Ty::new_adt(tcx, tcx.adt_def(*adt_did), substs))?;
-                if !matches!(enum_ir, ir::Ty::Enum(_)) || !ops.is_empty() {
+                if !matches!(enum_ir, ir::Ty::Enum(_) | ir::Ty::AdtEnum(_)) || !ops.is_empty() {
                     return Err(format!("unsupported fieldless enum aggregate: {value:?}"));
                 }
                 ir::Rvalue::AggregateAdtEnum {
@@ -539,8 +593,13 @@ pub(super) fn rvalue<'tcx>(
                                 operand(tcx, typing_env, &ops[rustc_abi::FieldIdx::from_u32(1)])?;
                             ir::Rvalue::AggregateRange { elem_ty: *elem, start, end }
                         }
-                        (struct_ir @ ir::Ty::Struct(_), CoreRange::To | CoreRange::From, 1)
-                        | (struct_ir @ ir::Ty::Struct(_), CoreRange::Range, 2) => {
+                        (
+                            struct_ir @ ir::Ty::Struct(_),
+                            CoreRange::To | CoreRange::From | CoreRange::ToInclusive,
+                            1,
+                        )
+                        | (struct_ir @ ir::Ty::Struct(_), CoreRange::Range, 2)
+                        | (struct_ir @ ir::Ty::Struct(_), CoreRange::Inclusive, 3) => {
                             let mut fields = Vec::with_capacity(ops.len());
                             for op in ops.iter() {
                                 fields.push(operand(tcx, typing_env, op)?);
@@ -580,6 +639,26 @@ pub(super) fn rvalue<'tcx>(
                     }
                 } else {
                     return Err(format!("unsupported non-core ADT aggregate: {value:?}"));
+                }
+            }
+            // `core::ops::RangeFull` (`..`) is a zero-field ZST sysroot struct
+            // lowered to a synthetic `MirTy.struct_`.
+            mir::AggregateKind::Adt(adt_did, variant, substs, _, None)
+                if substs.is_empty()
+                    && ops.is_empty()
+                    && matches!(core_range(tcx, *adt_did), Some(CoreRange::Full)) =>
+            {
+                if *variant != rustc_abi::VariantIdx::ZERO || !tcx.adt_def(*adt_did).is_struct() {
+                    return Err(format!("unsupported ADT aggregate: {value:?}"));
+                }
+                let range_raw = ty::Ty::new_adt(tcx, tcx.adt_def(*adt_did), substs);
+                let struct_ir = ty(tcx, range_raw)?;
+                if !matches!(struct_ir, ir::Ty::Struct(_)) {
+                    return Err(format!("unsupported ADT aggregate: {value:?}"));
+                }
+                ir::Rvalue::AggregateStruct {
+                    ty: struct_ir,
+                    fields: Vec::new(),
                 }
             }
             // `core::cmp::Ordering` (`#[lang = "Ordering"]`, `#[repr(i8)]` with
@@ -624,7 +703,123 @@ pub(super) fn rvalue<'tcx>(
             }
             _ => return Err(format!("unsupported rvalue aggregate: {value:?}")),
         },
-        other => return Err(format!("unsupported rvalue: {other:?}")),
+        // `Rvalue::Reborrow(target_ty, mutability, place)`
+        // (`#![feature(reborrow)]`):
+        // - Exclusive (`Mutability::Mut`): bitwise copy of the same struct ADT
+        //   (`eval_place_to_op` + `copy_op` under `RetagMode::Default`),
+        //   identical to `Rvalue::Use(Operand::Copy(place), WithRetag::Yes)`.
+        // - Shared (`Mutability::Not`, `CoerceShared`): bitwise copy into an
+        //   equal-layout target struct (`copy_op_allow_transmute` under
+        //   `RetagMode::Default`), lowered to `Use`/`UseRetag` when erased
+        //   types match or to `CastKind::Transmute` for admitted plain-data /
+        //   `is_coerce_shared_struct_pair_v2` struct pairs.
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1470-L1487
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/step.rs#L233-L242
+        mir::Rvalue::Reborrow(target_ty, mutability, p) => {
+            let src_raw = p.ty(local_decls, tcx).ty;
+            let src_ir = ty(tcx, src_raw)?;
+            let dst_ir = ty(tcx, *target_ty)?;
+            if !matches!(src_ir, ir::Ty::Struct(_)) || !matches!(dst_ir, ir::Ty::Struct(_)) {
+                return Err(format!(
+                    "unsupported Reborrow on non-struct types {src_ir:?} -> {dst_ir:?}"
+                ));
+            }
+            let src_layout = tcx
+                .layout_of(typing_env.as_query_input(tcx.erase_and_anonymize_regions(src_raw)))
+                .map_err(|err| format!("failed to compute Reborrow source layout: {err}"))?;
+            let dst_layout = tcx
+                .layout_of(typing_env.as_query_input(tcx.erase_and_anonymize_regions(*target_ty)))
+                .map_err(|err| format!("failed to compute Reborrow target layout: {err}"))?;
+            if src_layout.is_unsized()
+                || dst_layout.is_unsized()
+                || src_layout.size != dst_layout.size
+                || src_layout.align.abi != dst_layout.align.abi
+            {
+                return Err(format!(
+                    "unsupported Reborrow layout mismatch: {src_raw:?} -> {target_ty:?}"
+                ));
+            }
+            let p_ir = place(tcx, p)?;
+            let copy_op = if p_ir.projection.is_empty() {
+                ir::Operand::Copy { local: p_ir.local }
+            } else {
+                ir::Operand::CopyPlace { place: p_ir }
+            };
+            match mutability {
+                rustc_ast::Mutability::Mut => {
+                    if src_ir != dst_ir {
+                        return Err(format!(
+                            "unsupported exclusive Reborrow with mismatched types \
+                             {src_ir:?} -> {dst_ir:?}"
+                        ));
+                    }
+                    if !dst_ir.is_retag_noop() {
+                        ir::Rvalue::UseRetag { operand: copy_op }
+                    } else {
+                        ir::Rvalue::Use {
+                            operand: copy_op,
+                            with_retag: true,
+                        }
+                    }
+                }
+                rustc_ast::Mutability::Not => {
+                    if src_ir == dst_ir {
+                        if !dst_ir.is_retag_noop() {
+                            ir::Rvalue::UseRetag { operand: copy_op }
+                        } else {
+                            ir::Rvalue::Use {
+                                operand: copy_op,
+                                with_retag: true,
+                            }
+                        }
+                    } else if (src_ir.is_transmute_data_v2() && dst_ir.is_transmute_data_v2())
+                        || ir::is_coerce_shared_struct_pair_v2(&src_ir, &dst_ir)
+                    {
+                        ir::Rvalue::Cast {
+                            cast_kind: ir::CastKind::Transmute,
+                            operand: copy_op,
+                            ty: dst_ir,
+                        }
+                    } else {
+                        return Err(format!(
+                            "unsupported shared Reborrow (CoerceShared) from \
+                             {src_ir:?} to {dst_ir:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        // `CopyForDeref` is pre-runtime only: `EraseDerefTemps` rewrites every
+        // occurrence to `Rvalue::Use(Operand::Copy(place), WithRetag::No)`
+        // before `MirPhase::Runtime(RuntimePhase::Initial)`, MIR validation
+        // rejects it in runtime MIR, and Miri/const-eval ICEs on it.
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_mir_transform/src/erase_deref_temps.rs#L17-L23
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_mir_transform/src/validate.rs#L1010-L1014
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/step.rs#L180
+        mir::Rvalue::CopyForDeref(p) => {
+            return Err(format!(
+                "unsupported rvalue CopyForDeref({p:?}): pre-runtime rvalue removed by \
+                 EraseDerefTemps before Runtime(PostCleanup)"
+            ));
+        }
+        // `WrapUnsafeBinder` requires `#![feature(unsafe_binders)]` (marked
+        // `incomplete` upstream) and constructs `ty::UnsafeBinder`, whose
+        // validity invariant is unimplemented in `rustc_const_eval`
+        // (`ty::UnsafeBinder(_)` hits an unimplemented panic at
+        // `validity.rs:994`).
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1467-L1468
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_feature/src/unstable.rs#L753-L754
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_const_eval/src/interpret/validity.rs#L994
+        mir::Rvalue::WrapUnsafeBinder(_, binder_ty) => {
+            return Err(format!(
+                "unsupported rvalue WrapUnsafeBinder({binder_ty:?}): \
+                 #![feature(unsafe_binders)] is incomplete and unvalidated in \
+                 rustc_const_eval"
+            ));
+        }
+        mir::Rvalue::ThreadLocalRef(def_id) => {
+            return Err(format!("unsupported rvalue: ThreadLocalRef({def_id:?})"));
+        }
     })
 }
 
@@ -685,14 +880,73 @@ pub(super) fn statement<'tcx>(
                 }
             }
         }
+        mir::StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+            mir::NonDivergingIntrinsic::Assume(cond) => ir::Statement::IntrinsicAssume {
+                cond: operand(tcx, typing_env, cond)?,
+            },
+            mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                let src_ty = cno.src.ty(local_decls, tcx);
+                let dst_ty = cno.dst.ty(local_decls, tcx);
+                let count_ty = cno.count.ty(local_decls, tcx);
+                let (
+                    ty::RawPtr(src_elem, rustc_ast::Mutability::Not),
+                    ty::RawPtr(dst_elem, rustc_ast::Mutability::Mut),
+                ) = (*src_ty.kind(), *dst_ty.kind())
+                else {
+                    return Err(format!(
+                        "unsupported CopyNonOverlapping pointer types: \
+                         src={src_ty:?}, dst={dst_ty:?}"
+                    ));
+                };
+                if !matches!(count_ty.kind(), ty::Uint(ty::UintTy::Usize)) {
+                    return Err(format!(
+                        "unsupported CopyNonOverlapping count type: {count_ty:?}"
+                    ));
+                }
+                if mentions_core_atomic(tcx, src_elem) || mentions_core_atomic(tcx, dst_elem) {
+                    return Err(format!(
+                        "CopyNonOverlapping over atomic pointee type is unsupported: \
+                         src={src_elem:?}, dst={dst_elem:?}"
+                    ));
+                }
+                let elem = verify_pointee_v2_layout(
+                    tcx,
+                    typing_env,
+                    src_elem,
+                    "NonDivergingIntrinsic::CopyNonOverlapping",
+                )?;
+                let dst_elem_ir = verify_pointee_v2_layout(
+                    tcx,
+                    typing_env,
+                    dst_elem,
+                    "NonDivergingIntrinsic::CopyNonOverlapping",
+                )?;
+                if elem != dst_elem_ir {
+                    return Err(format!(
+                        "mismatched CopyNonOverlapping pointee types: \
+                         src={elem:?}, dst={dst_elem_ir:?}"
+                    ));
+                }
+                ir::Statement::IntrinsicCopyNonoverlapping {
+                    elem,
+                    src: operand(tcx, typing_env, &cno.src)?,
+                    dst: operand(tcx, typing_env, &cno.dst)?,
+                    count: operand(tcx, typing_env, &cno.count)?,
+                }
+            }
+        },
         mir::StatementKind::Nop
         | mir::StatementKind::FakeRead(_)
         | mir::StatementKind::AscribeUserType(..)
         | mir::StatementKind::Coverage(_)
         | mir::StatementKind::ConstEvalCounter
         | mir::StatementKind::BackwardIncompatibleDropHint { .. } => ir::Statement::Nop,
-        other => return Err(format!("unsupported statement: {other:?}")),
+        other => return reject_unsupported_statement(other),
     })
+}
+
+pub(super) fn reject_unsupported_statement(stmt: &mir::StatementKind<'_>) -> Result<ir::Statement> {
+    Err(format!("unsupported statement: {stmt:?}"))
 }
 
 /// Recognize the pointer temporary that `rustc`'s `ElaborateBoxDerefs` pass

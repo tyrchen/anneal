@@ -765,9 +765,8 @@ theorem rvEff {tg : LocalId → TagV2} {W : PtrVal → Prop} {n0 : Nat}
     cases op with
     | offset => cases hOk
     | _ =>
-      let ⟨_, _, _, _, hA, hB, _⟩ := Anneal.WlpInvV2.evalRvalueV2_binaryOp_inv (fun hc => by cases hc) h
-      let ⟨_, hA'⟩ := Anneal.WlpInvV2.evalPrimitiveOperandV2_inv hA
-      let ⟨_, hB'⟩ := Anneal.WlpInvV2.evalPrimitiveOperandV2_inv hB
+      let ⟨_, _, _, _, _, _, hA', hB'⟩ :=
+        Anneal.WlpInvV2.evalRvalueV2_binaryOp_slot_inv (fun hc => by cases hc) h
       let ⟨hS1, hL1, _⟩ :=
         opEff hL hF (Anneal.InitLemmas.bool_and_left hOk) hA'
       let ⟨hS2, hL2, _⟩ :=
@@ -781,8 +780,7 @@ theorem rvEff {tg : LocalId → TagV2} {W : PtrVal → Prop} {n0 : Nat}
       exact ⟨hS, hL1, fun _ _ => True.intro⟩
     | _ =>
       rw [evalRvalueV2_unaryOp_vtables _ _ _ _ _ _ _ (fun hc => by cases hc)] at h
-      let ⟨_, hA⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
-      let ⟨_, hA'⟩ := evalPrimitiveOperandV2_inv hA
+      let ⟨_, _, hA'⟩ := evalRvalueV2_unaryOp_inv (fun hc => by cases hc) h
       let ⟨hS, hL1, _⟩ := opEff hL hF hOk hA'
       exact ⟨hS, hL1, fun _ _ => True.intro⟩
   | cast ck o cty =>
@@ -1847,7 +1845,10 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | cellReplace _
     | cellGetMut _
     | cellIntoInner _
-    | fmtWriteStr =>
+    | fmtWriteStr
+    | simdSplat _
+    | simdFromArray _
+    | simdToArray _ =>
       cases dst with
       | mk k projs => cases projs <;> cases tgt <;> (intro hOk; cases hOk)
     | _ =>

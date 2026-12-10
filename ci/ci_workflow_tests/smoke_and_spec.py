@@ -48,14 +48,14 @@ class SmokeAndSpecCases:
         end = self.runner_script.index("\n    ;;", idx)
         window = self.runner_script[idx:end]
         stage_start = window.index('PKG_SRC="${SCRATCH_ROOT}/package-src"')
-        stage_end = window.index('rm -rf "$PKG_SRC"\n    mapfile -t PREPARED_PATHS')
+        stage_end = window.index('rm -rf "$PKG_SRC"\n    PREPARED_MANIFEST=')
         stage = window[stage_start:stage_end]
         self.assertIn('cp -a . "$PKG_SRC/anneal"', stage)
         self.assertIn('cd "$PKG_SRC/anneal"', stage)
-        self.assertIn("test ! -e trusted/anneal-lean-host/packaged", stage)
+        self.assertIn("test ! -e trusted/cargo-anneal/packaged", stage)
         self.assertIn("-- --root . --stage-package", stage)
         self.assertIn(
-            'staged="$(cd trusted/anneal-lean-host/packaged && '
+            'staged="$(cd trusted/cargo-anneal/packaged && '
             'find . -mindepth 1 | LC_ALL=C sort)"',
             stage,
         )
@@ -65,15 +65,11 @@ class SmokeAndSpecCases:
             stage,
         )
         self.assertIn('test "$staged" = "$expected_staged"', stage)
-        pkg_start = stage.index("cargo package --allow-dirty")
-        self.assertLess(stage.index("--stage-package"), pkg_start)
-        self.assertEqual(stage.count('"${FULL_OPT_ARGS[@]}"'), 3)
         self.assertLess(
-            stage.index("-p anneal-lean-host", pkg_start),
-            stage.index("-p cargo-anneal", pkg_start),
+            stage.index("--stage-package"),
+            stage.index("cargo package --allow-dirty"),
         )
-        self.assertIn(".cargo-checksum.json", stage)
-        self.assertIn("source.anneal-vendor.directory=", stage)
+        self.assertEqual(stage.count('"${FULL_OPT_ARGS[@]}"'), 2)
         # The checked-in generated file is gone; provenance comes from the
         # shared renderer invoked via `pack_omnibus_archive.sh` instead of
         # scraping Rust source.

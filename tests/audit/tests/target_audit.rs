@@ -124,9 +124,9 @@ impl Fixture {
         }
         checker
     }
-    fn cargo_checker(&self) -> anneal_lean_host::Checker {
+    fn cargo_checker(&self) -> cargo_anneal::Checker {
         let env = self.inner.checker_env().unwrap();
-        let mut checker = anneal_lean_host::Checker::new_with_env(&self.root, None, env).unwrap();
+        let mut checker = cargo_anneal::Checker::new_with_env(&self.root, None, env).unwrap();
         checker.set_use_olean_cache(true);
         if let Some(pb) = anneal_testkit::default_prebuilt_dir() {
             checker.set_prebuilt_olean_dir(Some(pb));

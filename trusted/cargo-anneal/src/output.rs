@@ -284,6 +284,7 @@ impl SanitizedInline {
     /// [`crate::core::sanitize`] so table-cell pipe delimiters (including odd
     /// backslash runs before `|`), empty inputs, and CommonMark §6.1 padding
     /// follow the single shared TCB sanitizer.
+    #[cfg(test)]
     pub fn to_gfm_code_span(&self, in_table_cell: bool) -> String {
         if in_table_cell {
             crate::core::sanitize::format_gfm_code_cell(&self.0)
@@ -331,11 +332,6 @@ impl SanitizedBlock {
     /// Return the sanitized lines.
     pub fn lines(&self) -> &[SanitizedInline] {
         &self.lines
-    }
-
-    /// Return whether the block has zero lines.
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
     }
 
     /// Append `"  | "`-guttered lines to `out`, truncating at `max_lines` when

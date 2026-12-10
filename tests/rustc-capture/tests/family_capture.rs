@@ -885,7 +885,7 @@ pub fn bad_concrete_trait_call(x: &u32) -> u32 {
 
 pub fn bad_const_assert<T>() -> usize {
     const {
-        assert!(core::mem::size_of::<T>() > 0);
+        assert!(!core::mem::needs_drop::<T>());
     }
     0
 }
@@ -2098,9 +2098,20 @@ fn has_trusted_oleans(dir: &Path) -> bool {
         && dir.join("Trusted/MirAst/TargetProfile.olean").is_file()
 }
 
-fn has_generics_oleans(dir: &Path) -> bool {
-    dir.join("Anneal/Generics/ClaimShape.olean").is_file()
-        && dir.join("Anneal/Generics/SymTy.olean").is_file()
+fn has_generics_oleans(dir: &Path, theory_root: &Path) -> bool {
+    ["Anneal/Generics/ClaimShape", "Anneal/Generics/SymTy", "Anneal/Generics/ConstSkel"].iter().all(
+        |rel| {
+            let olean = dir.join(format!("{rel}.olean"));
+            let src = theory_root.join(format!("{rel}.lean"));
+            match (
+                olean.metadata().and_then(|m| m.modified()),
+                src.metadata().and_then(|m| m.modified()),
+            ) {
+                (Ok(olean_mt), Ok(src_mt)) => olean.is_file() && olean_mt >= src_mt,
+                _ => false,
+            }
+        },
+    )
 }
 
 fn collect_trusted_deps(
@@ -2178,9 +2189,11 @@ fn prepare_lean_oleans_paths_with_mode(
         }
     }
 
-    if !trusted_prebuilt.as_ref().is_some_and(|d| has_generics_oleans(d)) {
-        let theory_root = repo_root.join("theory");
-        for rel in ["Anneal/Generics/ClaimShape", "Anneal/Generics/SymTy"] {
+    let theory_root = repo_root.join("theory");
+    if !trusted_prebuilt.as_ref().is_some_and(|d| has_generics_oleans(d, &theory_root)) {
+        for rel in
+            ["Anneal/Generics/ClaimShape", "Anneal/Generics/SymTy", "Anneal/Generics/ConstSkel"]
+        {
             compile_lean_module(&lean, &theory_root, &lean_path_str, stage_lib, rel);
         }
     }
@@ -3925,6 +3938,522 @@ import T217bFamilyTest
     assert!(
         probe_out.status.success(),
         "lean levelParams check failed on T217b:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&probe_out.stdout),
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+}
+
+#[test]
+fn t2_17c_core_calls_and_generic_required_consts_parity() {
+    let src = r#"
+#![allow(dead_code, invalid_value)]
+extern crate alloc;
+use alloc::boxed::Box;
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+
+#[repr(C)]
+pub struct Wrap<T>(pub T);
+
+pub struct Assert<T>(PhantomData<T>);
+impl<T> Assert<T> {
+    pub const SIZE_POS: () = {
+        assert!(core::mem::size_of::<T>() > 0);
+    };
+}
+
+const fn layout_multiple_ok(sz: usize, al: usize) -> bool {
+    sz >= al && sz.is_multiple_of(al)
+}
+
+// 1. Widened CoreCallOp surface in open generic families.
+pub fn ptr_cast_const<T: ?Sized, U>(p: *const T) -> *const U {
+    p.cast::<U>()
+}
+
+pub fn ptr_cast_mut<T, U>(p: *mut T) -> *mut U {
+    p.cast::<U>()
+}
+
+pub fn nn_cast<T, U>(p: NonNull<T>) -> NonNull<U> {
+    p.cast::<U>()
+}
+
+pub fn nn_as_ptr<T>(p: NonNull<T>) -> *mut T {
+    p.as_ptr()
+}
+
+pub fn ptr_is_null_const<T>(p: *const T) -> bool {
+    p.is_null()
+}
+
+pub fn ptr_is_null_mut<T>(p: *mut T) -> bool {
+    p.is_null()
+}
+
+pub fn ptr_is_aligned_const<T>(p: *const T) -> bool {
+    p.is_aligned()
+}
+
+pub fn ptr_read_unaligned_fn<T>(p: *const T) -> T {
+    unsafe { core::ptr::read_unaligned(p) }
+}
+
+pub fn ptr_write_unaligned_fn<T>(p: *mut T, v: T) {
+    unsafe { core::ptr::write_unaligned(p, v) }
+}
+
+pub fn ptr_copy_nonoverlapping_fn<T>(src: *const T, dst: *mut T, n: usize) {
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, n) }
+}
+
+pub fn ptr_copy_from_nonoverlapping_fn<T>(dst: *mut T, src: *const T, n: usize) {
+    unsafe { dst.copy_from_nonoverlapping(src, n) }
+}
+
+pub fn mem_zeroed_fn<T>() -> T {
+    unsafe { core::mem::zeroed() }
+}
+
+pub fn mem_size_of_val_fn<T: ?Sized>(x: &T) -> usize {
+    core::mem::size_of_val(x)
+}
+
+pub fn nn_new_unchecked_fn<T>(p: *mut T) -> NonNull<T> {
+    unsafe { NonNull::new_unchecked(p) }
+}
+
+pub fn slice_split_at_fn<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
+    s.split_at(mid)
+}
+
+pub fn slice_split_at_mut_fn<T>(s: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {
+    s.split_at_mut(mid)
+}
+
+// 2. Negative CoreCallOp cases (must fail closed).
+pub fn bad_zeroed_open_nn<T>() -> NonNull<T> {
+    unsafe { core::mem::zeroed() }
+}
+
+pub fn bad_zeroed_box<T>() -> Box<T> {
+    unsafe { core::mem::zeroed() }
+}
+
+pub fn bad_nn_as_ptr_slice<T>(p: NonNull<[T]>) -> *mut [T] {
+    p.as_ptr()
+}
+
+pub fn bad_split_at_struct<T>(s: &[Wrap<T>], mid: usize) -> (&[Wrap<T>], &[Wrap<T>]) {
+    s.split_at(mid)
+}
+
+// 3. Pure generic required_consts lowered via 0-TCB ConstSkel.
+pub fn req_const_size_pos<T>() -> usize {
+    const {
+        assert!(core::mem::size_of::<T>() > 0);
+    }
+    core::mem::size_of::<T>()
+}
+
+pub fn req_const_size_align_n<T, U, const N: usize>() -> usize {
+    const {
+        assert!(core::mem::size_of::<T>() >= core::mem::align_of::<U>());
+        assert!(core::mem::size_of::<T>() + N >= 4);
+        assert!(N > 0);
+    }
+    N
+}
+
+pub fn req_const_assoc<T>() -> usize {
+    let () = Assert::<T>::SIZE_POS;
+    core::mem::size_of::<T>()
+}
+
+pub fn req_const_helper<T, U>() -> usize {
+    const {
+        assert!(layout_multiple_ok(
+            core::mem::size_of::<T>(),
+            core::mem::align_of::<U>(),
+        ));
+    }
+    core::mem::size_of::<T>()
+}
+
+pub fn req_const_panic_fmt<T>() -> usize {
+    const {
+        if core::mem::size_of::<T>() == 0 {
+            panic!("ZST forbidden");
+        }
+    }
+    core::mem::size_of::<T>()
+}
+
+// 4. Negative unmodeled generic required_consts (must fail closed).
+pub fn bad_req_const_needs_drop<T>() {
+    const {
+        assert!(!core::mem::needs_drop::<T>());
+    }
+}
+
+pub fn bad_req_const_non_unit<T>() -> usize {
+    const { core::mem::size_of::<T>() }
+}
+
+pub fn bad_req_const_loop<const N: usize>() {
+    const {
+        let mut i = 0;
+        while i < N {
+            i += 1;
+        }
+        assert!(i == N);
+    }
+}
+"#;
+
+    let mut lean_src = String::new();
+    run_with_crate_source(src, "t2_17c_family_parity", &["-Cpanic=abort"], |tcx| {
+        let empty: BTreeMap<String, usize> = BTreeMap::new();
+        let mono_env = TypingEnv::fully_monomorphized();
+        emit_lean_prelude(&mut lean_src, "TestT217c").expect("emit prelude");
+
+        // 1. Widened CoreCallOp parity + Lean emission.
+        let slice_u16 = ty::Ty::new_slice(tcx, tcx.types.u16);
+        for (name, slug, inst_args) in [
+            (
+                "ptr_cast_const",
+                "ptr_cast_const",
+                tcx.mk_args(&[tcx.types.u32.into(), tcx.types.u8.into()]),
+            ),
+            (
+                "ptr_cast_const",
+                "ptr_cast_slice",
+                tcx.mk_args(&[slice_u16.into(), tcx.types.u8.into()]),
+            ),
+            (
+                "ptr_cast_mut",
+                "ptr_cast_mut",
+                tcx.mk_args(&[tcx.types.u32.into(), tcx.types.u8.into()]),
+            ),
+            ("nn_cast", "nn_cast", tcx.mk_args(&[tcx.types.u32.into(), tcx.types.u8.into()])),
+            ("nn_as_ptr", "nn_as_ptr", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("ptr_is_null_const", "ptr_is_null_const", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("ptr_is_null_mut", "ptr_is_null_mut", tcx.mk_args(&[tcx.types.u16.into()])),
+            ("ptr_is_aligned_const", "ptr_is_aligned_const", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("ptr_read_unaligned_fn", "ptr_read_unaligned", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("ptr_write_unaligned_fn", "ptr_write_unaligned", tcx.mk_args(&[tcx.types.u32.into()])),
+            (
+                "ptr_copy_nonoverlapping_fn",
+                "ptr_copy_nonoverlapping",
+                tcx.mk_args(&[tcx.types.u32.into()]),
+            ),
+            (
+                "ptr_copy_from_nonoverlapping_fn",
+                "ptr_copy_from_nonoverlapping",
+                tcx.mk_args(&[tcx.types.u32.into()]),
+            ),
+            ("mem_zeroed_fn", "mem_zeroed", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("mem_size_of_val_fn", "mem_size_of_val_u32", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("mem_size_of_val_fn", "mem_size_of_val_slice", tcx.mk_args(&[slice_u16.into()])),
+            ("mem_size_of_val_fn", "mem_size_of_val_str", tcx.mk_args(&[tcx.types.str_.into()])),
+            ("nn_new_unchecked_fn", "nn_new_unchecked", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("slice_split_at_fn", "slice_split_at", tcx.mk_args(&[tcx.types.u32.into()])),
+            ("slice_split_at_mut_fn", "slice_split_at_mut", tcx.mk_args(&[tcx.types.u32.into()])),
+        ] {
+            let f = find_local_fn(tcx, name);
+            let fam = lower_family(tcx, f).unwrap_or_else(|e| panic!("lower {name}: {e}"));
+            let ga = check_instance_parity(tcx, f, &fam, inst_args, &empty);
+            if slug != "ptr_cast_slice"
+                && slug != "mem_size_of_val_slice"
+                && slug != "mem_size_of_val_str"
+            {
+                emit_lean_family(&mut lean_src, slug, &fam);
+            }
+            emit_lean_gen_args(&mut lean_src, &format!("{slug}_args"), &ga);
+        }
+
+        // 2. Negative CoreCallOp checks.
+        for (bad_name, needle) in [
+            ("bad_zeroed_open_nn", "null NonNull"),
+            ("bad_zeroed_box", "unsupported open core::mem::zeroed"),
+            ("bad_nn_as_ptr_slice", "unsized"),
+            ("bad_split_at_struct", "isSizedNoRefV2Ty"),
+        ] {
+            let err = lower_family(tcx, find_local_fn(tcx, bad_name))
+                .expect_err(&format!("{bad_name} must fail closed"));
+            assert!(err.contains(needle), "{bad_name} error `{err}` missing `{needle}`");
+        }
+
+        // `mem_zeroed_fn::<NonNull<u8>>` must fail closed in GenArgs
+        // extraction.
+        let nn_as_ptr_fn = find_local_fn(tcx, "nn_as_ptr");
+        let non_null_u8 = tcx
+            .instantiate_bound_regions_with_erased(
+                tcx.try_normalize_erasing_regions(
+                    mono_env,
+                    tcx.fn_sig(nn_as_ptr_fn.to_def_id())
+                        .instantiate(tcx, tcx.mk_args(&[tcx.types.u8.into()])),
+                )
+                .expect("normalize nn_as_ptr::<u8> sig"),
+            )
+            .inputs()[0];
+        let mem_zeroed_fn = find_local_fn(tcx, "mem_zeroed_fn");
+        let mem_zeroed_fam = lower_family(tcx, mem_zeroed_fn).expect("lower mem_zeroed_fn");
+        let zeroed_nn_inst = ty::Instance::try_resolve(
+            tcx,
+            mono_env,
+            mem_zeroed_fn.to_def_id(),
+            tcx.mk_args(&[non_null_u8.into()]),
+        )
+        .unwrap()
+        .unwrap();
+        let err = extract_closed_gen_args(tcx, &mem_zeroed_fam, zeroed_nn_inst, &|_| None)
+            .expect_err("mem_zeroed_fn::<NonNull<u8>> must fail closed");
+        assert!(err.contains("NonNull"), "unexpected zeroed NonNull error: {err}");
+
+        // 3. Pure generic required_consts parity + HypClass::ConstAssertion.
+        let size_pos_fn = find_local_fn(tcx, "req_const_size_pos");
+        let size_pos_fam = lower_family(tcx, size_pos_fn).expect("lower req_const_size_pos");
+        assert_eq!(size_pos_fam.hypotheses.const_assertions.len(), 1);
+        assert!(size_pos_fam.hypotheses.predicates.iter().any(|p| {
+            p.disposition == PredicateDisposition::Mapped(HypClass::ConstAssertion)
+                && p.raw_text.starts_with("required_const(")
+        }));
+        let size_pos_u32 = check_instance_parity(
+            tcx,
+            size_pos_fn,
+            &size_pos_fam,
+            tcx.mk_args(&[tcx.types.u32.into()]),
+            &empty,
+        );
+        emit_lean_family(&mut lean_src, "req_const_size_pos", &size_pos_fam);
+        emit_lean_gen_args(&mut lean_src, "req_const_size_pos_u32", &size_pos_u32);
+
+        let sa_fn = find_local_fn(tcx, "req_const_size_align_n");
+        let sa_fam = lower_family(tcx, sa_fn).expect("lower req_const_size_align_n");
+        let c2 = ty::Const::from_target_usize(tcx, 2);
+        let sa_ga = check_instance_parity(
+            tcx,
+            sa_fn,
+            &sa_fam,
+            tcx.mk_args(&[tcx.types.u64.into(), tcx.types.u32.into(), c2.into()]),
+            &empty,
+        );
+        emit_lean_family(&mut lean_src, "req_const_size_align_n", &sa_fam);
+        emit_lean_gen_args(&mut lean_src, "req_const_size_align_n_args", &sa_ga);
+
+        let assoc_fn = find_local_fn(tcx, "req_const_assoc");
+        let assoc_fam = lower_family(tcx, assoc_fn).expect("lower req_const_assoc");
+        let assoc_ga = check_instance_parity(
+            tcx,
+            assoc_fn,
+            &assoc_fam,
+            tcx.mk_args(&[tcx.types.u32.into()]),
+            &empty,
+        );
+        emit_lean_family(&mut lean_src, "req_const_assoc", &assoc_fam);
+        emit_lean_gen_args(&mut lean_src, "req_const_assoc_u32", &assoc_ga);
+
+        let helper_fn = find_local_fn(tcx, "req_const_helper");
+        let helper_fam = lower_family(tcx, helper_fn).expect("lower req_const_helper");
+        assert_eq!(helper_fam.hypotheses.const_assertions[0].program.fns.len(), 2);
+        let helper_ga = check_instance_parity(
+            tcx,
+            helper_fn,
+            &helper_fam,
+            tcx.mk_args(&[tcx.types.u64.into(), tcx.types.u32.into()]),
+            &empty,
+        );
+        emit_lean_family(&mut lean_src, "req_const_helper", &helper_fam);
+        emit_lean_gen_args(&mut lean_src, "req_const_helper_args", &helper_ga);
+
+        let pf_fn = find_local_fn(tcx, "req_const_panic_fmt");
+        let pf_fam = lower_family(tcx, pf_fn).expect("lower req_const_panic_fmt");
+        let pf_ga = check_instance_parity(
+            tcx,
+            pf_fn,
+            &pf_fam,
+            tcx.mk_args(&[tcx.types.u32.into()]),
+            &empty,
+        );
+        emit_lean_family(&mut lean_src, "req_const_panic_fmt", &pf_fam);
+        emit_lean_gen_args(&mut lean_src, "req_const_panic_fmt_u32", &pf_ga);
+
+        // 4. Negative unmodeled generic required_consts must fail closed.
+        for bad_name in ["bad_req_const_needs_drop", "bad_req_const_non_unit", "bad_req_const_loop"]
+        {
+            let err = lower_family(tcx, find_local_fn(tcx, bad_name))
+                .expect_err(&format!("{bad_name} must fail closed"));
+            assert!(
+                err.contains("generic const"),
+                "{bad_name} error `{err}` missing `generic const`"
+            );
+        }
+
+        // Kernel-checked Lean proofs of emitted `ConstOk` hypotheses:
+        // `req_const_size_pos` holds at `u32` and fails closed at `()`.
+        lean_src.push_str(
+            r#"
+def testProgFor (b : Trusted.MirAst.Body) : Trusted.MirAst.Program := {
+  scope := .unit,
+  pointerWidthBits := 64,
+  mirProfileVersion := 2,
+  bodies := [b],
+  entryDefId := 0
+}
+
+theorem check_req_const_size_pos_u32_hyp :
+    hyp_req_const_size_pos
+      (testProgFor (bodyOf_req_const_size_pos genArgs_req_const_size_pos_u32))
+      genArgs_req_const_size_pos_u32 := by
+  dsimp [hyp_req_const_size_pos, bodyOf_req_const_size_pos,
+         genArgs_req_const_size_pos_u32, testProgFor,
+         Anneal.Generics.ProgramWfV2, Anneal.Generics.sizedV2,
+         Anneal.Generics.ConstSkel.ConstOk]
+  exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem check_req_const_size_pos_unit_rejected :
+    let a : Anneal.Generics.GenArgs :=
+      { genArgs_req_const_size_pos_u32 with tys := [.unit] }
+    ¬ hyp_req_const_size_pos (testProgFor (bodyOf_req_const_size_pos a)) a := by
+  dsimp only
+  intro h
+  have hConst := h.2.2.2.2.2.2.2.2.2.2
+  dsimp [genArgs_req_const_size_pos_u32, Anneal.Generics.ConstSkel.ConstOk] at hConst
+  change Anneal.Generics.ConstSkel.ConstOutcome.fail =
+    Anneal.Generics.ConstSkel.ConstOutcome.ok () at hConst
+  cases hConst
+"#,
+        );
+        emit_lean_epilogue(&mut lean_src, "TestT217c").expect("emit epilogue");
+    });
+
+    // 4b. Failing CTFE instances (`req_const_size_pos::<()>` and
+    //     `req_const_size_align_n::<u8, u32, 2>`) emit rustc E0080 diagnostics,
+    //     so verify them in isolated sessions so `dcx.has_errors()` does not
+    //     poison subsequent `lower_family` calls.
+    let mut checked_unit_fail = false;
+    let _ = rustc_driver::catch_fatal_errors(|| {
+        run_with_crate_source(src, "t2_17c_family_parity_fail_unit", &["-Cpanic=abort"], |tcx| {
+            let mono_env = TypingEnv::fully_monomorphized();
+            let size_pos_fn = find_local_fn(tcx, "req_const_size_pos");
+            let size_pos_fam = lower_family(tcx, size_pos_fn).expect("lower req_const_size_pos");
+            let unit_inst = ty::Instance::try_resolve(
+                tcx,
+                mono_env,
+                size_pos_fn.to_def_id(),
+                tcx.mk_args(&[tcx.types.unit.into()]),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                extract_closed_gen_args(tcx, &size_pos_fam, unit_inst, &|_| None).is_err(),
+                "req_const_size_pos::<()> must fail closed in GenArgs extraction"
+            );
+            assert!(
+                extract_concrete_body(tcx, unit_inst, &|_| None).is_err(),
+                "req_const_size_pos::<()> must fail closed in concrete capture"
+            );
+            checked_unit_fail = true;
+        });
+    });
+    assert!(checked_unit_fail, "req_const_size_pos::<()> fail-closed check must run");
+
+    let mut checked_sa_fail = false;
+    let _ = rustc_driver::catch_fatal_errors(|| {
+        run_with_crate_source(src, "t2_17c_family_parity_fail_sa", &["-Cpanic=abort"], |tcx| {
+            let mono_env = TypingEnv::fully_monomorphized();
+            let sa_fn = find_local_fn(tcx, "req_const_size_align_n");
+            let sa_fam = lower_family(tcx, sa_fn).expect("lower req_const_size_align_n");
+            let c2 = ty::Const::from_target_usize(tcx, 2);
+            let sa_bad_inst = ty::Instance::try_resolve(
+                tcx,
+                mono_env,
+                sa_fn.to_def_id(),
+                tcx.mk_args(&[tcx.types.u8.into(), tcx.types.u32.into(), c2.into()]),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                extract_closed_gen_args(tcx, &sa_fam, sa_bad_inst, &|_| None).is_err(),
+                "req_const_size_align_n::<u8, u32, 2> must fail closed"
+            );
+            checked_sa_fail = true;
+        });
+    });
+    assert!(checked_sa_fail, "req_const_size_align_n::<u8, u32, 2> fail-closed check must run");
+
+    // 5. Lean 4.35 Type-0 (`levelParams = []`) elaboration of emitted T2-17c
+    //    families and kernel-checked `ConstOk` proofs.
+    let dir = tempfile::tempdir().expect("create t2-17c lean temp dir");
+    let stage_lib = dir.path().join("lib");
+    std::fs::create_dir_all(&stage_lib).expect("create lean stage lib dir");
+    let (lean, lean_path_str) = prepare_lean_oleans_paths(&stage_lib);
+    let lean_file = dir.path().join("T217cFamilyTest.lean");
+    let lean_olean = stage_lib.join("T217cFamilyTest.olean");
+    std::fs::write(&lean_file, &lean_src).expect("write T217c emitted Lean");
+    let out = Command::new(&lean)
+        .current_dir(dir.path())
+        .arg("-DwarningAsError=true")
+        .arg("-o")
+        .arg(&lean_olean)
+        .arg(&lean_file)
+        .env("LEAN_PATH", &lean_path_str)
+        .output()
+        .expect("run lean on T217c family module");
+    assert!(
+        out.status.success(),
+        "lean failed on T217c emitted family module:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        lean_src
+    );
+
+    let level_params_file = dir.path().join("T217cLevelParams.lean");
+    let level_params_src = r#"
+import Lean
+import T217cFamilyTest
+
+#eval show Lean.Elab.Command.CommandElabM Unit from do
+  let env ← Lean.getEnv
+  for name in [`TestT217c.bodyOf_ptr_cast_const, `TestT217c.hyp_ptr_cast_const,
+               `TestT217c.bodyOf_ptr_cast_mut, `TestT217c.hyp_ptr_cast_mut,
+               `TestT217c.bodyOf_nn_cast, `TestT217c.hyp_nn_cast,
+               `TestT217c.bodyOf_nn_as_ptr, `TestT217c.hyp_nn_as_ptr,
+               `TestT217c.bodyOf_ptr_is_null_const, `TestT217c.hyp_ptr_is_null_const,
+               `TestT217c.bodyOf_ptr_is_null_mut, `TestT217c.hyp_ptr_is_null_mut,
+               `TestT217c.bodyOf_ptr_is_aligned_const, `TestT217c.hyp_ptr_is_aligned_const,
+               `TestT217c.bodyOf_ptr_read_unaligned, `TestT217c.hyp_ptr_read_unaligned,
+               `TestT217c.bodyOf_ptr_write_unaligned, `TestT217c.hyp_ptr_write_unaligned,
+               `TestT217c.bodyOf_ptr_copy_nonoverlapping, `TestT217c.hyp_ptr_copy_nonoverlapping,
+               `TestT217c.bodyOf_ptr_copy_from_nonoverlapping,
+               `TestT217c.hyp_ptr_copy_from_nonoverlapping,
+               `TestT217c.bodyOf_mem_zeroed, `TestT217c.hyp_mem_zeroed,
+               `TestT217c.bodyOf_mem_size_of_val_u32, `TestT217c.hyp_mem_size_of_val_u32,
+               `TestT217c.bodyOf_nn_new_unchecked, `TestT217c.hyp_nn_new_unchecked,
+               `TestT217c.bodyOf_slice_split_at, `TestT217c.hyp_slice_split_at,
+               `TestT217c.bodyOf_slice_split_at_mut, `TestT217c.hyp_slice_split_at_mut,
+               `TestT217c.bodyOf_req_const_size_pos, `TestT217c.hyp_req_const_size_pos,
+               `TestT217c.bodyOf_req_const_size_align_n, `TestT217c.hyp_req_const_size_align_n,
+               `TestT217c.bodyOf_req_const_assoc, `TestT217c.hyp_req_const_assoc,
+               `TestT217c.bodyOf_req_const_helper, `TestT217c.hyp_req_const_helper,
+               `TestT217c.bodyOf_req_const_panic_fmt, `TestT217c.hyp_req_const_panic_fmt] do
+    let some info := env.find? name
+      | throwError "missing constant {name}"
+    if !info.levelParams.isEmpty then
+      throwError "expected empty levelParams for {name}, got {info.levelParams}"
+"#;
+    std::fs::write(&level_params_file, level_params_src).expect("write T217c levelParams probe");
+    let probe_out = Command::new(&lean)
+        .current_dir(dir.path())
+        .arg("-DwarningAsError=true")
+        .arg(&level_params_file)
+        .env("LEAN_PATH", &lean_path_str)
+        .output()
+        .expect("run lean levelParams check on T217cFamilyTest");
+    assert!(
+        probe_out.status.success(),
+        "lean levelParams check failed on T217c:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&probe_out.stdout),
         String::from_utf8_lossy(&probe_out.stderr)
     );
