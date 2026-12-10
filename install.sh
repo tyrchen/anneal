@@ -7,8 +7,10 @@
 set -eu
 
 REPO="tyrchen/anneal"
-DEFAULT_VERSION="v0.1.0-scan.11"
+DEFAULT_VERSION="v0.1.0-scan.12"
 VERSION="${ANNEAL_VERSION:-$DEFAULT_VERSION}"
+DEFAULT_TOOLCHAIN_VERSION="v0.1.0-scan.11"
+TOOLCHAIN_VERSION="${ANNEAL_TOOLCHAIN_VERSION:-$DEFAULT_TOOLCHAIN_VERSION}"
 BIN_DIR="${ANNEAL_BIN_DIR:-$HOME/.cargo/bin}"
 TOOLCHAIN_SLUG="508df05c03b44c6e3be20f26cba2f6f63eded2232fe376fbfb3bc8dc1415fa15"
 TOOLCHAIN_ROOT="$HOME/Library/Caches/anneal/toolchain"
@@ -81,10 +83,11 @@ install_macos_arm64() {
     if ! command -v zstd >/dev/null 2>&1; then
       err "zstd is required to unpack the toolchain bundle. Install it with: brew install zstd"
     fi
-    TC_ARCHIVE="anneal-toolchain-${VERSION}-aarch64-apple-darwin.tar.zst"
+    TC_BASE_URL="https://github.com/$REPO/releases/download/$TOOLCHAIN_VERSION"
+    TC_ARCHIVE="anneal-toolchain-${TOOLCHAIN_VERSION}-aarch64-apple-darwin.tar.zst"
     say "==> Downloading slim macOS ARM64 toolchain ($TC_ARCHIVE, ~660 MiB) ..."
-    curl -fL --progress-bar "$BASE_URL/$TC_ARCHIVE" -o "$TMP_DIR/$TC_ARCHIVE"
-    curl -fsSL "$BASE_URL/${TC_ARCHIVE}.sha256" -o "$TMP_DIR/${TC_ARCHIVE}.sha256"
+    curl -fL --progress-bar "$TC_BASE_URL/$TC_ARCHIVE" -o "$TMP_DIR/$TC_ARCHIVE"
+    curl -fsSL "$TC_BASE_URL/${TC_ARCHIVE}.sha256" -o "$TMP_DIR/${TC_ARCHIVE}.sha256"
 
     say "==> Verifying SHA-256 for $TC_ARCHIVE ..."
     (cd "$TMP_DIR" && shasum -a 256 -c "${TC_ARCHIVE}.sha256")
