@@ -7,7 +7,7 @@
 set -eu
 
 REPO="tyrchen/anneal"
-DEFAULT_VERSION="v0.1.0-scan.3"
+DEFAULT_VERSION="v0.1.0-scan.4"
 VERSION="${ANNEAL_VERSION:-$DEFAULT_VERSION}"
 BIN_DIR="${ANNEAL_BIN_DIR:-$HOME/.cargo/bin}"
 TOOLCHAIN_SLUG="508df05c03b44c6e3be20f26cba2f6f63eded2232fe376fbfb3bc8dc1415fa15"
@@ -165,6 +165,6 @@ say ""
 say "Quick Start:"
 say "  cargo anneal scan /path/to/your/rust-repo"
 say "  cargo anneal scan /path/to/your/rust-repo --diff main --sarif-out anneal.sarif"
-say "  cargo anneal scan /path/to/your/rust-repo --emit-tests tests/anneal_regressions.rs"
+say "  cargo anneal scan /path/to/your/rust-repo --ai-prove --emit-kani tests/anneal_kani.rs"
 say ""
 say "Docs (EN / 中文): https://tyrchen.github.io/anneal/"

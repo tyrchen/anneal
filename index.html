@@ -436,10 +436,10 @@
       <div class="release-panel">
         <div class="release-header">
           <div>
-            <span class="release-tag" id="rel-tag">v0.1.0-scan.3</span>
-            <span class="asset-meta" id="rel-date" style="margin-left:10px;">macOS ARM64 (aarch64-apple-darwin) · Slim Toolchain + Multi-Platform Installer</span>
+            <span class="release-tag" id="rel-tag">v0.1.0-scan.4</span>
+            <span class="asset-meta" id="rel-date" style="margin-left:10px;">macOS ARM64 (aarch64-apple-darwin) · Slim Toolchain + Zero-Trust AI Prove + Kani Handoff</span>
           </div>
-          <a class="btn" id="rel-url" href="https://github.com/tyrchen/anneal/releases/tag/v0.1.0-scan.3" target="_blank" rel="noopener">
+          <a class="btn" id="rel-url" href="https://github.com/tyrchen/anneal/releases/tag/v0.1.0-scan.4" target="_blank" rel="noopener">
             <span data-i18n="en">Open Release Notes on GitHub ↗</span>
             <span data-i18n="zh">在 GitHub 查看完整 Release 说明 ↗</span>
           </a>
@@ -448,25 +448,25 @@
         <div class="asset-list" id="rel-assets">
           <div class="asset-row">
             <div>
-              <div class="asset-name">cargo-anneal-v0.1.0-scan.3-aarch64-apple-darwin.tar.gz</div>
+              <div class="asset-name">cargo-anneal-v0.1.0-scan.4-aarch64-apple-darwin.tar.gz</div>
               <div class="asset-meta">
-                <span data-i18n="en">~6.7 MB · Standalone CLI binary (`cargo anneal scan`, `verify`, `inspect`) with SARIF 2.1.0, `--emit-tests`, State-Machine Invariants, Assume-Guarantee &amp; Profile v2 Auto-Proofs</span>
-                <span data-i18n="zh">约 6.7 MB · 独立 CLI 二进制（支持 SARIF 2.1.0、`--emit-tests`、状态机不变量归纳证明、Assume-Guarantee 与 Profile v2 自动证明）</span>
+                <span data-i18n="en">~6.8 MB · Standalone CLI binary with Core Risk coverage, `.await`/`&amp;str` bounds, `--ai-prove`, `--emit-kani`, SARIF 2.1.0 &amp; `--emit-tests`</span>
+                <span data-i18n="zh">约 6.8 MB · 独立 CLI 二进制（含核心风险面覆盖率、`.await`/`&amp;str` 边界、`--ai-prove`、`--emit-kani`、SARIF 2.1.0 与 `--emit-tests`）</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/cargo-anneal-v0.1.0-scan.3-aarch64-apple-darwin.tar.gz">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.4/cargo-anneal-v0.1.0-scan.4-aarch64-apple-darwin.tar.gz">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
           <div class="asset-row">
             <div>
-              <div class="asset-name">anneal-toolchain-v0.1.0-scan.3-aarch64-apple-darwin.tar.zst</div>
+              <div class="asset-name">anneal-toolchain-v0.1.0-scan.4-aarch64-apple-darwin.tar.zst</div>
               <div class="asset-meta">
-                <span data-i18n="en">660 MiB · Slim cryptographically-intact macOS ARM64 bundle (`anneal-rustc-capture`, pinned `rustc`, SHA-256-locked Lean 4.35 `Init/Std/Lean`, `con-ron`, `cadical`)</span>
-                <span data-i18n="zh">660 MiB · 精简且密码学完整的 macOS ARM64 工具链（`anneal-rustc-capture`、固定版本 `rustc`、受 SHA-256 锁定的 Lean 4.35 `Init/Std/Lean`、`con-ron`、`cadical`）</span>
+                <span data-i18n="en">659 MiB · Slim cryptographically-intact macOS ARM64 bundle (`anneal-rustc-capture`, pinned `rustc`, SHA-256-locked Lean 4.35 `Init/Std/Lean`, `con-ron`, `cadical`)</span>
+                <span data-i18n="zh">659 MiB · 精简且密码学完整的 macOS ARM64 工具链（`anneal-rustc-capture`、固定版本 `rustc`、受 SHA-256 锁定的 Lean 4.35 `Init/Std/Lean`、`con-ron`、`cadical`）</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/anneal-toolchain-v0.1.0-scan.3-aarch64-apple-darwin.tar.zst">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.4/anneal-toolchain-v0.1.0-scan.4-aarch64-apple-darwin.tar.zst">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
@@ -478,7 +478,7 @@
                 <span data-i18n="zh">全部发布资产的 SHA-256 校验清单</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/SHA256SUMS.txt">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.4/SHA256SUMS.txt">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
@@ -716,6 +716,8 @@ cargo anneal inspect ./anneal-receipts/*/receipt.json</code></pre>
             <tr><td><code class="inline">--cache-dir / --no-cache</code></td><td><span data-i18n="en">Override or disable the SHA-256 content-addressed incremental verification cache.</span><span data-i18n="zh">自定义或关闭 SHA-256 内容寻址增量验证缓存。</span></td></tr>
             <tr><td><code class="inline">--format sarif / --sarif-out &lt;PATH&gt;</code></td><td><span data-i18n="en">Emit SARIF 2.1.0 diagnostics for GitHub Code Scanning and IDE inline annotations.</span><span data-i18n="zh">输出 SARIF 2.1.0 报告，直接对接 GitHub Code Scanning 与 IDE 问题面板。</span></td></tr>
             <tr><td><code class="inline">--emit-tests &lt;PATH&gt;</code></td><td><span data-i18n="en">Generate compilable Rust regression <code class="inline">#[test]</code> functions pre-filled with exact counterexamples.</span><span data-i18n="zh">自动生成可直接编译的 Rust 回归 <code class="inline">#[test]</code> 代码，内含每个反例的精确触发输入。</span></td></tr>
+            <tr><td><code class="inline">--emit-kani &lt;PATH&gt;</code></td><td><span data-i18n="en">Export <code class="inline">#[cfg(kani)]</code> bounded proof harnesses for <code class="inline">unsafe</code>, loops, and complex slices/strings outside Lean's integer scope.</span><span data-i18n="zh">为超出 Lean 语义范围的 <code class="inline">unsafe</code>、循环与复杂切片/字符串函数自动导出 <code class="inline">#[cfg(kani)]</code> 有界模型检验脚手架。</span></td></tr>
+            <tr><td><code class="inline">--ai-prove [--ai-endpoint URL]</code></td><td><span data-i18n="en">Zero-trust AI proof &amp; contract synthesis: offline <code class="inline">bv_decide</code> contract certification + iterative LLM → <code class="inline">con-ron</code> Receipt v3 loop.</span><span data-i18n="zh">零信任 AI 证明与契约合成：支持离线 <code class="inline">bv_decide</code> 契约机检认证及 OpenAI 兼容 LLM → <code class="inline">con-ron</code> 迭代闭环。</span></td></tr>
             <tr><td><code class="inline">--no-state-machine / --no-v2-auto</code></td><td><span data-i18n="en">Toggle inductive struct state-machine invariant proofs or automated Profile v2 proofs.</span><span data-i18n="zh">按需关闭结构体状态机不变量归纳证明或 Profile v2 自动证明通道。</span></td></tr>
             <tr><td><code class="inline">--no-smt / --no-float-audit</code></td><td><span data-i18n="en">Toggle auxiliary Lean 4 <code class="inline">bv_decide</code> SMT pass or IEEE-754 float safety auditor.</span><span data-i18n="zh">按需关闭辅助 Lean 4 <code class="inline">bv_decide</code> SMT 通道或 IEEE-754 浮点审计。</span></td></tr>
             <tr><td><code class="inline">--format json --report-out</code></td><td><span data-i18n="en">Emit structured machine-readable JSON report (Exit 0 = clean, 1 = bugs/invariant violations found, 2 = error).</span><span data-i18n="zh">输出结构化 JSON 报告（退出码 0 = 无 Bug，1 = 检出已证伪 Bug 或状态不变量违背，2 = 工具错误）。</span></td></tr>
