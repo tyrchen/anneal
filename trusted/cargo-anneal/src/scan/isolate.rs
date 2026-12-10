@@ -34,6 +34,7 @@ use super::{
         RepoTypeIndex, ScalarTy, StructFieldMap, parse_nonzero_scalar_type, parse_scalar_type,
         parse_slice_elem_scalar_type,
     },
+    summaries::FunctionSummaryBook,
 };
 
 /// Degree of AST dependency isolation applied to produce a standalone slice.
@@ -673,25 +674,39 @@ pub(super) fn match_checked_try(expr: &Expr) -> Option<CheckedPattern<'_>> {
     // Case A: `lhs.checked_add(rhs)?`
     if let Expr::MethodCall(mc) = inner {
         let m = mc.method.to_string();
-        if (m == "checked_add" || m == "checked_sub") && mc.args.len() == 1 {
+        if matches!(m.as_str(), "checked_add" | "checked_sub" | "checked_mul" | "checked_div")
+            && mc.args.len() == 1
+        {
+            let op = match m.as_str() {
+                "checked_add" => "checked_add",
+                "checked_sub" => "checked_sub",
+                "checked_mul" => "checked_mul",
+                _ => "checked_div",
+            };
             return Some(CheckedPattern::TryChecked {
-                op: if m == "checked_add" { "checked_add" } else { "checked_sub" },
+                op,
                 lhs: &mc.receiver,
                 rhs: &mc.args[0],
             });
         }
-        // Case B: `lhs.checked_add(rhs).ok_or(...)?` or `.ok_or_else(|| ...)?`
+        // Case B: `lhs.checked_{add,sub,mul,div}(rhs).ok_or(...)?` or `.ok_or_else(|| ...)?`
         if (m == "ok_or" || m == "ok_or_else")
             && let Expr::MethodCall(inner_mc) = mc.receiver.as_ref()
         {
             let im = inner_mc.method.to_string();
-            if (im == "checked_add" || im == "checked_sub") && inner_mc.args.len() == 1 {
+            if matches!(
+                im.as_str(),
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+            ) && inner_mc.args.len() == 1
+            {
+                let op = match im.as_str() {
+                    "checked_add" => "checked_add",
+                    "checked_sub" => "checked_sub",
+                    "checked_mul" => "checked_mul",
+                    _ => "checked_div",
+                };
                 return Some(CheckedPattern::TryChecked {
-                    op: if im == "checked_add" {
-                        "checked_add"
-                    } else {
-                        "checked_sub"
-                    },
+                    op,
                     lhs: &inner_mc.receiver,
                     rhs: &inner_mc.args[0],
                 });
@@ -728,13 +743,19 @@ pub(super) fn match_checked_pred(expr: &Expr) -> Option<CheckedPattern<'_>> {
         return None;
     };
     let im = inner_mc.method.to_string();
-    if (im == "checked_add" || im == "checked_sub") && inner_mc.args.len() == 1 {
+    if matches!(
+        im.as_str(),
+        "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+    ) && inner_mc.args.len() == 1
+    {
+        let op = match im.as_str() {
+            "checked_add" => "checked_add",
+            "checked_sub" => "checked_sub",
+            "checked_mul" => "checked_mul",
+            _ => "checked_div",
+        };
         return Some(CheckedPattern::PredChecked {
-            op: if im == "checked_add" {
-                "checked_add"
-            } else {
-                "checked_sub"
-            },
+            op,
             lhs: &inner_mc.receiver,
             rhs: &inner_mc.args[0],
             pred_kind,
@@ -832,8 +853,7 @@ impl<'a> BodyInspector<'a> {
                     Some(root_ty)
                 } else {
                     self.rctx.resolve_chain_type_name(root_ty, &chain)
-                } && mc.args.is_empty()
-                    && let Some(ret_ty) = self.rctx.method_return(recv_ty, &mname)
+                } && let Some(ret_ty) = self.rctx.method_return(recv_ty, &mname)
                 {
                     return Some(ret_ty);
                 }
@@ -1239,11 +1259,49 @@ pub(super) fn humanize_expr_key(expr: &Expr) -> String {
         .replace("( ", "(")
 }
 
+/// Strip a Rust `r#` raw-identifier prefix and replace any non-identifier
+/// character so the result is always safe inside a compound synthetic name.
+pub(super) fn sanitize_ident_part(s: &str) -> String {
+    let stripped = s.strip_prefix("r#").unwrap_or(s);
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// Construct a `syn::Ident` without ever panicking on Rust raw identifiers
+/// (`r#type`, `r#continue`, `r#match`) or unexpected characters.
+pub(super) fn safe_syn_ident(name: &str) -> syn::Ident {
+    let span = proc_macro2::Span::call_site();
+    if let Some(raw) = name.strip_prefix("r#") {
+        let clean = sanitize_ident_part(raw);
+        if !matches!(clean.as_str(), "crate" | "self" | "super" | "Self" | "_")
+            && !clean.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return syn::Ident::new_raw(&clean, span);
+        }
+    }
+    let clean = sanitize_ident_part(name);
+    if clean.starts_with(|c: char| c.is_ascii_digit()) || clean == "_" {
+        return syn::Ident::new(&format!("_v_{clean}"), span);
+    }
+    syn::Ident::new(&clean, span)
+}
+
 pub(super) fn projected_field_ident(root: &str, chain: &[String]) -> String {
+    let parts: Vec<String> = chain.iter().map(|c| sanitize_ident_part(c)).collect();
     if root == "self" {
-        format!("__self_{}", chain.join("_"))
+        format!("__self_{}", parts.join("_"))
     } else {
-        format!("__p_{root}_{}", chain.join("_"))
+        format!("__p_{}_{}", sanitize_ident_part(root), parts.join("_"))
     }
 }
 
@@ -1263,17 +1321,19 @@ struct SliceRewriter<'a> {
 
 impl SliceRewriter<'_> {
     fn enum_const_ident(enum_name: &str, variant: &str) -> syn::Ident {
-        syn::Ident::new(
-            &format!("__ANNEAL_ENUM_{enum_name}_{variant}"),
-            proc_macro2::Span::call_site(),
-        )
+        safe_syn_ident(&format!(
+            "__ANNEAL_ENUM_{}_{}",
+            sanitize_ident_part(enum_name),
+            sanitize_ident_part(variant)
+        ))
     }
 
     fn assoc_const_ident(ty_name: &str, const_name: &str) -> syn::Ident {
-        syn::Ident::new(
-            &format!("__ANNEAL_ASSOC_{ty_name}_{const_name}"),
-            proc_macro2::Span::call_site(),
-        )
+        safe_syn_ident(&format!(
+            "__ANNEAL_ASSOC_{}_{}",
+            sanitize_ident_part(ty_name),
+            sanitize_ident_part(const_name)
+        ))
     }
 
     fn fold_scalar_exprs_to_u64(exprs: Vec<Expr>) -> Expr {
@@ -1446,6 +1506,75 @@ fn pat_is_wildcard(pat: &Pat) -> bool {
 }
 
 impl VisitMut for SliceRewriter<'_> {
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        if self.lean_mode {
+            let mut new_stmts = Vec::with_capacity(block.stmts.len());
+            for mut stmt in std::mem::take(&mut block.stmts) {
+                if let syn::Stmt::Local(loc) = &stmt
+                    && let Some(init) = &loc.init
+                    && let Some((_, diverge)) = &init.diverge
+                    && let syn::Pat::TupleStruct(pts) = &loc.pat
+                    && pts.elems.len() == 1
+                    && let syn::Pat::Ident(bind_pi) = &pts.elems[0]
+                    && let Some(seg) = pts.path.segments.last()
+                    && matches!(seg.ident.to_string().as_str(), "Some" | "Ok")
+                {
+                    // Unwrap `.ok_or(...)` / `.ok_or_else(...)` if present on `let Ok(x) = ...`
+                    let mut inner_expr = init.expr.as_ref();
+                    if let Expr::MethodCall(mc) = inner_expr
+                        && matches!(mc.method.to_string().as_str(), "ok_or" | "ok_or_else")
+                    {
+                        inner_expr = &mc.receiver;
+                    }
+                    if let Expr::MethodCall(mc) = inner_expr
+                        && mc.args.len() == 1
+                        && matches!(
+                            mc.method.to_string().as_str(),
+                            "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                        )
+                    {
+                        let op = mc.method.to_string();
+                        let mut lhs = (*mc.receiver).clone();
+                        let mut rhs = mc.args[0].clone();
+                        let mut div_expr = (**diverge).clone();
+                        self.visit_expr_mut(&mut lhs);
+                        self.visit_expr_mut(&mut rhs);
+                        self.visit_expr_mut(&mut div_expr);
+                        let bind_id = &bind_pi.ident;
+                        new_stmts.push(syn::parse_quote!(let __le_a = #lhs;));
+                        new_stmts.push(syn::parse_quote!(let __le_b = #rhs;));
+                        match op.as_str() {
+                            "checked_add" => {
+                                new_stmts.push(syn::parse_quote!(let #bind_id = __le_a + __le_b;));
+                                new_stmts.push(syn::parse_quote!(if #bind_id < __le_a { #div_expr; }));
+                            }
+                            "checked_sub" => {
+                                new_stmts.push(syn::parse_quote!(if __le_a < __le_b { #div_expr; }));
+                                new_stmts.push(syn::parse_quote!(let #bind_id = __le_a - __le_b;));
+                            }
+                            "checked_mul" => {
+                                new_stmts.push(syn::parse_quote!(let #bind_id = __le_a * __le_b;));
+                                new_stmts.push(syn::parse_quote!(
+                                    if __le_b != 0 && (#bind_id / __le_b) != __le_a { #div_expr; }
+                                ));
+                            }
+                            _ => {
+                                new_stmts.push(syn::parse_quote!(if __le_b == 0 { #div_expr; }));
+                                new_stmts.push(syn::parse_quote!(let #bind_id = __le_a / __le_b;));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                self.visit_stmt_mut(&mut stmt);
+                new_stmts.push(stmt);
+            }
+            block.stmts = new_stmts;
+            return;
+        }
+        visit_mut::visit_block_mut(self, block);
+    }
+
     fn visit_pat_mut(&mut self, pat: &mut Pat) {
         if let Pat::Path(pp) = pat
             && pp.qself.is_none()
@@ -1474,7 +1603,7 @@ impl VisitMut for SliceRewriter<'_> {
         // 0. L3 external scalar query substitution (`self.buf.len_bytes()` -> `__ext_0`)
         let key = canonical_expr_key(expr);
         if let Some(proj) = self.ext_queries.get(&key) {
-            let ident = syn::Ident::new(&proj.param_name, proc_macro2::Span::call_site());
+            let ident = safe_syn_ident(&proj.param_name);
             *expr = syn::parse_quote!(#ident);
             return;
         }
@@ -1523,10 +1652,7 @@ impl VisitMut for SliceRewriter<'_> {
             && let Some((root, chain)) = extract_field_chain(expr)
             && !chain.is_empty()
         {
-            let proj = syn::Ident::new(
-                &projected_field_ident(&root, &chain),
-                proc_macro2::Span::call_site(),
-            );
+            let proj = safe_syn_ident(&projected_field_ident(&root, &chain));
             *expr = syn::parse_quote!(#proj);
             return;
         }
@@ -1558,21 +1684,33 @@ impl VisitMut for SliceRewriter<'_> {
             self.visit_expr_mut(&mut r);
             let sentinel = self.ret_shape.sentinel_expr();
             if self.lean_mode {
-                *expr = if op == "checked_add" {
-                    syn::parse_quote! {{
+                *expr = match op {
+                    "checked_add" => syn::parse_quote! {{
                         let __ca = #l;
                         let __cb = #r;
                         let __cr = __ca + __cb;
                         if __cr < __ca { return #sentinel; }
                         __cr
-                    }}
-                } else {
-                    syn::parse_quote! {{
+                    }},
+                    "checked_sub" => syn::parse_quote! {{
                         let __ca = #l;
                         let __cb = #r;
                         if __ca < __cb { return #sentinel; }
                         __ca - __cb
-                    }}
+                    }},
+                    "checked_mul" => syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        let __cr = __ca * __cb;
+                        if __cb != 0 && (__cr / __cb) != __ca { return #sentinel; }
+                        __cr
+                    }},
+                    _ => syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        if __cb == 0 { return #sentinel; }
+                        __ca / __cb
+                    }},
                 };
             } else {
                 let op_ident = syn::Ident::new(op, proc_macro2::Span::call_site());
@@ -1602,22 +1740,21 @@ impl VisitMut for SliceRewriter<'_> {
             self.visit_expr_mut(&mut l);
             self.visit_expr_mut(&mut r);
             self.visit_expr_mut(&mut b);
-            let bind_ident = syn::Ident::new(&binding, proc_macro2::Span::call_site());
+            let bind_ident = safe_syn_ident(&binding);
             if self.lean_mode {
                 let none_val: Expr = if pred_kind == "is_none_or" {
                     syn::parse_quote!(true)
                 } else {
                     syn::parse_quote!(false)
                 };
-                *expr = if op == "checked_add" {
-                    syn::parse_quote! {{
+                *expr = match op {
+                    "checked_add" => syn::parse_quote! {{
                         let __ca = #l;
                         let __cb = #r;
                         let #bind_ident = __ca + __cb;
                         if #bind_ident < __ca { #none_val } else { #b }
-                    }}
-                } else {
-                    syn::parse_quote! {{
+                    }},
+                    "checked_sub" => syn::parse_quote! {{
                         let __ca = #l;
                         let __cb = #r;
                         if __ca < __cb {
@@ -1626,7 +1763,23 @@ impl VisitMut for SliceRewriter<'_> {
                             let #bind_ident = __ca - __cb;
                             #b
                         }
-                    }}
+                    }},
+                    "checked_mul" => syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        let #bind_ident = __ca * __cb;
+                        if __cb != 0 && (#bind_ident / __cb) != __ca { #none_val } else { #b }
+                    }},
+                    _ => syn::parse_quote! {{
+                        let __ca = #l;
+                        let __cb = #r;
+                        if __cb == 0 {
+                            #none_val
+                        } else {
+                            let #bind_ident = __ca / __cb;
+                            #b
+                        }
+                    }},
                 };
             } else {
                 let op_ident = syn::Ident::new(op, proc_macro2::Span::call_site());
@@ -1705,8 +1858,103 @@ impl VisitMut for SliceRewriter<'_> {
                     });
                     return;
                 }
+                ("saturating_add", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        let __s = __a + __b;
+                        if __s < __a { !0 } else { __s }
+                    });
+                    return;
+                }
+                ("saturating_sub", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __a > __b { __a - __b } else { 0 }
+                    });
+                    return;
+                }
+                ("saturating_mul", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        let __p = __a * __b;
+                        if __b != 0 && (__p / __b) != __a { !0 } else { __p }
+                    });
+                    return;
+                }
+                ("div_ceil", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __b == 0 { 0 } else { (__a / __b) + (if (__a % __b) != 0 { 1 } else { 0 }) }
+                    });
+                    return;
+                }
+                ("is_multiple_of", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __b == 0 { __a == 0 } else { (__a % __b) == 0 }
+                    });
+                    return;
+                }
+                ("abs_diff", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __a >= __b { __a - __b } else { __b - __a }
+                    });
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        // 4b. In Lean Profile v1 mode, guard variable `/` and `%` against zero divisor
+        // so `AutoProve` discharges wrapping UB-freedom cleanly while `probe_fn_source`
+        // and `smt_bv` (`bv_decide`) keep the EXACT unguarded `/` and `%` to catch bugs!
+        if self.lean_mode
+            && let Expr::Binary(b) = expr
+            && matches!(b.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_))
+            && !matches!(b.right.as_ref(), Expr::Lit(_))
+        {
+            let mut l = (*b.left).clone();
+            let mut r = (*b.right).clone();
+            let op = b.op;
+            self.visit_expr_mut(&mut l);
+            self.visit_expr_mut(&mut r);
+            *expr = syn::parse_quote!({
+                let __dl = #l;
+                let __dr = #r;
+                if __dr == 0 { 0 } else { __dl #op __dr }
+            });
+            return;
         }
 
         // 5. Same-file & cross-file pure helper AST inlining (`align_up(a, b)`, `mod::helper(a, b)`)
@@ -1730,7 +1978,7 @@ impl VisitMut for SliceRewriter<'_> {
                 for (pname, arg) in helper.params.iter().zip(call.args.iter()) {
                     let mut rewritten_arg = arg.clone();
                     self.visit_expr_mut(&mut rewritten_arg);
-                    let pident = syn::Ident::new(pname, proc_macro2::Span::call_site());
+                    let pident = safe_syn_ident(pname);
                     stmts.push(syn::parse_quote!(let #pident = #rewritten_arg;));
                 }
                 let mut inlined_body = helper.block.clone();
@@ -1822,11 +2070,13 @@ impl VisitMut for SliceRewriter<'_> {
 /// Isolate all verifiable functions across all parsed files, then run a fast
 /// batched `rustc --emit=metadata` pre-flight check to guarantee 100% clean
 /// Rust compilation for both Lean and prober sources.
+#[allow(clippy::too_many_arguments)]
 pub fn isolate_repo(
     files: &[ParsedSourceFile],
     repo_idx: &RepoTypeIndex,
     call_graph: &WorkspaceCallGraph,
     contracts: &ContractBook,
+    summaries: &FunctionSummaryBook,
     diff_filter: Option<&BTreeSet<(String, String)>>,
     rustc_bin: &Path,
     target_triple: &str,
@@ -1920,7 +2170,14 @@ pub fn isolate_repo(
                 }
             }
 
-            match try_isolate_function(&working_func, &rctx, &inlinable_helpers, contracts, next_id) {
+            match try_isolate_function(
+                &working_func,
+                &rctx,
+                &inlinable_helpers,
+                contracts,
+                summaries,
+                next_id,
+            ) {
                 Ok(mut iso) => {
                     for n in extra_notes {
                         if !iso.notes.contains(&n) {
@@ -1941,6 +2198,7 @@ pub fn isolate_repo(
                         &rctx,
                         &inlinable_helpers,
                         contracts,
+                        summaries,
                         next_id,
                     ) {
                         for n in extra_notes {
@@ -2095,6 +2353,7 @@ fn try_isolate_function(
     rctx: &ResolvedContext<'_>,
     inlinable_helpers: &BTreeMap<String, InlinableHelper>,
     contract_book: &ContractBook,
+    summaries: &FunctionSummaryBook,
     id: usize,
 ) -> Result<IsolatedFunction, (ExclusionReason, String)> {
     if func.is_async {
@@ -2152,9 +2411,7 @@ fn try_isolate_function(
                         enum_variant_count: rctx.unit_enum_variant_count(&pt.ty),
                     });
                 } else if let Some(sname) = param_struct_ident(&pt.ty)
-                    && rctx
-                        .struct_map(&sname)
-                        .is_some_and(|m| !m.scalar_fields.is_empty())
+                    && rctx.struct_map(&sname).is_some()
                 {
                     struct_params.insert(pname, sname);
                 } else if is_container_or_ref_param(&pt.ty) {
@@ -2366,7 +2623,7 @@ fn try_isolate_function(
         });
     }
 
-    let resolved_contracts = contract_book.resolve_for_function(
+    let mut resolved_contracts = contract_book.resolve_for_function(
         func,
         &params,
         rctx.repo_idx,
@@ -2374,6 +2631,14 @@ fn try_isolate_function(
         &nonzero_params,
         &enum_param_bounds,
     );
+    let (ag_pre, ag_notes) =
+        summaries.propagate_to_params(&params, &struct_params, func.impl_type.as_deref());
+    for p in ag_pre {
+        if !resolved_contracts.preconditions.contains(&p) {
+            resolved_contracts.preconditions.push(p);
+        }
+    }
+    resolved_contracts.notes.extend(ag_notes);
 
     let ret_ty = ret_shape.projected_ret();
     let sanitized_base: String = func

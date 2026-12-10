@@ -295,7 +295,7 @@ pub fn instantiate_method_inline(
 
     let mut stmts: Vec<syn::Stmt> = Vec::with_capacity(helper.params.len() + block.stmts.len());
     for (pname, arg_expr) in helper.params.iter().zip(args.iter()) {
-        let pident = syn::Ident::new(pname, proc_macro2::Span::call_site());
+        let pident = super::isolate::safe_syn_ident(pname);
         stmts.push(syn::parse_quote!(let #pident = #arg_expr;));
     }
     stmts.extend(block.stmts);

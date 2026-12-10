@@ -470,7 +470,7 @@ fn rewrite_contract_expr(
                 .filter(|c| !c.is_whitespace())
                 .collect();
             if let Some(mapped) = self.display_to_name.get(&compact) {
-                let id = syn::Ident::new(mapped, proc_macro2::Span::call_site());
+                let id = super::isolate::safe_syn_ident(mapped);
                 *expr = syn::parse_quote!(#id);
                 return;
             }
@@ -480,7 +480,7 @@ fn rewrite_contract_expr(
             {
                 let proj = projected_field_ident(&root, &chain);
                 if self.known_names.contains(&proj) {
-                    let id = syn::Ident::new(&proj, proc_macro2::Span::call_site());
+                    let id = super::isolate::safe_syn_ident(&proj);
                     *expr = syn::parse_quote!(#id);
                     return;
                 }

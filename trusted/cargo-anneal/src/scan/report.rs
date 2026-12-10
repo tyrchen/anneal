@@ -17,21 +17,26 @@ use super::{
     float_audit::{FloatAuditSummary, FloatFindingKind},
     isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
     prove::{FunctionVerdict, VerifiedFunctionReport},
+    state_machine::{StateInvariantVerdict, StateMachineSummary},
+    v2_prove::V2AutoSummary,
 };
 
-/// Auxiliary v6 scan metrics aggregated into [`ScanSummary`].
+/// Auxiliary scan metrics aggregated into [`ScanSummary`].
 #[derive(Clone, Debug, Default)]
 pub struct ScanExtraMetrics {
     pub explicit_contracts: usize,
     pub inferred_invariants: usize,
+    pub assume_guarantee_summaries: usize,
     pub v2_scaffolds_emitted: usize,
     pub v2_capture_ready: usize,
+    pub v2_auto_proofs: V2AutoSummary,
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub diff_base: Option<String>,
     pub diff_changed_files: usize,
     pub diff_affected_functions: usize,
     pub float_audit: FloatAuditSummary,
+    pub state_machine_invariants: StateMachineSummary,
 }
 
 /// Per-crate verification and coverage counts.
@@ -75,8 +80,12 @@ pub struct ScanSummary {
     pub smt_postcond_proven: usize,
     pub explicit_contracts: usize,
     pub inferred_invariants: usize,
+    pub assume_guarantee_summaries: usize,
+    pub state_invariants_proven: usize,
+    pub state_invariants_violated: usize,
     pub v2_scaffolds_emitted: usize,
     pub v2_capture_ready: usize,
+    pub v2_verified_count: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +109,8 @@ pub struct RepoScanReport {
     pub unproven_functions: Vec<VerifiedFunctionReport>,
     pub excluded_functions: Vec<ExcludedFunction>,
     pub float_audit: FloatAuditSummary,
+    pub state_machine_invariants: StateMachineSummary,
+    pub v2_auto_proofs: V2AutoSummary,
 }
 
 /// Aggregate raw per-function verification and exclusion records into a
@@ -266,8 +277,12 @@ pub fn build_report(
         smt_postcond_proven,
         explicit_contracts: extra.explicit_contracts,
         inferred_invariants: extra.inferred_invariants,
+        assume_guarantee_summaries: extra.assume_guarantee_summaries,
+        state_invariants_proven: extra.state_machine_invariants.proven_inductive,
+        state_invariants_violated: extra.state_machine_invariants.violated,
         v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
         v2_capture_ready: extra.v2_capture_ready,
+        v2_verified_count: extra.v2_auto_proofs.verified_count,
         cache_hits: extra.cache_hits,
         cache_misses: extra.cache_misses,
         diff_base: extra.diff_base,
@@ -278,7 +293,7 @@ pub fn build_report(
     };
 
     RepoScanReport {
-        schema_version: 2,
+        schema_version: 3,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -288,6 +303,8 @@ pub fn build_report(
         unproven_functions,
         excluded_functions: excluded,
         float_audit: extra.float_audit,
+        state_machine_invariants: extra.state_machine_invariants,
+        v2_auto_proofs: extra.v2_auto_proofs,
     }
 }
 
@@ -295,9 +312,9 @@ pub fn build_report(
 pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
     let s = &report.summary;
     let mut out = String::new();
-    let badge = if s.refuted_bugs > 0 {
+    let badge = if s.refuted_bugs > 0 || s.state_invariants_violated > 0 {
         "[BUGS FOUND]"
-    } else if s.lean_verified_total > 0 {
+    } else if s.lean_verified_total > 0 || s.v2_verified_count > 0 {
         "[VERIFIED]"
     } else {
         "[NO VERIFIED UNITS]"
@@ -324,11 +341,30 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
             s.smt_overflow_proven, s.smt_postcond_proven
         );
     }
-    if s.explicit_contracts > 0 || s.inferred_invariants > 0 || s.v2_scaffolds_emitted > 0 {
+    if s.explicit_contracts > 0
+        || s.inferred_invariants > 0
+        || s.assume_guarantee_summaries > 0
+        || s.v2_scaffolds_emitted > 0
+        || s.v2_verified_count > 0
+    {
         let _ = writeln!(
             out,
-            "  Contracts  : {} explicit contract(s), {} inferred validate() invariant(s), {} Profile v2 scaffold(s) ({} capture-ready)",
-            s.explicit_contracts, s.inferred_invariants, s.v2_scaffolds_emitted, s.v2_capture_ready
+            "  Contracts  : {} explicit, {} validate() invariants, {} assume-guarantee summaries | Profile v2: {} verified, {} scaffolds ({} capture-ready)",
+            s.explicit_contracts,
+            s.inferred_invariants,
+            s.assume_guarantee_summaries,
+            s.v2_verified_count,
+            s.v2_scaffolds_emitted,
+            s.v2_capture_ready
+        );
+    }
+    if s.state_invariants_proven > 0 || s.state_invariants_violated > 0 {
+        let _ = writeln!(
+            out,
+            "  State Inv  : {} inductively proven, {} violated across {} struct(s) via Lean 4 bv_decide",
+            s.state_invariants_proven,
+            s.state_invariants_violated,
+            report.state_machine_invariants.structs_checked
         );
     }
     if s.cache_hits > 0 || s.diff_base.is_some() {
@@ -500,6 +536,58 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 u.qual_name,
                 u.isolation_tier.as_str(),
                 u.diagnostic.as_deref().unwrap_or("unproven")
+            );
+        }
+    }
+
+    if report.state_machine_invariants.obligations_checked > 0 {
+        let sm = &report.state_machine_invariants;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "STATE-MACHINE INVARIANT INDUCTIVE VERIFICATION (Lean 4 bv_decide over constructors & &mut self):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} obligation(s) across {} struct(s): {} inductively proven, {} violated, {} inconclusive",
+            sm.obligations_checked, sm.structs_checked, sm.proven_inductive, sm.violated, sm.inconclusive
+        );
+        for res in &sm.results {
+            if res.verdict == StateInvariantVerdict::Violated {
+                let _ = writeln!(
+                    out,
+                    "  [INV-BUG] {}:{} `{}` violates `{}` on `{}`",
+                    res.rel_path, res.line, res.method_qual_name, res.invariant, res.struct_name
+                );
+                if let Some(cex) = &res.counterexample {
+                    let _ = writeln!(out, "            Witness : ({})", cex.args);
+                }
+            } else if verbose && res.verdict == StateInvariantVerdict::ProvenInductive {
+                let kind = if res.is_constructor { "base" } else { "step" };
+                let _ = writeln!(
+                    out,
+                    "  [INV-OK]  {}:{} `{}` ({kind}) preserves `{}`",
+                    res.rel_path, res.line, res.method_qual_name, res.invariant
+                );
+            }
+        }
+    }
+
+    if !report.v2_auto_proofs.verified.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "PROFILE V2 AUTOMATED PROOFS (SpecsV2 + con-ron Receipt v3):"
+        );
+        for v2 in &report.v2_auto_proofs.verified {
+            let decls = v2
+                .replayed_declarations
+                .map(|d| format!("{d} con-ron decls"))
+                .unwrap_or_else(|| "replayed".to_owned());
+            let _ = writeln!(
+                out,
+                "  [V2-OK] {}:{} `{}` ({:?}, {decls})",
+                v2.rel_path, v2.line, v2.qual_name, v2.pattern
             );
         }
     }

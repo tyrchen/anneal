@@ -168,6 +168,8 @@ pub struct StructFieldMap {
     pub nonzero_fields: BTreeMap<String, ScalarTy>,
     /// Maps `field_name -> ScalarTy` for `Vec<Scalar>` / `&[Scalar]` / `[Scalar; N]` fields.
     pub slice_elem_fields: BTreeMap<String, ScalarTy>,
+    /// Maps `field_name -> StructName` for `Vec<Struct>` / `&[Struct]` / `[Struct; N]` fields.
+    pub slice_struct_fields: BTreeMap<String, String>,
     /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
     /// for cross-file field/method resolution.
     pub field_type_names: BTreeMap<String, String>,
@@ -352,6 +354,9 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
             }
             for (k, v) in &smap.slice_elem_fields {
                 entry.slice_elem_fields.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &smap.slice_struct_fields {
+                entry.slice_struct_fields.entry(k.clone()).or_insert_with(|| v.clone());
             }
             for inv in &smap.doc_invariants {
                 if !entry.doc_invariants.contains(inv) {
@@ -572,6 +577,27 @@ pub fn parse_slice_elem_scalar_type(
                 && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
             {
                 return parse_scalar_type(inner, unit_enums);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract the element struct/type name of `&[Struct]`, `&mut [Struct]`,
+/// `Vec<Struct>`, or `[Struct; N]` (for struct-slice iteration in L4).
+pub fn parse_slice_struct_type(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Reference(r) => parse_slice_struct_type(&r.elem),
+        syn::Type::Slice(s) => extract_base_type_ident(&s.elem),
+        syn::Type::Array(a) => extract_base_type_ident(&a.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            if matches!(seg.ident.to_string().as_str(), "Vec" | "VecDeque")
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return extract_base_type_ident(inner);
             }
             None
         }
@@ -809,6 +835,8 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                                 fields.atomic_fields.insert(fname, atomic_ty);
                             } else if let Some(elem_ty) = parse_slice_elem_scalar_type(&f.ty, &ctx.unit_enums) {
                                 fields.slice_elem_fields.insert(fname, elem_ty);
+                            } else if let Some(elem_struct) = parse_slice_struct_type(&f.ty) {
+                                fields.slice_struct_fields.insert(fname, elem_struct);
                             }
                         }
                     }
