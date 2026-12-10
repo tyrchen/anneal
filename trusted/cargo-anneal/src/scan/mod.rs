@@ -17,6 +17,7 @@ pub mod collection_proofs;
 pub mod concurrency;
 pub mod contracts;
 pub mod discovery;
+pub mod fix_emit;
 pub mod float_audit;
 pub mod gpu_ffi;
 pub mod isolate;
@@ -55,6 +56,7 @@ use self::{
     concurrency::run_concurrency_and_protocol_audit,
     contracts::ContractBook,
     discovery::{RiskClass, discover_repo},
+    fix_emit::write_deterministic_fixes,
     float_audit::{FloatAuditSummary, run_float_audit},
     gpu_ffi::run_gpu_ffi_audit,
     isolate::{IsolatedFunction, isolate_repo},
@@ -128,13 +130,30 @@ pub struct ScanArgs {
     #[arg(long, value_name = "PATH")]
     pub emit_kani: Option<PathBuf>,
 
-    /// Enable zero-trust AI proof & contract synthesis (offline `bv_decide`
-    /// contract certification + optional OpenAI-compatible LLM -> `con-ron` loop).
+    /// Emit deterministic unified-diff patches (`git apply` compatible) for
+    /// high-confidence refuted defects (OOM allocation caps, ARM64 Relaxed
+    /// atomics, zero-dimension GPU dispatch guards) to PATH.
+    #[arg(long, value_name = "PATH")]
+    pub emit_fixes: Option<PathBuf>,
+
+    /// Disable default offline deterministic synthesis (loop-invariant
+    /// synthesis and `bv_decide`-certified `@anneal:requires` suggestions).
+    #[arg(long)]
+    pub no_auto_synth: bool,
+
+    /// Forbid all outbound HTTP LLM calls (still allows offline deterministic
+    /// synthesis and local `.anneal/proofs` `con-ron` replay).
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Enable zero-trust AI proof & contract synthesis (offline synthesis is
+    /// already enabled by default; setting `--ai-endpoint`, `--ai-cmd`, or
+    /// `ANNEAL_AI_ENDPOINT`/`ANNEAL_AI_CMD` activates the LLM -> `con-ron` loop).
     #[arg(long)]
     pub ai_prove: bool,
 
-    /// Optional OpenAI-compatible `/v1/chat/completions` URL for `--ai-prove`
-    /// (falls back to `ANNEAL_AI_ENDPOINT` env var).
+    /// Optional OpenAI-compatible `/v1/chat/completions` OR Anthropic `/v1/messages`
+    /// URL for `--ai-prove` (falls back to `ANNEAL_AI_ENDPOINT`, e.g. local `qwen4-rs` / Ollama).
     #[arg(long, value_name = "URL")]
     pub ai_endpoint: Option<String>,
 
@@ -142,10 +161,41 @@ pub struct ScanArgs {
     #[arg(long, value_name = "MODEL")]
     pub ai_model: Option<String>,
 
-    /// Environment variable holding the bearer API key for `--ai-endpoint`
-    /// (defaults to `OPENAI_API_KEY`).
+    /// Environment variable holding the API key for `--ai-endpoint`
+    /// (defaults to `OPENAI_API_KEY`; Anthropic endpoints also check `ANTHROPIC_API_KEY`).
     #[arg(long, default_value = "OPENAI_API_KEY", value_name = "ENV")]
     pub ai_api_key_env: String,
+
+    /// Optional local Agent CLI command (e.g. `claude -p`, `codex exec`, `ollama run qwen4`)
+    /// receiving prompts on stdin and printing replies on stdout (falls back to `ANNEAL_AI_CMD`).
+    #[arg(long, value_name = "CMD")]
+    pub ai_cmd: Option<String>,
+
+    /// Per-call LLM timeout in seconds (falls back to `ANNEAL_AI_TIMEOUT` or 180s for
+    /// local reasoning models such as Qwen4).
+    #[arg(long, value_name = "SECS")]
+    pub ai_timeout: Option<u64>,
+
+    /// Optional Tier-2 fallback HTTP endpoint used only when Tier-1 exhausts its budget.
+    #[arg(long, value_name = "URL")]
+    pub ai_fallback_endpoint: Option<String>,
+
+    /// Optional Tier-2 fallback model identifier.
+    #[arg(long, value_name = "MODEL")]
+    pub ai_fallback_model: Option<String>,
+
+    /// Optional Tier-2 fallback local Agent CLI command.
+    #[arg(long, value_name = "CMD")]
+    pub ai_fallback_cmd: Option<String>,
+
+    /// Persistent proof cache directory for verified AI `Spec.lean`/`Proof.lean`/Receipt v3
+    /// bundles (defaults to `<repo>/.anneal/proofs`).
+    #[arg(long, value_name = "DIR")]
+    pub proofs_dir: Option<PathBuf>,
+
+    /// Disable persistent `.anneal/proofs` replay and storage.
+    #[arg(long)]
+    pub no_proof_cache: bool,
 
     /// Maximum generate -> `con-ron` verify -> repair iterations per target in `--ai-prove`.
     #[arg(long, default_value_t = 3, value_name = "N")]
@@ -450,13 +500,14 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         CallerObligationSummary::default()
     };
 
+    let auto_synth_enabled = !args.no_auto_synth;
     let loop_invariants = if !args.no_smt {
         run_loop_invariant_audit(
             &census.files,
             &census.type_index,
             &contract_book,
             &toolchain,
-            args.ai_prove,
+            auto_synth_enabled || args.ai_prove,
         )
     } else {
         LoopInvariantSummary::default()
@@ -558,12 +609,28 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         }
     }
 
-    let ai_prove = if args.ai_prove {
-        let endpoint = args
-            .ai_endpoint
-            .clone()
-            .or_else(|| std::env::var("ANNEAL_AI_ENDPOINT").ok())
-            .filter(|s| !s.trim().is_empty());
+    let endpoint = args
+        .ai_endpoint
+        .clone()
+        .or_else(|| std::env::var("ANNEAL_AI_ENDPOINT").ok())
+        .filter(|s| !s.trim().is_empty());
+    let ai_cmd = args
+        .ai_cmd
+        .clone()
+        .or_else(|| std::env::var("ANNEAL_AI_CMD").ok())
+        .filter(|s| !s.trim().is_empty());
+    let proofs_dir = if args.no_proof_cache {
+        None
+    } else {
+        Some(
+            args.proofs_dir
+                .clone()
+                .unwrap_or_else(|| census.repo_root.join(".anneal").join("proofs")),
+        )
+    };
+    let llm_requested = args.ai_prove || endpoint.is_some() || ai_cmd.is_some();
+    let has_cached_proofs = proofs_dir.as_ref().is_some_and(|d| d.exists());
+    let ai_prove = if auto_synth_enabled || llm_requested || has_cached_proofs {
         let model = args
             .ai_model
             .clone()
@@ -573,11 +640,47 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         let api_key = std::env::var(&args.ai_api_key_env)
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let timeout_secs = args
+            .ai_timeout
+            .or_else(|| {
+                std::env::var("ANNEAL_AI_TIMEOUT")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .unwrap_or(180);
+        let fallback_endpoint = args
+            .ai_fallback_endpoint
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_AI_FALLBACK_ENDPOINT").ok())
+            .filter(|s| !s.trim().is_empty());
+        let fallback_model = args
+            .ai_fallback_model
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_AI_FALLBACK_MODEL").ok())
+            .filter(|s| !s.trim().is_empty());
+        let fallback_cmd = args
+            .ai_fallback_cmd
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_AI_FALLBACK_CMD").ok())
+            .filter(|s| !s.trim().is_empty());
+        let fallback_api_key = std::env::var("ANNEAL_AI_FALLBACK_API_KEY")
+            .ok()
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .filter(|s| !s.trim().is_empty());
         let ai_cfg = AiProveConfig {
             enabled: true,
-            endpoint,
+            offline_synth: auto_synth_enabled || args.ai_prove,
+            offline_only: args.offline,
+            endpoint: if llm_requested { endpoint } else { None },
             model,
             api_key,
+            cmd: if llm_requested { ai_cmd } else { None },
+            timeout_secs,
+            fallback_endpoint: if llm_requested { fallback_endpoint } else { None },
+            fallback_model,
+            fallback_api_key,
+            fallback_cmd: if llm_requested { fallback_cmd } else { None },
+            proofs_dir,
             max_iters: args.ai_max_iters,
             max_targets: args.ai_max_targets,
         };
@@ -643,6 +746,16 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
             eprintln!(
                 "  Emitted {count} Kani proof harness(es) to {}",
                 kani_path.display()
+            );
+        }
+    }
+
+    if let Some(fix_path) = &args.emit_fixes {
+        let count = write_deterministic_fixes(&census.repo_root, &report, fix_path)?;
+        if !quiet {
+            eprintln!(
+                "  Emitted {count} deterministic unified-diff fix(es) to {}",
+                fix_path.display()
             );
         }
     }
@@ -2450,6 +2563,7 @@ pub fn div_needs_precond(a: u32, b: u32) -> u32 {
                 api_key: None,
                 max_iters: 3,
                 max_targets: 1,
+                ..AiProveConfig::default()
             },
             "#![no_std]\npub unsafe fn load_u32_ai(p: *const u32) -> u32 { unsafe { *p } }\n",
             true,
@@ -3952,8 +4066,17 @@ pub fn ring_write_slot(head: usize, len: usize, cap: usize) -> usize {
         };
 
         let alg = run_algebraic_lean_proofs(&census.files, &census.type_index.unit_enums, &tc);
-        assert_eq!(alg.theorems_checked, 2, "got {:?}", alg);
-        assert_eq!(alg.proved, 2, "both div_ceil_nat and flat_2d_index must be proved by Lean 4 Nat omega/grind; got {:?}", alg);
+        let explicit_nat: Vec<_> = alg
+            .results
+            .iter()
+            .filter(|r| r.solver == "lean4-nat-omega-grind")
+            .collect();
+        assert_eq!(explicit_nat.len(), 2, "got {:?}", alg);
+        assert!(
+            explicit_nat.iter().all(|r| r.proved) && alg.failed == 0,
+            "both div_ceil_nat and flat_2d_index must be proved by Lean 4 Nat omega/grind; got {:?}",
+            alg
+        );
 
         let col = run_collection_lean_proofs(&census.files, &census.type_index, &tc);
         assert_eq!(col.properties_checked, 5, "got {:?}", col);
@@ -4124,5 +4247,200 @@ kernel void fused_3d_grid_stride(
             gpu.kernel_results
         );
         assert_eq!(gpu.kernel_violations, 0, "got {:?}", gpu.kernel_results);
+    }
+
+    #[test]
+    fn v14_zero_annotation_prelude_think_strip_proof_cache_and_emit_fixes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use crate::scan::ai_prove::{
+            AiProofOutcome, AiProveConfig, extract_spec_and_proof_blocks, strip_thinking_blocks,
+            test_run_llm_verify_loop,
+        };
+        use crate::scan::fix_emit::render_deterministic_fixes;
+        use crate::scan::smt_bv::run_algebraic_lean_proofs;
+
+        // 1. Verify `<think>...</think>` stripping for reasoning models (Qwen4 / DeepSeek-R1).
+        let raw_qwen_reply = "<think>\nLet me analyze the MIR semantics...\n```lean\nnot a real block\n```\n</think>\n\
+            ```lean Spec.lean\nnamespace Spec\nend Spec\n```\n\
+            ```lean Proof.lean\nnamespace Proof\nend Proof\n```";
+        let stripped = strip_thinking_blocks(raw_qwen_reply);
+        assert!(!stripped.contains("not a real block"));
+        let (sp, pr) = extract_spec_and_proof_blocks(raw_qwen_reply)
+            .expect("must extract Spec.lean and Proof.lean after stripping <think>");
+        assert!(sp.contains("namespace Spec"));
+        assert!(pr.contains("namespace Proof"));
+
+        // 2. Verify zero-annotation AST auto-matching against AnnealPrelude + `--emit-fixes`.
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"v14_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub fn tile_count(n: usize, tile: usize) -> usize {
+    n.div_ceil(tile)
+}
+
+pub fn midpoint(lo: usize, hi: usize) -> usize {
+    lo + (hi - lo) / 2
+}
+
+pub fn fee_bps(amount: u64, bps: u64) -> u64 {
+    (amount * bps) / 10_000
+}
+
+pub fn ring_next(head: usize, cap: usize) -> usize {
+    (head + 1) % cap
+}
+
+pub fn bounded_val(x: u64, lo: u64, hi: u64) -> u64 {
+    x.clamp(lo, hi)
+}
+
+pub fn alloc_unbounded(n: usize) -> Vec<u8> {
+    Vec::with_capacity(n)
+}
+
+pub fn wait_ready(ready: &AtomicBool, data: *const u64) -> u64 {
+    while !ready.load(Ordering::Relaxed) {}
+    unsafe { *data }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cargo/bin/cargo-anneal"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("cargo-anneal")),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+
+        let alg = run_algebraic_lean_proofs(&census.files, &census.type_index.unit_enums, &tc);
+        assert!(
+            alg.proved >= 5,
+            "zero-annotation AST auto-match must bind ceil_div_tile, bsearch, bps_fee, ring_buffer, clamp_bounds; got {:?}",
+            alg
+        );
+        assert_eq!(alg.failed, 0);
+
+        let loop_inv = run_loop_invariant_audit(&census.files, &census.type_index, &contracts, &tc, true);
+        let conc = run_concurrency_and_protocol_audit(&census.files, &census.type_index);
+        let extra = ScanExtraMetrics {
+            loop_invariants: loop_inv,
+            concurrency_protocol: conc,
+            ..ScanExtraMetrics::default()
+        };
+        let report = build_report(
+            tmp.path().to_string_lossy().into_owned(),
+            &["v14_demo".to_owned()],
+            0,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            extra,
+            None,
+            1,
+        );
+        let (diff, patch_cnt) = render_deterministic_fixes(tmp.path(), &report);
+        assert!(
+            patch_cnt >= 2,
+            "must emit deterministic fixes for unbounded Vec::with_capacity and ARM64 Ordering::Relaxed; got {patch_cnt}\n{diff}"
+        );
+        assert!(diff.contains(".min(1_048_576)"), "missing alloc cap fix:\n{diff}");
+        assert!(diff.contains("Ordering::Acquire"), "missing ARM64 Acquire fix:\n{diff}");
+
+        // 3. Verify `<think>`-wrapped LLM proof -> persistent `.anneal/proofs` -> 0-LLM cached `con-ron` replay!
+        if !tc.cargo_anneal_bin.is_file() {
+            return;
+        }
+        let proofs_dir = tmp.path().join(".anneal").join("proofs");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_spec = include_str!("../../assets/profile_v2/Spec.lean")
+            .replace("rust-path-v1::load_u32", "rust-path-v1::load_u32_ai");
+        let valid_proof = include_str!("../../assets/profile_v2/Proof.lean").to_owned();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 32_768];
+                let _ = stream.read(&mut req_buf);
+                let content = format!(
+                    "<think>Checking Lean 4.35.0 Profile v2 without Mathlib...</think>\n\
+                     ```lean Spec.lean\n{valid_spec}\n```\n```lean Proof.lean\n{valid_proof}\n```"
+                );
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "content": content } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let lib_src = "#![no_std]\npub unsafe fn load_u32_ai(p: *const u32) -> u32 { unsafe { *p } }\n";
+        let cfg = AiProveConfig {
+            enabled: true,
+            endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+            model: "qwen4-local".to_owned(),
+            proofs_dir: Some(proofs_dir.clone()),
+            max_iters: 2,
+            max_targets: 1,
+            ..AiProveConfig::default()
+        };
+        let first = test_run_llm_verify_loop(
+            &format!("http://{addr}/v1/chat/completions"),
+            &cfg,
+            lib_src,
+            true,
+            &tc,
+        );
+        let _ = server.join();
+        assert_eq!(first.outcome, AiProofOutcome::ProvenReceiptV3, "first run failed: {:?}", first);
+        assert_eq!(first.iterations_used, 1);
+
+        // Second run with NO network endpoint (`offline_only: true`): MUST hit `.anneal/proofs`
+        // and re-verify via real `con-ron` with 0 LLM calls!
+        let offline_cfg = AiProveConfig {
+            enabled: true,
+            offline_only: true,
+            endpoint: None,
+            proofs_dir: Some(proofs_dir),
+            max_iters: 1,
+            max_targets: 1,
+            ..AiProveConfig::default()
+        };
+        let second = test_run_llm_verify_loop("", &offline_cfg, lib_src, true, &tc);
+        assert_eq!(second.outcome, AiProofOutcome::ProvenReceiptV3, "cached replay failed: {:?}", second);
+        assert_eq!(second.iterations_used, 0, "cached replay must make 0 LLM calls");
+        assert!(second.detail.contains("0 LLM calls"), "got {:?}", second);
     }
 }

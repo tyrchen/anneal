@@ -140,9 +140,22 @@ For third-party or no-diff audits, place `struct_invariants` and
    - Write `@anneal:ensures`, `@anneal:decreases`, `@anneal:equiv`/`@anneal:idempotent`,
      `@anneal:float_domain`, `@anneal:transitions`, and `@anneal:requires_authz`
      on critical logic to prove functional correctness beyond crash-freedom.
-4. **Re-verify & Lock In Regressions**:
-   - Re-run `cargo anneal scan` until exit code is `0`.
-   - Emit regression tests with `--emit-tests` for every fixed counterexample.
+- **Offline auto-synthesis (on by default)**: `cargo anneal scan` automatically
+  runs deterministic loop-invariant synthesis, `bv_decide`-certified contract
+  suggestions, and zero-annotation AST matching against `AnnealPrelude`
+  (disable with `--no-auto-synth`; forbid outbound HTTP with `--offline`).
+- **Zero-trust LLM proof loop (`--ai-prove`)**: supports local `qwen4-rs` /
+  Ollama OpenAI-compatible endpoints (`--ai-endpoint`), Anthropic `/v1/messages`,
+  local Agent CLIs (`--ai-cmd "claude -p"` / `"codex exec"`), Tier-2 fallback
+  (`--ai-fallback-endpoint` / `--ai-fallback-cmd`), `<think>` tag stripping,
+  180s default timeout (`--ai-timeout`), and persistent `con-ron`-replayed
+  proof caching in `<repo>/.anneal/proofs`.
+- **Deterministic unified-diff fixes**: `--emit-fixes anneal-fixes.patch`
+  writes `git apply`-compatible patches for unbounded `Vec::with_capacity`,
+  ARM64 `Ordering::Relaxed`, and zero-dimension GPU dispatch guards.
+- **Re-verify & Lock In Regressions**:
+  - Re-run `cargo anneal scan` until exit code is `0`.
+  - Emit regression tests with `--emit-tests` for every fixed counterexample.
 
 ## Companion Skills
 

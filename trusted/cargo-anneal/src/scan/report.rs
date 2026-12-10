@@ -1324,10 +1324,11 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         );
         let _ = writeln!(
             out,
-            "  Attempted {} target(s) ({} total iter(s)): {} Receipt v3 proven, {} bv_decide-certified contract(s), {} exhausted",
+            "  Attempted {} target(s) ({} total iter(s)): {} Receipt v3 proven ({} cached), {} bv_decide-certified contract(s), {} exhausted",
             ai.targets_attempted,
             ai.total_iterations,
             ai.receipt_v3_proven,
+            ai.cached_proof_hits,
             ai.certified_contracts,
             ai.exhausted
         );
