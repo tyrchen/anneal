@@ -436,10 +436,10 @@
       <div class="release-panel">
         <div class="release-header">
           <div>
-            <span class="release-tag" id="rel-tag">v0.1.0-scan.2</span>
-            <span class="asset-meta" id="rel-date" style="margin-left:10px;">macOS ARM64 (aarch64-apple-darwin) · Slim Toolchain</span>
+            <span class="release-tag" id="rel-tag">v0.1.0-scan.3</span>
+            <span class="asset-meta" id="rel-date" style="margin-left:10px;">macOS ARM64 (aarch64-apple-darwin) · Slim Toolchain + Multi-Platform Installer</span>
           </div>
-          <a class="btn" id="rel-url" href="https://github.com/tyrchen/anneal/releases/tag/v0.1.0-scan.2" target="_blank" rel="noopener">
+          <a class="btn" id="rel-url" href="https://github.com/tyrchen/anneal/releases/tag/v0.1.0-scan.3" target="_blank" rel="noopener">
             <span data-i18n="en">Open Release Notes on GitHub ↗</span>
             <span data-i18n="zh">在 GitHub 查看完整 Release 说明 ↗</span>
           </a>
@@ -448,25 +448,25 @@
         <div class="asset-list" id="rel-assets">
           <div class="asset-row">
             <div>
-              <div class="asset-name">cargo-anneal-v0.1.0-scan.2-aarch64-apple-darwin.tar.gz</div>
+              <div class="asset-name">cargo-anneal-v0.1.0-scan.3-aarch64-apple-darwin.tar.gz</div>
               <div class="asset-meta">
-                <span data-i18n="en">6.7 MB · Standalone CLI binary (`cargo anneal scan`, `verify`, `inspect`) · SHA-256 verified</span>
-                <span data-i18n="zh">6.7 MB · 独立 CLI 二进制（含 `cargo anneal scan` / `verify` / `inspect`）· 附 SHA-256 校验</span>
+                <span data-i18n="en">~6.7 MB · Standalone CLI binary (`cargo anneal scan`, `verify`, `inspect`) with SARIF 2.1.0, `--emit-tests`, State-Machine Invariants, Assume-Guarantee &amp; Profile v2 Auto-Proofs</span>
+                <span data-i18n="zh">约 6.7 MB · 独立 CLI 二进制（支持 SARIF 2.1.0、`--emit-tests`、状态机不变量归纳证明、Assume-Guarantee 与 Profile v2 自动证明）</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.2/cargo-anneal-v0.1.0-scan.2-aarch64-apple-darwin.tar.gz">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/cargo-anneal-v0.1.0-scan.3-aarch64-apple-darwin.tar.gz">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
           <div class="asset-row">
             <div>
-              <div class="asset-name">anneal-toolchain-v0.1.0-scan.2-aarch64-apple-darwin.tar.zst</div>
+              <div class="asset-name">anneal-toolchain-v0.1.0-scan.3-aarch64-apple-darwin.tar.zst</div>
               <div class="asset-meta">
                 <span data-i18n="en">660 MiB · Slim cryptographically-intact macOS ARM64 bundle (`anneal-rustc-capture`, pinned `rustc`, SHA-256-locked Lean 4.35 `Init/Std/Lean`, `con-ron`, `cadical`)</span>
                 <span data-i18n="zh">660 MiB · 精简且密码学完整的 macOS ARM64 工具链（`anneal-rustc-capture`、固定版本 `rustc`、受 SHA-256 锁定的 Lean 4.35 `Init/Std/Lean`、`con-ron`、`cadical`）</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.2/anneal-toolchain-v0.1.0-scan.2-aarch64-apple-darwin.tar.zst">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/anneal-toolchain-v0.1.0-scan.3-aarch64-apple-darwin.tar.zst">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
@@ -478,7 +478,7 @@
                 <span data-i18n="zh">全部发布资产的 SHA-256 校验清单</span>
               </div>
             </div>
-            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.2/SHA256SUMS.txt">
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.3/SHA256SUMS.txt">
               <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
             </a>
           </div>
@@ -574,45 +574,45 @@
         <div class="card">
           <span class="tag">PILLAR 3</span>
           <h3>
-            <span data-i18n="en">Profile v2 Capture-Checked Scaffolds</span>
-            <span data-i18n="zh">Profile v2 捕获就绪度认证</span>
+            <span data-i18n="en">Profile v2 Auto-Proofs &amp; State Invariants</span>
+            <span data-i18n="zh">Profile v2 自动证明与状态机不变量</span>
           </h3>
           <p>
-            <span data-i18n="en">Stages standalone <code class="inline">unsafe</code> pointer/slice functions, certifies <code class="inline">mir_profile_version == 2</code> capture readiness, and emits starter <code class="inline">SpecsV2</code> + <code class="inline">MirSymExec.V2</code> bundles.</span>
-            <span data-i18n="zh">对 <code class="inline">unsafe</code> 指针/切片函数自动抽取独立 <code class="inline">lib.rs</code> 并实测认证 <code class="inline">mir_profile_version == 2</code>，生成开箱即用的 <code class="inline">SpecsV2</code> 证明脚手架。</span>
+            <span data-i18n="en">Auto-discharges untainted Profile v2 <code class="inline">SpecsV2</code> Receipt v3 proofs for raw-pointer <code class="inline">u32</code> loads &amp; ref/slice identities, and proves inductive struct state invariants (<code class="inline">Inv(self) ∧ req ⇒ Inv(self')</code>) via <code class="inline">bv_decide</code>.</span>
+            <span data-i18n="zh">为裸指针 <code class="inline">*const u32</code> 读取与共享引用/切片恒等函数自动签发无污染 Profile v2 Receipt v3，并用 <code class="inline">bv_decide</code> 归纳证明结构体构造与 <code class="inline">&amp;mut self</code> 状态机不变量。</span>
           </p>
         </div>
         <div class="card">
           <span class="tag">PILLAR 4</span>
           <h3>
-            <span data-i18n="en">SHA-256 Incremental Cache &amp; --diff PR Mode</span>
-            <span data-i18n="zh">SHA-256 增量缓存与 --diff PR 模式</span>
+            <span data-i18n="en">SARIF 2.1.0, --emit-tests &amp; --diff Cache</span>
+            <span data-i18n="zh">SARIF 2.1.0、回归测试生成与 --diff 缓存</span>
           </h3>
           <p>
-            <span data-i18n="en">Content-addressed caching cuts full-workspace re-scans to ~2–3 seconds. <code class="inline">--diff main</code> verifies only modified files plus their 1-hop callers.</span>
-            <span data-i18n="zh">基于内容哈希的原子缓存让全仓复扫提速至 2–3 秒；<code class="inline">--diff main</code> 仅验证 git 变更文件及其 1 跳调用者，秒级完成 PR 门禁。</span>
+            <span data-i18n="en">Emits GitHub Code Scanning SARIF 2.1.0 logs (<code class="inline">--sarif-out</code>), auto-generates compilable Rust regression <code class="inline">#[test]</code>s (<code class="inline">--emit-tests</code>), and caches proofs by SHA-256 for ~2–3s incremental scans.</span>
+            <span data-i18n="zh">原生输出 GitHub Code Scanning SARIF 2.1.0（<code class="inline">--sarif-out</code>）、自动生成可直接编译的 Rust 回归单测（<code class="inline">--emit-tests</code>），并结合 SHA-256 增量缓存实现秒级 PR 门禁。</span>
           </p>
         </div>
         <div class="card">
           <span class="tag">PILLAR 5</span>
           <h3>
-            <span data-i18n="en">Bounded Loop Unrolling &amp; Iterators</span>
-            <span data-i18n="zh">常量界循环展开与迭代器组合子</span>
+            <span data-i18n="en">Rust 2024 let-else, Struct Slices &amp; Loops</span>
+            <span data-i18n="zh">Rust 2024 let-else、结构体切片与循环展开</span>
           </h3>
           <p>
-            <span data-i18n="en">Unrolls constant-bound loops (≤ 16 iterations, including stateful accumulators) into acyclic DAGs, catches <code class="inline">chunks(0)</code>/<code class="inline">windows(0)</code>/<code class="inline">step_by(0)</code> panics, and checks <code class="inline">map().sum()</code>/<code class="inline">fold()</code>.</span>
-            <span data-i18n="zh">自动将 ≤16 次的常量界循环（含累加器）展开为无环 DAG 供 Lean 证明；检出 <code class="inline">chunks(0)</code>/<code class="inline">windows(0)</code> panic 及 <code class="inline">map/sum/fold</code> 溢出。</span>
+            <span data-i18n="en">Unrolls constant-bound loops &amp; struct-slice loops (<code class="inline">for item in items</code>), lowers <code class="inline">let Some(x) = ... else</code> and call-free <code class="inline">checked_*</code>/<code class="inline">saturating_*</code>/<code class="inline">div_ceil</code>, and catches <code class="inline">chunks(0)</code>/<code class="inline">map().sum()</code> panics.</span>
+            <span data-i18n="zh">支持 Rust 2024 <code class="inline">let-else</code>、结构体切片符号循环展开（<code class="inline">for item in items</code>）、<code class="inline">checked_*</code>/<code class="inline">saturating_*</code>/<code class="inline">div_ceil</code> 无调用下沉及 <code class="inline">chunks(0)</code> 越界检测。</span>
           </p>
         </div>
         <div class="card">
           <span class="tag">PILLAR 6</span>
           <h3>
-            <span data-i18n="en">Data ADTs, Generics &amp; Float Audit</span>
-            <span data-i18n="zh">带数据 ADT、泛型单态化与浮点审计</span>
+            <span data-i18n="en">Assume-Guarantee, ADTs &amp; Float Audit</span>
+            <span data-i18n="zh">Assume-Guarantee 契约传播、ADT 与浮点审计</span>
           </h3>
           <p>
-            <span data-i18n="en">Projects data-carrying enum <code class="inline">match</code> arms into constrained tags + scalar payloads, monomorphizes generic slice/buffer helpers (<code class="inline">size_of::&lt;T&gt;()</code>), and audits IEEE-754 float safety.</span>
-            <span data-i18n="zh">支持带载荷 Enum ADT 的 <code class="inline">match</code> 标签/字段投影、泛型函数调用点单态化（折叠 <code class="inline">size_of::&lt;T&gt;()</code>），以及独立 IEEE-754 浮点对抗审计。</span>
+            <span data-i18n="en">Propagates callee <code class="inline">@anneal:ensures</code> &amp; <code class="inline">.max()</code>/<code class="inline">.clamp()</code> summaries into callers, projects data-carrying enum ADTs, monomorphizes generics, and audits IEEE-754 float safety.</span>
+            <span data-i18n="zh">跨函数传播 <code class="inline">@anneal:ensures</code> 与 <code class="inline">.max()</code>/<code class="inline">.clamp()</code> 范围摘要、支持带载荷 Enum ADT 与泛型单态化，并提供独立 IEEE-754 浮点对抗审计。</span>
           </p>
         </div>
       </div>
@@ -650,8 +650,11 @@ curl -fsSL https://tyrchen.github.io/anneal/install.sh | ANNEAL_SKIP_TOOLCHAIN=1
           <pre><code># Full workspace scan (auto-caches results in ~/.cache/anneal)
 cargo anneal scan /path/to/your-rust-repo
 
-# Fast PR diff mode (changed files + 1-hop callers)
-cargo anneal scan /path/to/your-rust-repo --diff main
+# Fast PR diff mode + GitHub Code Scanning SARIF 2.1.0 + regression tests
+cargo anneal scan /path/to/your-rust-repo \
+  --diff main \
+  --sarif-out anneal.sarif \
+  --emit-tests tests/anneal_regressions.rs
 
 # Filter to specific workspace crate(s) &amp; export JSON
 cargo anneal scan . --crate my-core --report-out scan.json</code></pre>
@@ -711,8 +714,11 @@ cargo anneal inspect ./anneal-receipts/*/receipt.json</code></pre>
             <tr><td><code class="inline">--emit-v2-scaffolds</code></td><td><span data-i18n="en">Certify Profile v2 capture readiness and emit <code class="inline">SpecsV2</code> starter bundles for <code class="inline">unsafe</code> functions.</span><span data-i18n="zh">认证 <code class="inline">unsafe</code> 函数的 Profile v2 捕获就绪度并生成 <code class="inline">SpecsV2</code> 证明脚手架。</span></td></tr>
             <tr><td><code class="inline">--contracts &lt;PATH&gt;</code></td><td><span data-i18n="en">Load external JSON contract overlay (defaults to <code class="inline">&lt;repo&gt;/.anneal-scan.json</code>).</span><span data-i18n="zh">加载外部 JSON 契约叠加文件（默认自动读取仓库根目录 <code class="inline">.anneal-scan.json</code>）。</span></td></tr>
             <tr><td><code class="inline">--cache-dir / --no-cache</code></td><td><span data-i18n="en">Override or disable the SHA-256 content-addressed incremental verification cache.</span><span data-i18n="zh">自定义或关闭 SHA-256 内容寻址增量验证缓存。</span></td></tr>
+            <tr><td><code class="inline">--format sarif / --sarif-out &lt;PATH&gt;</code></td><td><span data-i18n="en">Emit SARIF 2.1.0 diagnostics for GitHub Code Scanning and IDE inline annotations.</span><span data-i18n="zh">输出 SARIF 2.1.0 报告，直接对接 GitHub Code Scanning 与 IDE 问题面板。</span></td></tr>
+            <tr><td><code class="inline">--emit-tests &lt;PATH&gt;</code></td><td><span data-i18n="en">Generate compilable Rust regression <code class="inline">#[test]</code> functions pre-filled with exact counterexamples.</span><span data-i18n="zh">自动生成可直接编译的 Rust 回归 <code class="inline">#[test]</code> 代码，内含每个反例的精确触发输入。</span></td></tr>
+            <tr><td><code class="inline">--no-state-machine / --no-v2-auto</code></td><td><span data-i18n="en">Toggle inductive struct state-machine invariant proofs or automated Profile v2 proofs.</span><span data-i18n="zh">按需关闭结构体状态机不变量归纳证明或 Profile v2 自动证明通道。</span></td></tr>
             <tr><td><code class="inline">--no-smt / --no-float-audit</code></td><td><span data-i18n="en">Toggle auxiliary Lean 4 <code class="inline">bv_decide</code> SMT pass or IEEE-754 float safety auditor.</span><span data-i18n="zh">按需关闭辅助 Lean 4 <code class="inline">bv_decide</code> SMT 通道或 IEEE-754 浮点审计。</span></td></tr>
-            <tr><td><code class="inline">--format json --report-out</code></td><td><span data-i18n="en">Emit structured machine-readable JSON report (Exit 0 = clean, 1 = bugs found, 2 = error).</span><span data-i18n="zh">输出结构化 JSON 报告（退出码 0 = 无 Bug，1 = 检出已证伪 Bug，2 = 工具错误）。</span></td></tr>
+            <tr><td><code class="inline">--format json --report-out</code></td><td><span data-i18n="en">Emit structured machine-readable JSON report (Exit 0 = clean, 1 = bugs/invariant violations found, 2 = error).</span><span data-i18n="zh">输出结构化 JSON 报告（退出码 0 = 无 Bug，1 = 检出已证伪 Bug 或状态不变量违背，2 = 工具错误）。</span></td></tr>
           </tbody>
         </table>
       </div>
@@ -747,20 +753,20 @@ cargo anneal inspect ./anneal-receipts/*/receipt.json</code></pre>
             <tr>
               <td><strong>qwen4-rs</strong> <span class="asset-meta">(LLM engine + Metal/MLX)</span></td>
               <td class="num">10 / 828</td>
-              <td class="num">238 (28.7%)</td>
-              <td class="num">187 (22.6%)</td>
-              <td class="num highlight">181</td>
-              <td class="num highlight">21</td>
+              <td class="num">257 (31.0%)</td>
+              <td class="num">191 (23.1%)</td>
+              <td class="num highlight">182</td>
+              <td class="num highlight">20</td>
               <td class="num">3.35s</td>
               <td class="num highlight">0 warnings</td>
             </tr>
             <tr>
               <td><strong>skvm-rs</strong> <span class="asset-meta">(Agent VM + JIT compiler)</span></td>
               <td class="num">13 / 648</td>
+              <td class="num">83 (12.8%)</td>
               <td class="num">75 (11.6%)</td>
-              <td class="num">71 (11.0%)</td>
-              <td class="num highlight">60</td>
-              <td class="num highlight">3</td>
+              <td class="num highlight">64</td>
+              <td class="num highlight">4</td>
               <td class="num">1.82s</td>
               <td class="num highlight">0 warnings</td>
             </tr>
