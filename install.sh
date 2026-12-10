@@ -4,7 +4,7 @@
 set -eu
 
 REPO="tyrchen/anneal"
-DEFAULT_VERSION="v0.1.0-scan.1"
+DEFAULT_VERSION="v0.1.0-scan.2"
 VERSION="${ANNEAL_VERSION:-$DEFAULT_VERSION}"
 BIN_DIR="${ANNEAL_BIN_DIR:-$HOME/.cargo/bin}"
 TOOLCHAIN_SLUG="508df05c03b44c6e3be20f26cba2f6f63eded2232fe376fbfb3bc8dc1415fa15"
@@ -67,7 +67,7 @@ if command -v xattr >/dev/null 2>&1; then
 fi
 say "    Installed: $BIN_DIR/cargo-anneal"
 
-# 2. Download & unpack prebuilt macOS ARM64 toolchain bundle (~1.1 GB)
+# 2. Download & unpack slim prebuilt macOS ARM64 toolchain bundle (~660 MiB)
 if [ "$SKIP_TOOLCHAIN" = "1" ]; then
   say "==> Skipping toolchain bundle (ANNEAL_SKIP_TOOLCHAIN=1)."
 elif [ -x "$TOOLCHAIN_ROOT/$TOOLCHAIN_SLUG/lean/bin/lean" ] \
@@ -81,7 +81,7 @@ else
     err "zstd is required to unpack the toolchain bundle. Install it with: brew install zstd"
   fi
   TC_ARCHIVE="anneal-toolchain-${VERSION}-aarch64-apple-darwin.tar.zst"
-  say "==> Downloading prebuilt macOS ARM64 toolchain ($TC_ARCHIVE, ~1.1 GB) ..."
+  say "==> Downloading slim macOS ARM64 toolchain ($TC_ARCHIVE, ~660 MiB) ..."
   curl -fL --progress-bar "$BASE_URL/$TC_ARCHIVE" -o "$TMP_DIR/$TC_ARCHIVE"
   curl -fsSL "$BASE_URL/${TC_ARCHIVE}.sha256" -o "$TMP_DIR/${TC_ARCHIVE}.sha256"
 
