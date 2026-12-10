@@ -18,9 +18,12 @@ use super::{
     caller_obligations::{CallerObligationSummary, CallerObligationVerdict},
     concurrency::ConcurrencyProtocolSummary,
     float_audit::{FloatAuditSummary, FloatFindingKind},
+    gpu_ffi::GpuFfiSummary,
     isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
     loop_invariants::{LoopInvariantSummary, LoopInvariantVerdict},
     prove::{FunctionVerdict, VerifiedFunctionReport},
+    relational::{RelationalSummary, RelationalVerdict},
+    security_flow::{SecurityFindingKind, SecurityFlowSummary},
     state_machine::{StateInvariantVerdict, StateMachineSummary},
     v2_prove::{UnsafeMemoryVerdict, V2AutoSummary},
 };
@@ -44,6 +47,9 @@ pub struct ScanExtraMetrics {
     pub caller_obligations: CallerObligationSummary,
     pub loop_invariants: LoopInvariantSummary,
     pub concurrency_protocol: ConcurrencyProtocolSummary,
+    pub relational: RelationalSummary,
+    pub security_flow: SecurityFlowSummary,
+    pub gpu_ffi: GpuFfiSummary,
     pub critical_logic_functions: usize,
     pub pure_glue_io_functions: usize,
     pub critical_isolated_functions: usize,
@@ -106,10 +112,25 @@ pub struct ScanSummary {
     pub caller_obligations_violated: usize,
     pub loop_invariants_proven: usize,
     pub loop_invariants_refuted: usize,
+    pub termination_proved: usize,
+    pub alloc_bounds_proved: usize,
+    pub alloc_bounds_refuted: usize,
+    pub relational_proved: usize,
+    pub relational_refuted: usize,
+    pub security_findings: usize,
+    pub authz_contracts_proved: usize,
+    pub float_interval_proved: usize,
+    pub float_interval_failed: usize,
     pub sync_locks_across_await: usize,
     pub lock_order_cycles: usize,
+    pub weak_atomic_orderings: usize,
+    pub channel_liveness_risks: usize,
     pub transitions_proved: usize,
     pub illegal_transitions: usize,
+    pub abi_layouts_proved: usize,
+    pub abi_mismatches: usize,
+    pub gpu_dispatches_proved: usize,
+    pub gpu_dispatches_refuted: usize,
     pub unsafe_ops_proved: usize,
     pub unsafe_ops_refuted: usize,
     pub v2_scaffolds_emitted: usize,
@@ -145,6 +166,9 @@ pub struct RepoScanReport {
     pub caller_obligations: CallerObligationSummary,
     pub loop_invariants: LoopInvariantSummary,
     pub concurrency_protocol: ConcurrencyProtocolSummary,
+    pub relational: RelationalSummary,
+    pub security_flow: SecurityFlowSummary,
+    pub gpu_ffi: GpuFfiSummary,
     pub v2_auto_proofs: V2AutoSummary,
     pub ai_prove: AiProveSummary,
 }
@@ -332,10 +356,25 @@ pub fn build_report(
         caller_obligations_violated: extra.caller_obligations.violated,
         loop_invariants_proven: extra.loop_invariants.proven_inductive,
         loop_invariants_refuted: extra.loop_invariants.refuted,
+        termination_proved: extra.loop_invariants.termination_proved,
+        alloc_bounds_proved: extra.loop_invariants.alloc_bounds_proved,
+        alloc_bounds_refuted: extra.loop_invariants.alloc_bounds_refuted,
+        relational_proved: extra.relational.proved,
+        relational_refuted: extra.relational.refuted,
+        security_findings: extra.security_flow.findings.len(),
+        authz_contracts_proved: extra.security_flow.authz_contracts_proved,
+        float_interval_proved: extra.float_audit.interval_proofs_proved,
+        float_interval_failed: extra.float_audit.interval_proofs_failed,
         sync_locks_across_await: extra.concurrency_protocol.sync_locks_across_await.len(),
         lock_order_cycles: extra.concurrency_protocol.lock_order_cycles.len(),
+        weak_atomic_orderings: extra.concurrency_protocol.weak_atomic_orderings.len(),
+        channel_liveness_risks: extra.concurrency_protocol.channel_liveness_risks.len(),
         transitions_proved: extra.concurrency_protocol.transitions_proved,
         illegal_transitions: extra.concurrency_protocol.illegal_transitions.len(),
+        abi_layouts_proved: extra.gpu_ffi.abi_layouts_proved,
+        abi_mismatches: extra.gpu_ffi.abi_mismatches,
+        gpu_dispatches_proved: extra.gpu_ffi.gpu_dispatches_proved,
+        gpu_dispatches_refuted: extra.gpu_ffi.gpu_dispatches_refuted,
         unsafe_ops_proved: extra.v2_auto_proofs.unsafe_ops_proved,
         unsafe_ops_refuted: extra.v2_auto_proofs.unsafe_ops_refuted,
         v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
@@ -354,7 +393,7 @@ pub fn build_report(
     };
 
     RepoScanReport {
-        schema_version: 5,
+        schema_version: 6,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -368,6 +407,9 @@ pub fn build_report(
         caller_obligations: extra.caller_obligations,
         loop_invariants: extra.loop_invariants,
         concurrency_protocol: extra.concurrency_protocol,
+        relational: extra.relational,
+        security_flow: extra.security_flow,
+        gpu_ffi: extra.gpu_ffi,
         v2_auto_proofs: extra.v2_auto_proofs,
         ai_prove: extra.ai_prove,
     }
@@ -381,15 +423,28 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         || s.state_invariants_violated > 0
         || s.caller_obligations_violated > 0
         || s.loop_invariants_refuted > 0
+        || s.alloc_bounds_refuted > 0
+        || s.relational_refuted > 0
+        || s.security_findings > 0
+        || s.float_interval_failed > 0
         || s.sync_locks_across_await > 0
         || s.lock_order_cycles > 0
+        || s.weak_atomic_orderings > 0
+        || s.channel_liveness_risks > 0
         || s.illegal_transitions > 0
+        || s.abi_mismatches > 0
+        || s.gpu_dispatches_refuted > 0
         || s.unsafe_ops_refuted > 0;
     let has_any_proof = s.lean_verified_total > 0
         || s.v2_verified_count > 0
         || s.caller_obligations_proven > 0
         || s.loop_invariants_proven > 0
+        || s.relational_proved > 0
+        || s.authz_contracts_proved > 0
+        || s.float_interval_proved > 0
         || s.transitions_proved > 0
+        || s.abi_layouts_proved > 0
+        || s.gpu_dispatches_proved > 0
         || s.unsafe_ops_proved > 0;
     let badge = if has_any_bug {
         "[BUGS FOUND]"
@@ -872,6 +927,195 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 tr.to_state,
                 tr.illegal_from_states.join(", ")
             );
+        }
+        for wa in &cp.weak_atomic_orderings {
+            let _ = writeln!(
+                out,
+                "  [ARM64-ATOMIC] {}:{} `{}` — {}",
+                wa.rel_path, wa.line, wa.qual_name, wa.detail
+            );
+        }
+        for ch in &cp.channel_liveness_risks {
+            let _ = writeln!(
+                out,
+                "  [CHANNEL-LIVENESS] {}:{} `{}` — {}",
+                ch.rel_path, ch.line, ch.qual_name, ch.detail
+            );
+        }
+    }
+
+    if report.loop_invariants.alloc_bounds_checked > 0 {
+        let li = &report.loop_invariants;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "ALLOCATION / CAPACITY DOS BOUNDS (Lean 4 bv_decide):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} allocation site(s): {} PROVED BOUNDED, {} UNBOUNDED RISK",
+            li.alloc_bounds_checked, li.alloc_bounds_proved, li.alloc_bounds_refuted
+        );
+        for a in &li.alloc_checks {
+            if !a.bounded_proved {
+                let ce = a
+                    .counterexample
+                    .as_ref()
+                    .map(|c| format!(" [witness: ({})]", c.args))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  [UNBOUNDED-ALLOC] {}:{} `{}` `{}`{ce}",
+                    a.rel_path, a.line, a.qual_name, a.alloc_expr
+                );
+            }
+        }
+    }
+
+    if report.relational.properties_checked > 0 {
+        let rel = &report.relational;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "RELATIONAL & HYPERPROPERTY PROOFS (Lean 4 bv_decide equiv/idempotent/roundtrip/monotonic):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} propert(ies): {} PROVED, {} REFUTED, {} inconclusive",
+            rel.properties_checked, rel.proved, rel.refuted, rel.inconclusive
+        );
+        for r in &rel.results {
+            match r.verdict {
+                RelationalVerdict::Proved => {
+                    let _ = writeln!(
+                        out,
+                        "  [REL-PROVED] {}:{} `{}` ({:?}): {}",
+                        r.rel_path, r.line, r.qual_name, r.kind, r.property_desc
+                    );
+                }
+                RelationalVerdict::Refuted => {
+                    let ce = r
+                        .counterexample
+                        .as_ref()
+                        .map(|c| format!(" [witness: ({})]", c.args))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  [REL-REFUTED] {}:{} `{}` ({:?}): {}{ce}",
+                        r.rel_path, r.line, r.qual_name, r.kind, r.property_desc
+                    );
+                }
+                RelationalVerdict::Inconclusive if verbose => {
+                    let _ = writeln!(
+                        out,
+                        "  [REL-INCONCLUSIVE] {}:{} `{}` ({:?})",
+                        r.rel_path, r.line, r.qual_name, r.kind
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !report.security_flow.findings.is_empty() || report.security_flow.authz_contracts_checked > 0 {
+        let sf = &report.security_flow;
+        let _ = writeln!(out);
+        let _ = writeln!(out, "SECURITY INFORMATION-FLOW & AUTHZ AUDIT:");
+        let _ = writeln!(
+            out,
+            "  Secrets tracked: {} | Taint sources: {} | AuthZ contracts: {}/{} proved | Findings: {}",
+            sf.secret_sources_tracked,
+            sf.taint_sources_tracked,
+            sf.authz_contracts_proved,
+            sf.authz_contracts_checked,
+            sf.findings.len()
+        );
+        for f in &sf.findings {
+            let tag = match f.kind {
+                SecurityFindingKind::SecretLeak => "SECRET-LEAK",
+                SecurityFindingKind::TimingSideChannel => "TIMING-SIDE-CHANNEL",
+                SecurityFindingKind::TaintUnsanitized => "TAINT-UNSANITIZED",
+                SecurityFindingKind::MissingAuthzGuard => "MISSING-AUTHZ",
+            };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` — {}",
+                f.rel_path, f.line, f.qual_name, f.detail
+            );
+        }
+    }
+
+    if report.float_audit.interval_proofs_checked > 0 {
+        let fa = &report.float_audit;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "FORMAL IEEE-754 INTERVAL ARITHMETIC PROOFS (sound outward-rounded enclosures):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} interval propert(ies): {} PROVED, {} FAILED",
+            fa.interval_proofs_checked, fa.interval_proofs_proved, fa.interval_proofs_failed
+        );
+        for ip in &fa.interval_proofs {
+            let tag = if ip.proved { "FP-INTERVAL-PROVED" } else { "FP-INTERVAL-FAILED" };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` {} -> {} ({})",
+                ip.rel_path, ip.line, ip.qual_name, ip.property, ip.output_interval, ip.detail
+            );
+        }
+    }
+
+    if report.gpu_ffi.abi_layouts_checked > 0 || report.gpu_ffi.gpu_dispatches_checked > 0 {
+        let gf = &report.gpu_ffi;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "RUST <-> METAL/CUDA/C FFI ABI LAYOUT & GPU DISPATCH VERIFICATION:"
+        );
+        let _ = writeln!(
+            out,
+            "  Foreign files: {} ({} structs) | Rust #[repr(C)]: {} | ABI layouts: {}/{} PROVED ({} mismatch) | Dispatches: {}/{} PROVED ({} refuted)",
+            gf.foreign_files_scanned,
+            gf.foreign_structs_parsed,
+            gf.rust_repr_c_structs,
+            gf.abi_layouts_proved,
+            gf.abi_layouts_checked,
+            gf.abi_mismatches,
+            gf.gpu_dispatches_proved,
+            gf.gpu_dispatches_checked,
+            gf.gpu_dispatches_refuted
+        );
+        for ab in &gf.abi_results {
+            if !ab.proved_equal {
+                let detail = ab.mismatch_detail.as_deref().unwrap_or("layout mismatch");
+                let _ = writeln!(
+                    out,
+                    "  [ABI-MISMATCH] {}:{} `{}` vs {}: `{}` — {detail}",
+                    ab.rust_rel_path, ab.rust_line, ab.rust_struct, ab.foreign_rel_path, ab.foreign_struct
+                );
+            } else if verbose {
+                let _ = writeln!(
+                    out,
+                    "  [ABI-PROVED] {}:{} `{}` == {}: `{}` ({} bytes, align {}, {} fields)",
+                    ab.rust_rel_path, ab.rust_line, ab.rust_struct, ab.foreign_rel_path, ab.foreign_struct, ab.rust_size, ab.rust_align, ab.field_count
+                );
+            }
+        }
+        for dp in &gf.dispatch_results {
+            if !dp.proved_safe {
+                let ce = dp
+                    .counterexample
+                    .as_ref()
+                    .map(|c| format!(" [witness: ({})]", c.args))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  [GPU-DISPATCH-UB] {}:{} `{}` threadgroup `{}`{ce}",
+                    dp.rel_path, dp.line, dp.qual_name, dp.threadgroup_expr
+                );
+            }
         }
     }
 

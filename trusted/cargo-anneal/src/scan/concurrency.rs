@@ -73,6 +73,26 @@ pub struct IllegalStateTransition {
     pub to_state: String,
 }
 
+/// An ARM64 weak-memory atomic ordering violation (`Relaxed` used for publish/subscribe).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WeakAtomicOrdering {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub qual_name: String,
+    pub detail: String,
+}
+
+/// A channel / actor liveness violation (blocking send under sync lock, or premature oneshot drop).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelLivenessRisk {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub qual_name: String,
+    pub detail: String,
+}
+
 /// Aggregated concurrency & state-transition protocol verification summary.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConcurrencyProtocolSummary {
@@ -84,6 +104,8 @@ pub struct ConcurrencyProtocolSummary {
     pub transitions_checked: usize,
     pub transitions_proved: usize,
     pub illegal_transitions: Vec<IllegalStateTransition>,
+    pub weak_atomic_orderings: Vec<WeakAtomicOrdering>,
+    pub channel_liveness_risks: Vec<ChannelLivenessRisk>,
 }
 
 impl ConcurrencyProtocolSummary {
@@ -91,6 +113,8 @@ impl ConcurrencyProtocolSummary {
         self.sync_locks_across_await.len()
             + self.lock_order_cycles.len()
             + self.illegal_transitions.len()
+            + self.weak_atomic_orderings.len()
+            + self.channel_liveness_risks.len()
     }
 }
 
@@ -122,6 +146,8 @@ pub fn run_concurrency_and_protocol_audit(
                 &mut summary.sync_locks_across_await,
                 &mut reported_awaits,
             );
+            audit_weak_atomic_ordering(func, &mut summary.weak_atomic_orderings);
+            audit_channel_liveness(func, &mut summary.channel_liveness_risks);
         }
     }
 
@@ -1044,5 +1070,203 @@ fn expr_always_exits(expr: &Expr) -> bool {
             .last()
             .is_some_and(|s| matches!(s.ident.to_string().as_str(), "panic" | "unreachable")),
         _ => false,
+    }
+}
+
+// =========================================================================
+// ARM64 Weak-Memory Atomic Ordering Audit (`Ordering::Relaxed` pub/sub)
+// =========================================================================
+
+fn audit_weak_atomic_ordering(func: &DiscoveredFunction, out: &mut Vec<WeakAtomicOrdering>) {
+    let fblock = &func.block;
+    let body_src = quote!(#fblock).to_string();
+    if !body_src.contains("Relaxed") {
+        return;
+    }
+    scan_block_atomics(func, &func.block, out);
+}
+
+fn scan_block_atomics(
+    func: &DiscoveredFunction,
+    block: &syn::Block,
+    out: &mut Vec<WeakAtomicOrdering>,
+) {
+    let mut saw_shared_write = false;
+    let mut saw_relaxed_guard_line: Option<usize> = None;
+
+    for stmt in &block.stmts {
+        let stmt_src = quote!(#stmt).to_string();
+        // 1. Detect publish pattern: non-atomic/unsafe write followed by `.store(..., Ordering::Relaxed)`
+        if stmt_has_relaxed_store(stmt) && saw_shared_write {
+            let line = stmt_start_line(stmt, func.line);
+            out.push(WeakAtomicOrdering {
+                crate_name: func.crate_name.clone(),
+                rel_path: func.rel_path.clone(),
+                line,
+                qual_name: func.qual_name.clone(),
+                detail: "atomic `.store(..., Ordering::Relaxed)` follows a shared/unsafe write; use `Ordering::Release` to prevent ARM64 store-store reordering".to_owned(),
+            });
+            saw_shared_write = false;
+        } else if stmt_writes_shared_or_unsafe(stmt) {
+            saw_shared_write = true;
+        }
+
+        // 2. Detect subscribe pattern: `while !flag.load(Ordering::Relaxed) {}` followed by shared/unsafe read
+        if let Stmt::Expr(Expr::While(ew), _) = stmt {
+            let c = &ew.cond;
+            let cs = quote!(#c).to_string();
+            if cs.contains("load") && cs.contains("Relaxed") {
+                saw_relaxed_guard_line = Some(ew.while_token.span.start().line);
+            }
+        } else if let Stmt::Expr(Expr::If(eif), _) = stmt {
+            let c = &eif.cond;
+            let cs = quote!(#c).to_string();
+            if cs.contains("load") && cs.contains("Relaxed") {
+                let tb = &eif.then_branch;
+                let tbs = quote!(#tb).to_string();
+                if tbs.contains("unsafe") || tbs.contains("get_unchecked") {
+                    out.push(WeakAtomicOrdering {
+                        crate_name: func.crate_name.clone(),
+                        rel_path: func.rel_path.clone(),
+                        line: eif.if_token.span.start().line,
+                        qual_name: func.qual_name.clone(),
+                        detail: "atomic `.load(Ordering::Relaxed)` guards shared/unsafe memory access; use `Ordering::Acquire` to prevent ARM64 load-load reordering".to_owned(),
+                    });
+                }
+            }
+            scan_block_atomics(func, &eif.then_branch, out);
+        } else if let Some(guard_line) = saw_relaxed_guard_line
+            && (stmt_src.contains("unsafe") || stmt_src.contains("self ."))
+        {
+            out.push(WeakAtomicOrdering {
+                crate_name: func.crate_name.clone(),
+                rel_path: func.rel_path.clone(),
+                line: guard_line,
+                qual_name: func.qual_name.clone(),
+                detail: "spin-wait on `.load(Ordering::Relaxed)` precedes shared/unsafe read; use `Ordering::Acquire` on ARM64 weak memory".to_owned(),
+            });
+            saw_relaxed_guard_line = None;
+        }
+    }
+}
+
+fn stmt_has_relaxed_store(stmt: &Stmt) -> bool {
+    let s = quote!(#stmt).to_string();
+    s.contains(". store (") && s.contains("Relaxed")
+}
+
+fn stmt_writes_shared_or_unsafe(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::Unsafe(_), _) => true,
+        Stmt::Expr(Expr::Assign(ea), _) => {
+            matches!(ea.left.as_ref(), Expr::Unary(_) | Expr::Index(_) | Expr::Field(_))
+        }
+        _ => {
+            let s = quote!(#stmt).to_string();
+            s.contains("unsafe {") && (s.contains("write (") || s.contains("* "))
+        }
+    }
+}
+
+fn stmt_start_line(stmt: &Stmt, fallback: usize) -> usize {
+    match stmt {
+        Stmt::Expr(Expr::MethodCall(mc), _) => mc.method.span().start().line,
+        Stmt::Expr(Expr::Call(ec), _) => ec.paren_token.span.open().start().line,
+        Stmt::Expr(Expr::If(eif), _) => eif.if_token.span.start().line,
+        _ => fallback,
+    }
+}
+
+// =========================================================================
+// Channel & Actor Liveness Audit (Blocking send under sync lock)
+// =========================================================================
+
+fn audit_channel_liveness(func: &DiscoveredFunction, out: &mut Vec<ChannelLivenessRisk>) {
+    let fblock = &func.block;
+    let body_src = quote!(#fblock).to_string();
+    if !body_src.contains(". send (") && !body_src.contains(". send_async (") {
+        return;
+    }
+    let mut held_sync: Vec<(String, String)> = Vec::new();
+    scan_block_channel_lock(func, &func.block, &mut held_sync, out);
+}
+
+fn scan_block_channel_lock(
+    func: &DiscoveredFunction,
+    block: &syn::Block,
+    held_sync: &mut Vec<(String, String)>,
+    out: &mut Vec<ChannelLivenessRisk>,
+) {
+    let base = held_sync.len();
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Local(loc) => {
+                if let Some(init) = &loc.init {
+                    if let Some((lock_name, true, _)) =
+                        extract_lock_acquisition(&init.expr, func.impl_type.as_deref())
+                        && let Some(gvar) = extract_pat_ident(&loc.pat)
+                    {
+                        held_sync.push((gvar, lock_name));
+                    } else {
+                        scan_expr_channel_lock(func, &init.expr, held_sync, out);
+                    }
+                }
+            }
+            Stmt::Expr(expr, _) => {
+                if let Some(dropped) = extract_drop_var(expr) {
+                    held_sync.retain(|(g, _)| g != &dropped);
+                    continue;
+                }
+                scan_expr_channel_lock(func, expr, held_sync, out);
+            }
+            _ => {}
+        }
+    }
+    held_sync.truncate(base);
+}
+
+fn scan_expr_channel_lock(
+    func: &DiscoveredFunction,
+    expr: &Expr,
+    held_sync: &mut Vec<(String, String)>,
+    out: &mut Vec<ChannelLivenessRisk>,
+) {
+    match expr {
+        Expr::MethodCall(mc) => {
+            let m = mc.method.to_string();
+            if matches!(m.as_str(), "send" | "send_async")
+                && mc.args.len() == 1
+                && !held_sync.is_empty()
+            {
+                let locks: Vec<&str> = held_sync.iter().map(|(_, l)| l.as_str()).collect();
+                out.push(ChannelLivenessRisk {
+                    crate_name: func.crate_name.clone(),
+                    rel_path: func.rel_path.clone(),
+                    line: mc.method.span().start().line,
+                    qual_name: func.qual_name.clone(),
+                    detail: format!(
+                        "blocking channel `.{m}(...)` invoked while holding synchronous lock(s) [{}] (bounded-channel backpressure deadlock risk; drop guard before sending)",
+                        locks.join(", ")
+                    ),
+                });
+            }
+            scan_expr_channel_lock(func, &mc.receiver, held_sync, out);
+            for a in &mc.args {
+                scan_expr_channel_lock(func, a, held_sync, out);
+            }
+        }
+        Expr::Block(eb) => scan_block_channel_lock(func, &eb.block, held_sync, out),
+        Expr::If(eif) => {
+            let mut th = held_sync.clone();
+            scan_block_channel_lock(func, &eif.then_branch, &mut th, out);
+            if let Some((_, eb)) = &eif.else_branch {
+                let mut eh = held_sync.clone();
+                scan_expr_channel_lock(func, eb, &mut eh, out);
+            }
+        }
+        Expr::Await(ea) => scan_expr_channel_lock(func, &ea.base, held_sync, out),
+        Expr::Try(et) => scan_expr_channel_lock(func, &et.expr, held_sync, out),
+        Expr::Paren(ep) => scan_expr_channel_lock(func, &ep.expr, held_sync, out),
+        _ => {}
     }
 }

@@ -17,13 +17,16 @@ pub mod concurrency;
 pub mod contracts;
 pub mod discovery;
 pub mod float_audit;
+pub mod gpu_ffi;
 pub mod isolate;
 pub mod kani_export;
 pub mod loop_invariants;
 pub mod probe;
 pub mod prove;
+pub mod relational;
 pub mod report;
 pub mod sarif;
+pub mod security_flow;
 mod slice_l4;
 pub mod smt_bv;
 pub mod state_machine;
@@ -51,6 +54,7 @@ use self::{
     contracts::ContractBook,
     discovery::{RiskClass, discover_repo},
     float_audit::{FloatAuditSummary, run_float_audit},
+    gpu_ffi::run_gpu_ffi_audit,
     isolate::{IsolatedFunction, isolate_repo},
     kani_export::write_kani_harnesses,
     loop_invariants::{LoopInvariantSummary, run_loop_invariant_audit},
@@ -58,8 +62,10 @@ use self::{
         BatchRunOutput, FunctionVerdict, ScanToolchain, V2ScaffoldSummary,
         emit_profile_v2_scaffolds, run_batch,
     },
+    relational::{RelationalSummary, run_relational_audit},
     report::{ScanExtraMetrics, build_report, render_human_report},
     sarif::render_sarif_report,
+    security_flow::run_security_flow_audit,
     state_machine::{StateMachineSummary, run_state_machine_audit},
     summaries::FunctionSummaryBook,
     testgen::write_regression_tests,
@@ -455,6 +461,22 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
 
     let concurrency_protocol = run_concurrency_and_protocol_audit(&census.files, &census.type_index);
 
+    let relational = if !args.no_smt {
+        run_relational_audit(&census.files, &census.type_index, &toolchain)
+    } else {
+        RelationalSummary::default()
+    };
+
+    let security_flow = run_security_flow_audit(&census.files);
+
+    let gpu_ffi = run_gpu_ffi_audit(
+        &census.repo_root,
+        &census.files,
+        &census.type_index,
+        &contract_book,
+        &toolchain,
+    );
+
     let v2_auto_proofs = if !args.no_v2_auto {
         run_v2_auto_proofs(&census.files, &census.type_index, &contract_book, &toolchain)
     } else {
@@ -572,6 +594,9 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         caller_obligations,
         loop_invariants,
         concurrency_protocol,
+        relational,
+        security_flow,
+        gpu_ffi,
         v2_auto_proofs,
         critical_logic_functions,
         pure_glue_io_functions,
@@ -660,9 +685,17 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         || s.state_invariants_violated > 0
         || s.caller_obligations_violated > 0
         || s.loop_invariants_refuted > 0
+        || s.alloc_bounds_refuted > 0
+        || s.relational_refuted > 0
+        || s.security_findings > 0
+        || s.float_interval_failed > 0
         || s.sync_locks_across_await > 0
         || s.lock_order_cycles > 0
+        || s.weak_atomic_orderings > 0
+        || s.channel_liveness_risks > 0
         || s.illegal_transitions > 0
+        || s.abi_mismatches > 0
+        || s.gpu_dispatches_refuted > 0
         || s.unsafe_ops_refuted > 0)
 }
 
@@ -1682,6 +1715,7 @@ pub unsafe fn load_u32_ptr(p: *const u32) -> u32 {
                 sample_args: "x=0.0, lo=1.0, hi=-1.0".to_owned(),
                 detail: "min > max".to_owned(),
             }],
+            ..FloatAuditSummary::default()
         };
 
         let report = build_report(
@@ -3214,5 +3248,386 @@ pub fn good_unchecked(s: &[u32], idx: usize) -> u32 {
         assert_eq!(v2.unsafe_ops_checked, 6, "got {:?}", v2);
         assert_eq!(v2.unsafe_ops_proved, 3, "good_raw_parts (2) + good_unchecked (1) must be proved; got {:?}", v2);
         assert_eq!(v2.unsafe_ops_refuted, 3, "bad_raw_parts (2) + bad_unchecked (1) must be refuted; got {:?}", v2);
+    }
+
+    #[test]
+    fn v11_pillar_1_termination_decreases_and_allocation_bounds() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn halving_terminates(mut n: u64) -> u64 {
+    // @anneal:decreases n
+    while n > 0 {
+        n = n >> 1;
+    }
+    n
+}
+
+/// @anneal:decreases n
+pub fn rec_countdown_good(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    rec_countdown_good(n - 1)
+}
+
+/// @anneal:decreases n
+pub fn rec_countdown_bad(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    rec_countdown_bad(n)
+}
+
+pub fn alloc_unbounded(n: usize) -> Vec<u8> {
+    Vec::with_capacity(n)
+}
+
+pub fn alloc_bounded(n: usize) -> Vec<u8> {
+    if n > 65536 {
+        return Vec::new();
+    }
+    Vec::with_capacity(n)
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let li = run_loop_invariant_audit(&census.files, &census.type_index, &contracts, &tc, false);
+        assert_eq!(li.termination_proved, 2, "halving + rec_countdown_good must prove termination; got {:?}", li);
+        assert_eq!(li.termination_refuted, 1, "rec_countdown_bad must refute termination; got {:?}", li);
+        assert_eq!(li.alloc_bounds_proved, 1, "alloc_bounded must be proved bounded; got {:?}", li);
+        assert_eq!(li.alloc_bounds_refuted, 1, "alloc_unbounded must be flagged; got {:?}", li);
+    }
+
+    #[test]
+    fn v11_pillar_2_relational_equiv_idempotent_roundtrip_monotonic() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn mul8_ref(x: u32) -> u32 {
+    x * 8
+}
+
+/// @anneal:equiv mul8_ref
+pub fn mul8_fast(x: u32) -> u32 {
+    x << 3
+}
+
+/// @anneal:equiv mul8_ref
+pub fn mul8_buggy(x: u32) -> u32 {
+    x << 2
+}
+
+/// @anneal:idempotent
+pub fn clamp_100(x: u64) -> u64 {
+    if x > 100 { 100 } else { x }
+}
+
+/// @anneal:roundtrip xor_decode
+pub fn xor_encode(x: u32) -> u32 {
+    x ^ 0x5A5A5A5A
+}
+
+pub fn xor_decode(y: u32) -> u32 {
+    y ^ 0x5A5A5A5A
+}
+
+/// @anneal:requires x <= 1_000_000
+/// @anneal:monotonic
+pub fn linear_fee(x: u64) -> u64 {
+    x * 3 + 10
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let rel = run_relational_audit(&census.files, &census.type_index, &tc);
+        assert_eq!(rel.properties_checked, 5, "got {:?}", rel);
+        assert_eq!(rel.proved, 4, "mul8_fast, clamp_100, xor_encode, linear_fee must be PROVED; got {:?}", rel);
+        assert_eq!(rel.refuted, 1, "mul8_buggy must be REFUTED; got {:?}", rel);
+    }
+
+    #[test]
+    fn v11_pillar_3_security_secret_timing_taint_and_authz() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn bad_auth(api_secret: SecretString, provided: &str) -> bool {
+    info!("checking {}", api_secret);
+    api_secret == provided
+}
+
+pub fn bad_handler(Query(fname): Query<String>) {
+    let sql = format!("SELECT * FROM users WHERE name = '{}'", fname);
+    let _ = sql;
+    let _ = std::fs::read(fname);
+}
+
+pub fn good_handler(Query(fname): Query<String>) -> Result<Vec<u8>, ()> {
+    if fname.contains("..") {
+        return Err(());
+    }
+    Ok(std::fs::read(fname).unwrap_or_default())
+}
+
+/// @anneal:requires_authz check_tenant
+pub fn good_delete(tenant: u64, id: u64) -> Result<(), ()> {
+    check_tenant(tenant)?;
+    Ok(())
+}
+
+/// @anneal:requires_authz check_tenant
+pub fn bad_delete(is_admin_hint: bool, tenant: u64) -> Result<(), ()> {
+    if is_admin_hint {
+        return Ok(());
+    }
+    check_tenant(tenant)?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let sf = run_security_flow_audit(&census.files);
+        assert!(
+            sf.findings.iter().any(|f| f.kind == crate::scan::security_flow::SecurityFindingKind::SecretLeak),
+            "must detect secret logged via info!; got {:?}",
+            sf
+        );
+        assert!(
+            sf.findings.iter().any(|f| f.kind == crate::scan::security_flow::SecurityFindingKind::TimingSideChannel),
+            "must detect == on secret; got {:?}",
+            sf
+        );
+        assert!(
+            sf.findings.iter().filter(|f| f.kind == crate::scan::security_flow::SecurityFindingKind::TaintUnsanitized && f.qual_name == "bad_handler").count() >= 2,
+            "must detect SQL format! + fs::read taint in bad_handler; got {:?}",
+            sf
+        );
+        assert!(
+            !sf.findings.iter().any(|f| f.qual_name == "good_handler"),
+            "sanitized good_handler must be clean; got {:?}",
+            sf
+        );
+        assert_eq!(sf.authz_contracts_checked, 2);
+        assert_eq!(sf.authz_contracts_proved, 1, "good_delete proved, bad_delete flagged; got {:?}", sf);
+        assert!(
+            sf.findings.iter().any(|f| f.qual_name == "bad_delete" && f.kind == crate::scan::security_flow::SecurityFindingKind::MissingAuthzGuard),
+            "got {:?}",
+            sf
+        );
+    }
+
+    #[test]
+    fn v11_pillar_4_formal_float_interval_proofs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:float_domain x in [-8.0, 8.0]
+/// @anneal:float_ensures finite
+pub fn silu_safe(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+/// @anneal:float_domain x in [-1.0, 1.0]
+/// @anneal:float_ensures finite
+pub fn div_zero_unsafe(x: f64) -> f64 {
+    1.0 / x
+}
+
+pub fn ref_quad(x: f64) -> f64 {
+    x * x + 1.0
+}
+
+/// @anneal:float_domain x in [-1.0, 1.0]
+/// @anneal:float_approx ref_quad eps=0.1
+pub fn approx_quad_ok(x: f64) -> f64 {
+    x * x + 1.01
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let fa = run_float_audit(&census.files, &[], &census.type_index, &rustc);
+        assert_eq!(fa.interval_proofs_checked, 3, "got {:?}", fa);
+        assert_eq!(fa.interval_proofs_proved, 2, "silu_safe + approx_quad_ok must be proved; got {:?}", fa);
+        assert_eq!(fa.interval_proofs_failed, 1, "div_zero_unsafe must fail finite proof; got {:?}", fa);
+    }
+
+    #[test]
+    fn v11_pillar_5_arm64_atomics_and_channel_liveness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn bad_publish(ptr: *mut u64, ready: &AtomicBool) {
+    unsafe { *ptr = 42; }
+    ready.store(true, Ordering::Relaxed);
+}
+
+pub fn bad_subscribe(ptr: *const u64, ready: &AtomicBool) -> u64 {
+    while !ready.load(Ordering::Relaxed) {}
+    unsafe { *ptr }
+}
+
+pub fn bad_send_under_lock(mu: &std::sync::Mutex<u64>, tx: &std::sync::mpsc::SyncSender<u64>) {
+    let g = mu.lock().unwrap();
+    let _ = tx.send(*g);
+}
+
+pub fn good_send_after_drop(mu: &std::sync::Mutex<u64>, tx: &std::sync::mpsc::SyncSender<u64>) {
+    let g = mu.lock().unwrap();
+    let v = *g;
+    drop(g);
+    let _ = tx.send(v);
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let cp = run_concurrency_and_protocol_audit(&census.files, &census.type_index);
+        assert_eq!(cp.weak_atomic_orderings.len(), 2, "both bad_publish and bad_subscribe must be caught; got {:?}", cp);
+        assert_eq!(cp.channel_liveness_risks.len(), 1, "only bad_send_under_lock must be caught; got {:?}", cp);
+        assert_eq!(cp.channel_liveness_risks[0].qual_name, "bad_send_under_lock");
+    }
+
+    #[test]
+    fn v11_pillar_6_rust_metal_abi_layout_and_gpu_dispatch() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let shaders_dir = tmp.path().join("shaders");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&shaders_dir).unwrap();
+
+        fs::write(
+            shaders_dir.join("ops.metal"),
+            r#"
+struct GoodParams {
+    uint s;
+    uint d;
+    float eps;
+};
+
+struct BadParams {
+    uint s;
+    ulong d;
+    float eps;
+};
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+#[repr(C)]
+pub struct GoodParams {
+    pub s: u32,
+    pub d: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+pub struct BadParams {
+    pub s: u32,
+    pub d: u32,
+    pub eps: f32,
+}
+
+pub fn dispatch_good(batch: &mut Batch, d: usize) {
+    if d == 0 {
+        return;
+    }
+    let tg_x = d.min(256);
+    batch.dispatch_threads((d, 1usize, 1usize), (tg_x, 1usize, 1usize));
+}
+
+pub fn dispatch_bad(batch: &mut Batch, d: usize) {
+    let tg_x = d.min(256);
+    batch.dispatch_threads((d, 1usize, 1usize), (tg_x, 1usize, 1usize));
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let gf = run_gpu_ffi_audit(tmp.path(), &census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(gf.abi_layouts_checked, 2, "got {:?}", gf);
+        assert_eq!(gf.abi_layouts_proved, 1, "GoodParams must match byte-for-byte; got {:?}", gf);
+        assert_eq!(gf.abi_mismatches, 1, "BadParams (u32 vs ulong) must mismatch; got {:?}", gf);
+        assert_eq!(gf.gpu_dispatches_checked, 2, "got {:?}", gf);
+        assert_eq!(gf.gpu_dispatches_proved, 1, "dispatch_good must be proved safe; got {:?}", gf);
+        assert_eq!(gf.gpu_dispatches_refuted, 1, "dispatch_bad (d=0 -> tg_x=0) must be refuted; got {:?}", gf);
     }
 }

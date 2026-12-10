@@ -65,7 +65,20 @@ pub struct FloatFinding {
     pub detail: String,
 }
 
-/// Summary of the IEEE-754 adversarial float safety audit.
+/// One formal IEEE-754 interval-arithmetic proof or refutation result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FloatIntervalProofResult {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub qual_name: String,
+    pub property: String,
+    pub proved: bool,
+    pub output_interval: String,
+    pub detail: String,
+}
+
+/// Summary of the IEEE-754 adversarial float safety audit + formal interval proofs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FloatAuditSummary {
     pub float_functions_discovered: usize,
@@ -75,6 +88,10 @@ pub struct FloatAuditSummary {
     pub nan_findings: usize,
     pub inf_findings: usize,
     pub findings: Vec<FloatFinding>,
+    pub interval_proofs_checked: usize,
+    pub interval_proofs_proved: usize,
+    pub interval_proofs_failed: usize,
+    pub interval_proofs: Vec<FloatIntervalProofResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +189,11 @@ pub fn run_float_audit(
         float_functions_discovered: float_discovered,
         ..FloatAuditSummary::default()
     };
+
+    // Run sound IEEE-754 outward-rounded interval proofs on all functions
+    // annotated with `@anneal:float_domain` / `@anneal:float_ensures` / `@anneal:float_approx`.
+    run_float_interval_proofs(files, &mut summary);
+
     if excluded_keys.is_empty() {
         return summary;
     }
@@ -845,5 +867,467 @@ fn sample_values_for_ty(ty: AuditParamTy, compact: bool) -> &'static str {
         | AuditParamTy::MutSliceF64
         | AuditParamTy::VecF32
         | AuditParamTy::VecF64 => "",
+    }
+}
+
+// =========================================================================
+// Sound IEEE-754 Outward-Rounded Interval Arithmetic Formal Prover
+// =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct Interval {
+    lo: f64,
+    hi: f64,
+    may_nan: bool,
+}
+
+impl Interval {
+    fn point(v: f64) -> Self {
+        if v.is_nan() {
+            Self { lo: f64::NEG_INFINITY, hi: f64::INFINITY, may_nan: true }
+        } else {
+            Self { lo: v, hi: v, may_nan: false }
+        }
+    }
+
+    fn top_nan() -> Self {
+        Self { lo: f64::NEG_INFINITY, hi: f64::INFINITY, may_nan: true }
+    }
+
+    fn is_strictly_finite(self) -> bool {
+        !self.may_nan && self.lo.is_finite() && self.hi.is_finite()
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+            may_nan: self.may_nan || other.may_nan,
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        if self.may_nan || rhs.may_nan {
+            return Self::top_nan();
+        }
+        let lo = (self.lo + rhs.lo).next_down();
+        let hi = (self.hi + rhs.hi).next_up();
+        let may_nan = lo.is_nan() || hi.is_nan();
+        Self { lo, hi, may_nan }
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        self.add(rhs.neg())
+    }
+
+    fn neg(self) -> Self {
+        Self { lo: -self.hi, hi: -self.lo, may_nan: self.may_nan }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        if self.may_nan || rhs.may_nan {
+            return Self::top_nan();
+        }
+        let prods = [
+            self.lo * rhs.lo,
+            self.lo * rhs.hi,
+            self.hi * rhs.lo,
+            self.hi * rhs.hi,
+        ];
+        if prods.iter().any(|p| p.is_nan()) {
+            return Self::top_nan();
+        }
+        let lo = prods.iter().copied().fold(f64::INFINITY, f64::min).next_down();
+        let hi = prods.iter().copied().fold(f64::NEG_INFINITY, f64::max).next_up();
+        Self { lo, hi, may_nan: false }
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        if self.may_nan || rhs.may_nan || (rhs.lo <= 0.0 && rhs.hi >= 0.0) {
+            return Self::top_nan();
+        }
+        let quots = [
+            self.lo / rhs.lo,
+            self.lo / rhs.hi,
+            self.hi / rhs.lo,
+            self.hi / rhs.hi,
+        ];
+        if quots.iter().any(|q| q.is_nan()) {
+            return Self::top_nan();
+        }
+        let lo = quots.iter().copied().fold(f64::INFINITY, f64::min).next_down();
+        let hi = quots.iter().copied().fold(f64::NEG_INFINITY, f64::max).next_up();
+        Self { lo, hi, may_nan: false }
+    }
+
+    fn sqrt(self) -> Self {
+        if self.may_nan || self.lo < 0.0 {
+            return Self::top_nan();
+        }
+        Self {
+            lo: self.lo.sqrt().next_down().max(0.0),
+            hi: self.hi.sqrt().next_up(),
+            may_nan: false,
+        }
+    }
+
+    fn exp(self) -> Self {
+        if self.may_nan {
+            return Self::top_nan();
+        }
+        Self {
+            lo: self.lo.exp().next_down().max(0.0),
+            hi: self.hi.exp().next_up(),
+            may_nan: false,
+        }
+    }
+
+    fn ln(self) -> Self {
+        if self.may_nan || self.lo <= 0.0 {
+            return Self::top_nan();
+        }
+        Self {
+            lo: self.lo.ln().next_down(),
+            hi: self.hi.ln().next_up(),
+            may_nan: false,
+        }
+    }
+
+    fn tanh(self) -> Self {
+        if self.may_nan {
+            return Self::top_nan();
+        }
+        Self {
+            lo: self.lo.tanh().next_down().max(-1.0),
+            hi: self.hi.tanh().next_up().min(1.0),
+            may_nan: false,
+        }
+    }
+
+    fn abs(self) -> Self {
+        if self.may_nan {
+            return Self::top_nan();
+        }
+        if self.lo >= 0.0 {
+            self
+        } else if self.hi <= 0.0 {
+            self.neg()
+        } else {
+            Self { lo: 0.0, hi: (-self.lo).max(self.hi), may_nan: false }
+        }
+    }
+
+    fn min_iv(self, rhs: Self) -> Self {
+        if self.may_nan || rhs.may_nan {
+            return Self::top_nan();
+        }
+        Self { lo: self.lo.min(rhs.lo), hi: self.hi.min(rhs.hi), may_nan: false }
+    }
+
+    fn max_iv(self, rhs: Self) -> Self {
+        if self.may_nan || rhs.may_nan {
+            return Self::top_nan();
+        }
+        Self { lo: self.lo.max(rhs.lo), hi: self.hi.max(rhs.hi), may_nan: false }
+    }
+}
+
+fn run_float_interval_proofs(files: &[ParsedSourceFile], summary: &mut FloatAuditSummary) {
+    let mut by_name: BTreeMap<String, &DiscoveredFunction> = BTreeMap::new();
+    for f in files {
+        if f.parse_error.is_some() {
+            continue;
+        }
+        for func in &f.functions {
+            by_name.insert(func.qual_name.clone(), func);
+            by_name.entry(func.bare_name.clone()).or_insert(func);
+        }
+    }
+
+    for f in files {
+        if f.parse_error.is_some() {
+            continue;
+        }
+        for func in &f.functions {
+            let ex = &func.doc_extra;
+            if ex.float_domains.is_empty() {
+                continue;
+            }
+            let Some(domains) = parse_float_domains(&ex.float_domains) else {
+                continue;
+            };
+            let boxes = subdivide_domains(&domains);
+
+            // 1. Verify `@anneal:float_ensures` (or default `finite` when domains are specified).
+            let ensures_list: Vec<String> = if ex.float_ensures.is_empty() && ex.float_approx.is_empty() {
+                vec!["finite".to_owned()]
+            } else {
+                ex.float_ensures.clone()
+            };
+            for ens in &ensures_list {
+                let mut agg: Option<Interval> = None;
+                let mut eval_ok = true;
+                for sub_env in &boxes {
+                    let Some(iv) = eval_float_block(&func.block, sub_env) else {
+                        eval_ok = false;
+                        break;
+                    };
+                    agg = Some(match agg {
+                        Some(prev) => prev.join(iv),
+                        None => iv,
+                    });
+                }
+                if !eval_ok {
+                    continue;
+                }
+                let Some(out_iv) = agg else {
+                    continue;
+                };
+                summary.interval_proofs_checked += 1;
+                let iv_str = if out_iv.may_nan {
+                    format!("[{}, {}] (may NaN)", out_iv.lo, out_iv.hi)
+                } else {
+                    format!("[{:.6}, {:.6}]", out_iv.lo, out_iv.hi)
+                };
+                let (proved, detail) = check_float_ensures_spec(ens, out_iv);
+                if proved {
+                    summary.interval_proofs_proved += 1;
+                } else {
+                    summary.interval_proofs_failed += 1;
+                }
+                summary.interval_proofs.push(FloatIntervalProofResult {
+                    crate_name: func.crate_name.clone(),
+                    rel_path: func.rel_path.clone(),
+                    line: func.line,
+                    qual_name: func.qual_name.clone(),
+                    property: format!("@anneal:float_ensures {ens}"),
+                    proved,
+                    output_interval: iv_str,
+                    detail,
+                });
+            }
+
+            // 2. Verify `@anneal:float_approx <ref_fn> eps=<tol>` across all sub-intervals!
+            for approx_spec in &ex.float_approx {
+                let Some((ref_name, eps)) = parse_float_approx_spec(approx_spec) else {
+                    continue;
+                };
+                let Some(&ref_fn) = by_name.get(&ref_name) else {
+                    continue;
+                };
+                let mut max_err: f64 = 0.0;
+                let mut may_nan = false;
+                let mut eval_ok = true;
+                for sub_env in &boxes {
+                    let (Some(v1), Some(v2)) = (
+                        eval_float_block(&func.block, sub_env),
+                        eval_float_block(&ref_fn.block, sub_env),
+                    ) else {
+                        eval_ok = false;
+                        break;
+                    };
+                    let diff = v1.sub(v2).abs();
+                    if diff.may_nan || !diff.hi.is_finite() {
+                        may_nan = true;
+                        max_err = f64::INFINITY;
+                        break;
+                    }
+                    max_err = max_err.max(diff.hi);
+                }
+                if !eval_ok {
+                    continue;
+                }
+                summary.interval_proofs_checked += 1;
+                let proved = !may_nan && max_err <= eps;
+                if proved {
+                    summary.interval_proofs_proved += 1;
+                } else {
+                    summary.interval_proofs_failed += 1;
+                }
+                summary.interval_proofs.push(FloatIntervalProofResult {
+                    crate_name: func.crate_name.clone(),
+                    rel_path: func.rel_path.clone(),
+                    line: func.line,
+                    qual_name: func.qual_name.clone(),
+                    property: format!("|{}(x) - {ref_name}(x)| <= {eps}", func.qual_name),
+                    proved,
+                    output_interval: format!("[0.0, {:.6}]", max_err),
+                    detail: if proved {
+                        format!("rigorous interval upper bound {max_err:.6} <= {eps}")
+                    } else {
+                        format!("interval error bound {max_err:.6} exceeds tolerance {eps}")
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn parse_float_domains(raw: &[String]) -> Option<Vec<(String, f64, f64)>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        // Syntax: `x in [-10.0, 10.0]`
+        let (var_part, rest) = entry.split_once(" in ")?;
+        let var = var_part.trim().to_owned();
+        let inner = rest.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let (lo_s, hi_s) = inner.split_once(',')?;
+        let lo: f64 = lo_s.trim().parse().ok()?;
+        let hi: f64 = hi_s.trim().parse().ok()?;
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return None;
+        }
+        out.push((var, lo, hi));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_float_approx_spec(spec: &str) -> Option<(String, f64)> {
+    let mut parts = spec.split_whitespace();
+    let ref_name = parts.next()?.to_owned();
+    let eps_part = parts.find(|p| p.starts_with("eps="))?;
+    let eps: f64 = eps_part.strip_prefix("eps=")?.parse().ok()?;
+    if eps.is_finite() && eps >= 0.0 {
+        Some((ref_name, eps))
+    } else {
+        None
+    }
+}
+
+fn subdivide_domains(domains: &[(String, f64, f64)]) -> Vec<BTreeMap<String, Interval>> {
+    let steps_per_dim: usize = match domains.len() {
+        1 => 128,
+        2 => 16,
+        3 => 6,
+        _ => 2,
+    };
+    let mut boxes: Vec<BTreeMap<String, Interval>> = vec![BTreeMap::new()];
+    for (var, lo, hi) in domains {
+        let mut next = Vec::with_capacity(boxes.len() * steps_per_dim);
+        for b in &boxes {
+            for i in 0..steps_per_dim {
+                let t0 = (i as f64) / (steps_per_dim as f64);
+                let t1 = ((i + 1) as f64) / (steps_per_dim as f64);
+                let a = if i == 0 { *lo } else { lo + (hi - lo) * t0 };
+                let c = if i + 1 == steps_per_dim {
+                    *hi
+                } else {
+                    lo + (hi - lo) * t1
+                };
+                let mut nb = b.clone();
+                nb.insert(var.clone(), Interval { lo: a, hi: c, may_nan: false });
+                next.push(nb);
+            }
+        }
+        boxes = next;
+    }
+    boxes
+}
+
+fn check_float_ensures_spec(spec: &str, iv: Interval) -> (bool, String) {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("finite") {
+        if iv.is_strictly_finite() {
+            return (true, "strictly finite (no NaN, no ±Inf) over entire domain".to_owned());
+        }
+        return (false, "interval arithmetic could not rule out NaN or ±Infinity".to_owned());
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Some((lo_s, hi_s)) = inner.split_once(',')
+        && let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<f64>(), hi_s.trim().parse::<f64>())
+    {
+        if iv.is_strictly_finite() && iv.lo >= lo && iv.hi <= hi {
+            return (true, format!("soundly contained in [{lo}, {hi}]"));
+        }
+        return (false, format!("computed enclosure exceeds target range [{lo}, {hi}]"));
+    }
+    (false, format!("unrecognized float_ensures spec `{spec}`"))
+}
+
+fn eval_float_block(block: &syn::Block, init_env: &BTreeMap<String, Interval>) -> Option<Interval> {
+    let mut env = init_env.clone();
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        let is_last = idx + 1 == block.stmts.len();
+        match stmt {
+            syn::Stmt::Local(loc) => {
+                let name = match &loc.pat {
+                    Pat::Ident(pi) => pi.ident.to_string(),
+                    Pat::Type(pt) => match pt.pat.as_ref() {
+                        Pat::Ident(pi) => pi.ident.to_string(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let init = loc.init.as_ref()?;
+                let val = eval_float_expr(&init.expr, &env)?;
+                env.insert(name, val);
+            }
+            syn::Stmt::Expr(expr, _) if is_last => return eval_float_expr(expr, &env),
+            syn::Stmt::Expr(Expr::Return(er), _) => return eval_float_expr(er.expr.as_deref()?, &env),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn eval_float_expr(expr: &Expr, env: &BTreeMap<String, Interval>) -> Option<Interval> {
+    match expr {
+        Expr::Paren(p) => eval_float_expr(&p.expr, env),
+        Expr::Group(g) => eval_float_expr(&g.expr, env),
+        Expr::Return(r) => eval_float_expr(r.expr.as_deref()?, env),
+        Expr::Cast(c) => eval_float_expr(&c.expr, env),
+        Expr::Lit(el) => match &el.lit {
+            syn::Lit::Float(lf) => Some(Interval::point(lf.base10_parse::<f64>().ok()?)),
+            syn::Lit::Int(li) => Some(Interval::point(li.base10_parse::<f64>().ok()?)),
+            _ => None,
+        },
+        Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
+            env.get(&ep.path.segments[0].ident.to_string()).copied()
+        }
+        Expr::Unary(u) => {
+            let v = eval_float_expr(&u.expr, env)?;
+            match u.op {
+                syn::UnOp::Neg(_) => Some(v.neg()),
+                _ => None,
+            }
+        }
+        Expr::Binary(eb) => {
+            let l = eval_float_expr(&eb.left, env)?;
+            let r = eval_float_expr(&eb.right, env)?;
+            match eb.op {
+                syn::BinOp::Add(_) => Some(l.add(r)),
+                syn::BinOp::Sub(_) => Some(l.sub(r)),
+                syn::BinOp::Mul(_) => Some(l.mul(r)),
+                syn::BinOp::Div(_) => Some(l.div(r)),
+                _ => None,
+            }
+        }
+        Expr::MethodCall(mc) => {
+            let v = eval_float_expr(&mc.receiver, env)?;
+            let m = mc.method.to_string();
+            match m.as_str() {
+                "sqrt" if mc.args.is_empty() => Some(v.sqrt()),
+                "exp" if mc.args.is_empty() => Some(v.exp()),
+                "ln" if mc.args.is_empty() => Some(v.ln()),
+                "tanh" if mc.args.is_empty() => Some(v.tanh()),
+                "abs" if mc.args.is_empty() => Some(v.abs()),
+                "recip" if mc.args.is_empty() => Some(Interval::point(1.0).div(v)),
+                "min" if mc.args.len() == 1 => Some(v.min_iv(eval_float_expr(&mc.args[0], env)?)),
+                "max" if mc.args.len() == 1 => Some(v.max_iv(eval_float_expr(&mc.args[0], env)?)),
+                "clamp" if mc.args.len() == 2 => {
+                    let lo = eval_float_expr(&mc.args[0], env)?;
+                    let hi = eval_float_expr(&mc.args[1], env)?;
+                    Some(v.max_iv(lo).min_iv(hi))
+                }
+                _ => None,
+            }
+        }
+        Expr::Block(eb) => eval_float_block(&eb.block, env),
+        Expr::If(eif) => {
+            let t = eval_float_block(&eif.then_branch, env)?;
+            let (_, else_e) = eif.else_branch.as_ref()?;
+            let e = eval_float_expr(else_e, env)?;
+            Some(t.join(e))
+        }
+        _ => None,
     }
 }

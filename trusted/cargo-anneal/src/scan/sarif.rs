@@ -20,7 +20,9 @@ use super::{
     caller_obligations::CallerObligationVerdict,
     float_audit::FloatFindingKind,
     loop_invariants::LoopInvariantVerdict,
+    relational::RelationalVerdict,
     report::RepoScanReport,
+    security_flow::SecurityFindingKind,
     state_machine::StateInvariantVerdict,
     v2_prove::UnsafeMemoryVerdict,
 };
@@ -132,6 +134,72 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             "Refuted unsafe/FFI memory-safety obligation",
             "error",
             "Lean 4 bv_decide found a concrete counterexample violating an unsafe memory-safety precondition (null pointer, len * size_of::<T>() > isize::MAX, or get_unchecked out-of-bounds).",
+        ),
+        sarif_rule(
+            "anneal/unbounded-allocation",
+            "Unbounded allocation / capacity DoS risk",
+            "warning",
+            "Lean 4 bv_decide found a parameter value allowing a Vec/String/HashMap capacity allocation to exceed 1,000,000,000 elements.",
+        ),
+        sarif_rule(
+            "anneal/relational-violation",
+            "Refuted relational/algebraic property",
+            "error",
+            "Lean 4 bv_decide refuted an @anneal:equiv, @anneal:idempotent, @anneal:roundtrip, or @anneal:monotonic hyperproperty with a concrete counterexample.",
+        ),
+        sarif_rule(
+            "anneal/secret-leak",
+            "Secret value leaked into logs",
+            "error",
+            "A secret-typed or @anneal:secret value flows into a logging or formatting macro.",
+        ),
+        sarif_rule(
+            "anneal/timing-side-channel",
+            "Non-constant-time secret comparison",
+            "error",
+            "A secret value is compared with == / != instead of constant-time comparison (ct_eq).",
+        ),
+        sarif_rule(
+            "anneal/taint-unsanitized",
+            "Unsanitized tainted input reaches sensitive sink",
+            "error",
+            "Untrusted boundary input flows into shell execution, SQL string interpolation, or filesystem path sinks without sanitization.",
+        ),
+        sarif_rule(
+            "anneal/missing-authz-guard",
+            "Missing authorization guard on exit path",
+            "error",
+            "A function annotated with @anneal:requires_authz has a non-error exit path that bypasses the required guard.",
+        ),
+        sarif_rule(
+            "anneal/float-interval-violation",
+            "Formal IEEE-754 interval enclosure check failed",
+            "error",
+            "Outward-rounded IEEE-754 interval arithmetic could not prove the declared @anneal:float_ensures or @anneal:float_approx bound.",
+        ),
+        sarif_rule(
+            "anneal/weak-atomic-ordering",
+            "ARM64 weak-memory Ordering::Relaxed misuse",
+            "error",
+            "Ordering::Relaxed is used for publish/subscribe synchronization where Release/Acquire is required on ARM64 weak memory.",
+        ),
+        sarif_rule(
+            "anneal/channel-liveness",
+            "Blocking channel send while holding sync lock",
+            "error",
+            "A blocking channel send is called while holding a synchronous Mutex/RwLock guard, risking bounded-channel backpressure deadlock.",
+        ),
+        sarif_rule(
+            "anneal/ffi-layout-mismatch",
+            "Rust #[repr(C)] vs Metal/CUDA/C struct ABI layout mismatch",
+            "error",
+            "Byte-level field offset, size, or alignment differs between a Rust #[repr(C)] struct and its matching Metal/CUDA/C struct.",
+        ),
+        sarif_rule(
+            "anneal/gpu-dispatch-ub",
+            "GPU threadgroup dispatch dimensions invalid or > 1024",
+            "error",
+            "Lean 4 bv_decide found an input where GPU threadgroup dimensions are 0 or exceed 1024 threads per threadgroup.",
         ),
     ];
 
@@ -398,6 +466,157 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
                 "opKind": u.op_kind,
                 "obligation": u.obligation,
             }),
+        ));
+    }
+
+    // 9. Unbounded allocation DoS risks.
+    for a in &report.loop_invariants.alloc_checks {
+        if a.bounded_proved {
+            continue;
+        }
+        let cex = a
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`.", c.args))
+            .unwrap_or_default();
+        let msg = format!(
+            "Unbounded allocation `{}` in `{}` may exceed 1,000,000,000 elements.{cex}",
+            a.alloc_expr, a.qual_name
+        );
+        results.push(sarif_result(
+            "anneal/unbounded-allocation",
+            "warning",
+            &a.rel_path,
+            a.line,
+            &msg,
+            json!({ "crate": a.crate_name, "function": a.qual_name, "alloc": a.alloc_expr }),
+        ));
+    }
+
+    // 10. Relational / hyperproperty refutations.
+    for r in &report.relational.results {
+        if r.verdict != RelationalVerdict::Refuted {
+            continue;
+        }
+        let cex = r
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`.", c.args))
+            .unwrap_or_default();
+        let msg = format!(
+            "Relational property `{}` ({:?}) refuted in `{}`.{cex}",
+            r.property_desc, r.kind, r.qual_name
+        );
+        results.push(sarif_result(
+            "anneal/relational-violation",
+            "error",
+            &r.rel_path,
+            r.line,
+            &msg,
+            json!({ "crate": r.crate_name, "function": r.qual_name, "kind": r.kind }),
+        ));
+    }
+
+    // 11. Security information-flow findings.
+    for sf in &report.security_flow.findings {
+        let rule_id = match sf.kind {
+            SecurityFindingKind::SecretLeak => "anneal/secret-leak",
+            SecurityFindingKind::TimingSideChannel => "anneal/timing-side-channel",
+            SecurityFindingKind::TaintUnsanitized => "anneal/taint-unsanitized",
+            SecurityFindingKind::MissingAuthzGuard => "anneal/missing-authz-guard",
+        };
+        results.push(sarif_result(
+            rule_id,
+            "error",
+            &sf.rel_path,
+            sf.line,
+            &sf.detail,
+            json!({ "crate": sf.crate_name, "function": sf.qual_name, "kind": sf.kind }),
+        ));
+    }
+
+    // 12. Formal IEEE-754 interval failures.
+    for ip in &report.float_audit.interval_proofs {
+        if ip.proved {
+            continue;
+        }
+        let msg = format!(
+            "Formal IEEE-754 interval check `{}` failed on `{}` (enclosure {}): {}.",
+            ip.property, ip.qual_name, ip.output_interval, ip.detail
+        );
+        results.push(sarif_result(
+            "anneal/float-interval-violation",
+            "error",
+            &ip.rel_path,
+            ip.line,
+            &msg,
+            json!({ "crate": ip.crate_name, "function": ip.qual_name }),
+        ));
+    }
+
+    // 13. ARM64 weak atomic ordering & channel liveness.
+    for wa in &report.concurrency_protocol.weak_atomic_orderings {
+        results.push(sarif_result(
+            "anneal/weak-atomic-ordering",
+            "error",
+            &wa.rel_path,
+            wa.line,
+            &wa.detail,
+            json!({ "crate": wa.crate_name, "function": wa.qual_name }),
+        ));
+    }
+    for ch in &report.concurrency_protocol.channel_liveness_risks {
+        results.push(sarif_result(
+            "anneal/channel-liveness",
+            "error",
+            &ch.rel_path,
+            ch.line,
+            &ch.detail,
+            json!({ "crate": ch.crate_name, "function": ch.qual_name }),
+        ));
+    }
+
+    // 14. Rust <-> Metal/CUDA/C ABI mismatches & GPU dispatch UB.
+    for ab in &report.gpu_ffi.abi_results {
+        if ab.proved_equal {
+            continue;
+        }
+        let msg = format!(
+            "ABI layout mismatch between Rust `#[repr(C)] struct {}` and `{}` ({}): {}.",
+            ab.rust_struct,
+            ab.foreign_struct,
+            ab.foreign_rel_path,
+            ab.mismatch_detail.as_deref().unwrap_or("layout mismatch")
+        );
+        results.push(sarif_result(
+            "anneal/ffi-layout-mismatch",
+            "error",
+            &ab.rust_rel_path,
+            ab.rust_line,
+            &msg,
+            json!({ "crate": ab.crate_name, "rustStruct": ab.rust_struct, "foreignFile": ab.foreign_rel_path }),
+        ));
+    }
+    for dp in &report.gpu_ffi.dispatch_results {
+        if dp.proved_safe {
+            continue;
+        }
+        let cex = dp
+            .counterexample
+            .as_ref()
+            .map(|c| format!(" Witness: `({})`.", c.args))
+            .unwrap_or_default();
+        let msg = format!(
+            "GPU dispatch threadgroup `{}` in `{}` can be 0 or exceed 1024 threads.{cex}",
+            dp.threadgroup_expr, dp.qual_name
+        );
+        results.push(sarif_result(
+            "anneal/gpu-dispatch-ub",
+            "error",
+            &dp.rel_path,
+            dp.line,
+            &msg,
+            json!({ "crate": dp.crate_name, "function": dp.qual_name }),
         ));
     }
 

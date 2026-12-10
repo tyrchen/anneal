@@ -254,6 +254,17 @@ pub struct RepoTypeIndex {
     pub enum_transitions: BTreeMap<String, Vec<String>>,
 }
 
+/// Parsed `#[repr(C)]` Rust struct layout for cross-language Metal/CUDA/C ABI checks.
+#[derive(Clone, Debug)]
+pub struct ReprCStructDef {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub name: String,
+    pub abi_match: Option<String>,
+    pub fields: Vec<(String, String)>,
+}
+
 /// A single production function or inherent method discovered in a user crate.
 #[derive(Clone, Debug)]
 pub struct DiscoveredFunction {
@@ -281,6 +292,11 @@ pub struct DiscoveredFunction {
     /// Explicit `/// @anneal:loop_invariant <expr>` or inline `// @anneal:loop_invariant <expr>`
     /// loop invariants attached to this function.
     pub doc_loop_invariants: Vec<String>,
+    /// Explicit `/// @anneal:decreases <expr>` or inline `// @anneal:decreases <expr>`
+    /// termination ranking measures attached to this function.
+    pub doc_decreases: Vec<String>,
+    /// Relational, security, and formal float directives extracted from doc comments.
+    pub doc_extra: DocContracts,
     pub sig: syn::Signature,
     pub block: syn::Block,
 }
@@ -293,6 +309,7 @@ pub struct ParsedSourceFile {
     pub rel_path: String,
     pub context: FileContext,
     pub functions: Vec<DiscoveredFunction>,
+    pub repr_c_structs: Vec<ReprCStructDef>,
     pub parse_error: Option<String>,
 }
 
@@ -981,11 +998,36 @@ pub struct DocContracts {
     pub invariants: Vec<String>,
     pub loop_invariants: Vec<String>,
     pub transitions: Vec<String>,
+    pub decreases: Vec<String>,
+    pub equiv: Vec<String>,
+    pub roundtrip: Vec<String>,
+    pub idempotent: bool,
+    pub monotonic: bool,
+    pub secrets: Vec<String>,
+    pub tainted: Vec<String>,
+    pub is_sanitizer: bool,
+    pub requires_authz: Vec<String>,
+    pub float_domains: Vec<String>,
+    pub float_ensures: Vec<String>,
+    pub float_approx: Vec<String>,
+    pub abi_match: Option<String>,
 }
 
 /// Extract `@anneal:*` directives from `/// @anneal:...` doc comments.
 pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> DocContracts {
     let mut out = DocContracts::default();
+    let strip_directive = |line: &str, key: &str| -> Option<String> {
+        let rest = line.strip_prefix(key)?;
+        // Require whitespace, `:`, or end-of-line after the directive keyword to
+        // avoid prefix collisions like `@anneal:requires_authz` vs `@anneal:requires`.
+        if let Some(first) = rest.chars().next()
+            && !first.is_whitespace()
+            && first != ':'
+        {
+            return None;
+        }
+        Some(rest.trim().trim_start_matches(':').trim().to_owned())
+    };
     for attr in attrs {
         if !attr.path().is_ident("doc") {
             continue;
@@ -1002,41 +1044,85 @@ pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> DocContracts {
         };
         for line in ls.value().lines() {
             let t = line.trim();
-            if let Some(rest) = t.strip_prefix("@anneal:requires") {
-                let expr = rest.trim().trim_start_matches(':').trim();
+            if let Some(expr) = strip_directive(t, "@anneal:requires_authz") {
                 if !expr.is_empty() {
-                    out.requires.push(expr.to_owned());
+                    out.requires_authz.push(expr);
                 }
-            } else if let Some(rest) = t.strip_prefix("@anneal:ensures") {
-                let expr = rest.trim().trim_start_matches(':').trim();
+            } else if let Some(expr) = strip_directive(t, "@anneal:requires") {
                 if !expr.is_empty() {
-                    out.ensures.push(expr.to_owned());
+                    out.requires.push(expr);
                 }
-            } else if let Some(rest) = t.strip_prefix("@anneal:invariant") {
-                let expr = rest.trim().trim_start_matches(':').trim();
+            } else if let Some(expr) = strip_directive(t, "@anneal:ensures") {
                 if !expr.is_empty() {
-                    out.invariants.push(expr.to_owned());
+                    out.ensures.push(expr);
                 }
-            } else if let Some(rest) = t.strip_prefix("@anneal:loop_invariant") {
-                let expr = rest.trim().trim_start_matches(':').trim();
+            } else if let Some(expr) = strip_directive(t, "@anneal:invariant") {
                 if !expr.is_empty() {
-                    out.loop_invariants.push(expr.to_owned());
+                    out.invariants.push(expr);
                 }
-            } else if let Some(rest) = t.strip_prefix("@anneal:transitions") {
-                let expr = rest.trim().trim_start_matches(':').trim();
+            } else if let Some(expr) = strip_directive(t, "@anneal:loop_invariant") {
                 if !expr.is_empty() {
-                    out.transitions.push(expr.to_owned());
+                    out.loop_invariants.push(expr);
                 }
+            } else if let Some(expr) = strip_directive(t, "@anneal:transitions") {
+                if !expr.is_empty() {
+                    out.transitions.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:decreases") {
+                if !expr.is_empty() {
+                    out.decreases.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:equiv") {
+                if !expr.is_empty() {
+                    out.equiv.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:roundtrip") {
+                if !expr.is_empty() {
+                    out.roundtrip.push(expr);
+                }
+            } else if strip_directive(t, "@anneal:idempotent").is_some() {
+                out.idempotent = true;
+            } else if strip_directive(t, "@anneal:monotonic").is_some() {
+                out.monotonic = true;
+            } else if let Some(expr) = strip_directive(t, "@anneal:secret") {
+                if !expr.is_empty() {
+                    out.secrets.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:tainted") {
+                if !expr.is_empty() {
+                    out.tainted.push(expr);
+                }
+            } else if strip_directive(t, "@anneal:sanitizer").is_some() {
+                out.is_sanitizer = true;
+            } else if let Some(expr) = strip_directive(t, "@anneal:float_domain") {
+                if !expr.is_empty() {
+                    out.float_domains.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:float_ensures") {
+                if !expr.is_empty() {
+                    out.float_ensures.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:float_approx") {
+                if !expr.is_empty() {
+                    out.float_approx.push(expr);
+                }
+            } else if let Some(expr) = strip_directive(t, "@anneal:abi_match")
+                && !expr.is_empty()
+            {
+                out.abi_match = Some(expr);
             }
         }
     }
     out
 }
 
-/// Scan raw source lines for inline `// @anneal:loop_invariant <expr>` comments
-/// (Rust does not allow `///` doc comments directly on `while`/`for` statements).
-fn collect_inline_loop_invariants(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
+type InlineLoopAnnotations = (Vec<(usize, String)>, Vec<(usize, String)>);
+
+/// Scan raw source lines for inline `// @anneal:loop_invariant <expr>` and
+/// `// @anneal:decreases <expr>` comments.
+fn collect_inline_loop_annotations(source: &str) -> InlineLoopAnnotations {
+    let mut invs = Vec::new();
+    let mut decs = Vec::new();
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         if let Some(comment) = trimmed.strip_prefix("//") {
@@ -1048,12 +1134,17 @@ fn collect_inline_loop_invariants(source: &str) -> Vec<(usize, String)> {
             if let Some(rest) = body.strip_prefix("@anneal:loop_invariant") {
                 let expr = rest.trim().trim_start_matches(':').trim();
                 if !expr.is_empty() {
-                    out.push((idx + 1, expr.to_owned()));
+                    invs.push((idx + 1, expr.to_owned()));
+                }
+            } else if let Some(rest) = body.strip_prefix("@anneal:decreases") {
+                let expr = rest.trim().trim_start_matches(':').trim();
+                if !expr.is_empty() {
+                    decs.push((idx + 1, expr.to_owned()));
                 }
             }
         }
     }
-    out
+    (invs, decs)
 }
 
 /// Extract a simple scalar type from a `syn::Type`, resolving unit enums to `u32`.
@@ -1091,6 +1182,7 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
                 rel_path: rel_path.to_owned(),
                 context: FileContext::default(),
                 functions: Vec::new(),
+                repr_c_structs: Vec::new(),
                 parse_error: Some(format!("read error: {e}")),
             };
         }
@@ -1104,16 +1196,20 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
                 rel_path: rel_path.to_owned(),
                 context: FileContext::default(),
                 functions: Vec::new(),
+                repr_c_structs: Vec::new(),
                 parse_error: Some(format!("syn parse error: {e}")),
             };
         }
     };
 
-    let inline_loop_invs = collect_inline_loop_invariants(&source);
+    let (inline_loop_invs, inline_decs) = collect_inline_loop_annotations(&source);
     let mut context = FileContext::default();
     let mut functions = Vec::new();
+    let mut repr_c_structs = Vec::new();
     // Pass 1: collect enums, structs, type aliases, and constants so Pass 2 knows all pure types.
     collect_context_items(&file.items, &mut context);
+    // Collect all `#[repr(C)]` structs (both top-level and function-local) for FFI/GPU ABI verification.
+    collect_repr_c_structs(crate_name, rel_path, &file.items, &mut repr_c_structs);
     // Pass 2: collect all production functions and inherent methods.
     collect_functions(
         crate_name,
@@ -1122,6 +1218,7 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
         &file.items,
         "",
         &inline_loop_invs,
+        &inline_decs,
         &mut functions,
     );
 
@@ -1131,6 +1228,7 @@ fn parse_source_file(crate_name: &str, path: &Path, rel_path: &str) -> ParsedSou
         rel_path: rel_path.to_owned(),
         context,
         functions,
+        repr_c_structs,
         parse_error: None,
     }
 }
@@ -1423,6 +1521,86 @@ fn has_non_lifetime_generics(generics: &syn::Generics) -> bool {
         .any(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
 }
 
+fn has_repr_c_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("repr") {
+            return false;
+        }
+        let tokens = quote::quote!(#attr).to_string();
+        tokens
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|tok| tok == "C")
+    })
+}
+
+fn collect_repr_c_from_block(
+    crate_name: &str,
+    rel_path: &str,
+    block: &syn::Block,
+    out: &mut Vec<ReprCStructDef>,
+) {
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(item) = stmt {
+            collect_repr_c_structs(crate_name, rel_path, std::slice::from_ref(item), out);
+        }
+    }
+}
+
+fn collect_repr_c_structs(
+    crate_name: &str,
+    rel_path: &str,
+    items: &[syn::Item],
+    out: &mut Vec<ReprCStructDef>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Struct(s)
+                if !has_cfg_test_attr(&s.attrs)
+                    && s.generics.params.is_empty()
+                    && has_repr_c_attr(&s.attrs) =>
+            {
+                if let syn::Fields::Named(named) = &s.fields {
+                    let dc = extract_doc_contracts(&s.attrs);
+                    let mut fields = Vec::new();
+                    for f in &named.named {
+                        if let Some(id) = &f.ident {
+                            let fty = &f.ty;
+                            fields.push((id.to_string(), quote::quote!(#fty).to_string()));
+                        }
+                    }
+                    out.push(ReprCStructDef {
+                        crate_name: crate_name.to_owned(),
+                        rel_path: rel_path.to_owned(),
+                        line: s.ident.span().start().line,
+                        name: s.ident.to_string(),
+                        abi_match: dc.abi_match,
+                        fields,
+                    });
+                }
+            }
+            syn::Item::Fn(f) if !has_cfg_test_attr(&f.attrs) => {
+                collect_repr_c_from_block(crate_name, rel_path, &f.block, out);
+            }
+            syn::Item::Impl(imp) if !has_cfg_test_attr(&imp.attrs) => {
+                for ii in &imp.items {
+                    if let syn::ImplItem::Fn(m) = ii
+                        && !has_cfg_test_attr(&m.attrs)
+                    {
+                        collect_repr_c_from_block(crate_name, rel_path, &m.block, out);
+                    }
+                }
+            }
+            syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
+                if let Some((_, sub_items)) = &m.content {
+                    collect_repr_c_structs(crate_name, rel_path, sub_items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_functions(
     crate_name: &str,
     path: &Path,
@@ -1430,12 +1608,12 @@ fn collect_functions(
     items: &[syn::Item],
     mod_prefix: &str,
     inline_loop_invs: &[(usize, String)],
+    inline_decs: &[(usize, String)],
     out: &mut Vec<DiscoveredFunction>,
 ) {
-    let gather_inline_invs = |block: &syn::Block, start_line: usize| -> Vec<String> {
+    let gather_inline = |src: &[(usize, String)], block: &syn::Block, start_line: usize| -> Vec<String> {
         let end_line = block.brace_token.span.close().end().line;
-        inline_loop_invs
-            .iter()
+        src.iter()
             .filter(|(ln, _)| *ln >= start_line && *ln <= end_line)
             .map(|(_, expr)| expr.clone())
             .collect()
@@ -1453,7 +1631,9 @@ fn collect_functions(
                 let start_line = f.sig.ident.span().start().line;
                 let mut dc = extract_doc_contracts(&f.attrs);
                 dc.loop_invariants
-                    .extend(gather_inline_invs(&f.block, start_line));
+                    .extend(gather_inline(inline_loop_invs, &f.block, start_line));
+                dc.decreases
+                    .extend(gather_inline(inline_decs, &f.block, start_line));
                 let risk_class = classify_function_risk(&f.sig, &f.block, f.sig.unsafety.is_some());
                 out.push(DiscoveredFunction {
                     crate_name: crate_name.to_owned(),
@@ -1469,9 +1649,11 @@ fn collect_functions(
                     is_unsafe: f.sig.unsafety.is_some(),
                     has_generics: has_non_lifetime_generics(&f.sig.generics),
                     risk_class,
-                    doc_requires: dc.requires,
-                    doc_ensures: dc.ensures,
-                    doc_loop_invariants: dc.loop_invariants,
+                    doc_requires: dc.requires.clone(),
+                    doc_ensures: dc.ensures.clone(),
+                    doc_loop_invariants: dc.loop_invariants.clone(),
+                    doc_decreases: dc.decreases.clone(),
+                    doc_extra: dc,
                     sig: f.sig.clone(),
                     block: (*f.block).clone(),
                 });
@@ -1501,7 +1683,9 @@ fn collect_functions(
                         let start_line = m.sig.ident.span().start().line;
                         let mut dc = extract_doc_contracts(&m.attrs);
                         dc.loop_invariants
-                            .extend(gather_inline_invs(&m.block, start_line));
+                            .extend(gather_inline(inline_loop_invs, &m.block, start_line));
+                        dc.decreases
+                            .extend(gather_inline(inline_decs, &m.block, start_line));
                         let risk_class = classify_function_risk(&m.sig, &m.block, m.sig.unsafety.is_some());
                         out.push(DiscoveredFunction {
                             crate_name: crate_name.to_owned(),
@@ -1518,9 +1702,11 @@ fn collect_functions(
                             has_generics: impl_has_generics
                                 || has_non_lifetime_generics(&m.sig.generics),
                             risk_class,
-                            doc_requires: dc.requires,
-                            doc_ensures: dc.ensures,
-                            doc_loop_invariants: dc.loop_invariants,
+                            doc_requires: dc.requires.clone(),
+                            doc_ensures: dc.ensures.clone(),
+                            doc_loop_invariants: dc.loop_invariants.clone(),
+                            doc_decreases: dc.decreases.clone(),
+                            doc_extra: dc,
                             sig: m.sig.clone(),
                             block: m.block.clone(),
                         });
@@ -1541,6 +1727,7 @@ fn collect_functions(
                         sub_items,
                         &next_prefix,
                         inline_loop_invs,
+                        inline_decs,
                         out,
                     );
                 }
