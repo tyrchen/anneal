@@ -33,7 +33,9 @@ use syn::{BinOp, Expr, Pat, Stmt, visit::Visit};
 
 use super::{
     contracts::ContractBook,
-    discovery::{DiscoveredFunction, ScalarTy, parse_slice_struct_type},
+    discovery::{
+        DiscoveredFunction, ScalarTy, UnwrappedRetTy, is_str_type, parse_slice_struct_type,
+    },
     isolate::{
         ExternalQueryProjection, InlinableHelper, IsolatedFunction, IsolatedParam, IsolationTier,
         ResolvedContext, canonical_expr_key, extract_field_chain, humanize_expr_key,
@@ -178,6 +180,8 @@ struct L4State<'a> {
     slice_elem_params: BTreeMap<String, ScalarTy>,
     /// Slice/Vec/Array parameters with struct elements (`param_name -> StructName`).
     slice_struct_params: BTreeMap<String, String>,
+    /// Parameters/locals typed `&str` / `String` tracked for slice & UTF-8 boundary checks.
+    str_params: BTreeSet<String>,
     /// Currently in-scope pure scalar variables (name -> known ScalarTy if any).
     scalar_locals: BTreeMap<String, Option<ScalarTy>>,
     /// `Option<Scalar>` parameters or fields projected to `(is_some_ident, val_ident, ty)`.
@@ -198,6 +202,8 @@ struct L4State<'a> {
     has_adt_match: bool,
     has_let_else: bool,
     has_struct_slice_loop: bool,
+    has_str_bounds_checks: bool,
+    has_await_projection: bool,
     meaningful_ops: usize,
     kept_stmt_count: usize,
     is_async: bool,
@@ -316,6 +322,101 @@ impl<'a> L4State<'a> {
     /// Try to translate `expr` into a pair `(lean_expr, probe_expr)` of pure
     /// scalar expressions. Returns `None` if `expr` depends on unprojected
     /// non-scalar values or side effects.
+    fn resolve_str_receiver(&self, expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::Reference(r) => self.resolve_str_receiver(&r.expr),
+            Expr::Paren(p) => self.resolve_str_receiver(&p.expr),
+            Expr::MethodCall(mc)
+                if mc.args.is_empty()
+                    && matches!(
+                        mc.method.to_string().as_str(),
+                        "as_str" | "as_bytes" | "trim" | "trim_start" | "trim_end"
+                    ) =>
+            {
+                self.resolve_str_receiver(&mc.receiver)
+            }
+            Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
+                let name = ep.path.segments[0].ident.to_string();
+                if self.str_params.contains(&name) {
+                    Some((name.clone(), name))
+                } else {
+                    None
+                }
+            }
+            Expr::Field(_) => {
+                let (root, chain) = extract_field_chain(expr)?;
+                if chain.len() == 1
+                    && let Some(rty) = self.root_type_name(&root)
+                    && let Some(smap) = self.rctx.struct_map(rty)
+                    && smap.str_fields.contains(&chain[0])
+                {
+                    let key = format!("{root}.{}", chain[0]);
+                    return Some((key.clone(), key));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_await_expr<'b>(&self, expr: &'b Expr) -> Option<(&'b Expr, Option<UnwrappedRetTy>)> {
+        let mut cur = expr;
+        if let Expr::Try(et) = cur {
+            cur = &et.expr;
+        }
+        let Expr::Await(ea) = cur else {
+            return None;
+        };
+        let base = ea.base.as_ref();
+        let ret = match base {
+            Expr::MethodCall(mc) => {
+                let mname = mc.method.to_string();
+                let recv_ty = extract_field_chain(&mc.receiver).and_then(|(root, chain)| {
+                    let rty = self.root_type_name(&root)?;
+                    if chain.is_empty() {
+                        Some(rty)
+                    } else {
+                        self.rctx.resolve_chain_type_name(rty, &chain)
+                    }
+                });
+                self.rctx
+                    .unwrapped_return(recv_ty, &mname)
+                    .cloned()
+                    .or_else(|| {
+                        recv_ty
+                            .and_then(|rt| self.rctx.method_return(rt, &mname))
+                            .map(UnwrappedRetTy::Scalar)
+                    })
+            }
+            Expr::Call(call) => {
+                if let Expr::Path(ep) = call.func.as_ref()
+                    && let Some(last) = ep.path.segments.last()
+                {
+                    let fname = last.ident.to_string();
+                    let ty_hint: Option<String> = if ep.path.segments.len() >= 2 {
+                        let prev = ep.path.segments[ep.path.segments.len() - 2]
+                            .ident
+                            .to_string();
+                        if prev == "Self" {
+                            self.impl_type.map(str::to_owned)
+                        } else if self.rctx.struct_map(&prev).is_some() {
+                            Some(prev)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    self.rctx.unwrapped_return(ty_hint.as_deref(), &fname).cloned()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Some((base, ret))
+    }
+
     fn slice_expr(&mut self, expr: &Expr) -> Option<(Expr, Expr)> {
         match expr {
             Expr::Lit(l) => match &l.lit {
@@ -342,7 +443,89 @@ impl<'a> L4State<'a> {
                 }
                 Some((syn::parse_quote!(#op #l), syn::parse_quote!(#op #pr)))
             }
+            Expr::Await(_) => {
+                if let Some((base, Some(UnwrappedRetTy::Scalar(st)))) =
+                    self.resolve_await_expr(expr)
+                {
+                    let pname = self.record_ext_query(
+                        canonical_expr_key(base),
+                        format!("{}.await", humanize_expr_key(base)),
+                        st,
+                    );
+                    self.has_await_projection = true;
+                    let id = safe_syn_ident(&pname);
+                    let e: Expr = syn::parse_quote!(#id);
+                    return Some((e.clone(), e));
+                }
+                None
+            }
+            Expr::Reference(r) => {
+                // Support `&s[a..b]` / `&s[..b]` / `&s[a..]` range slicing bounds check!
+                if let Expr::Index(ei) = r.expr.as_ref()
+                    && matches!(ei.index.as_ref(), Expr::Range(_))
+                {
+                    return self.slice_expr(&r.expr);
+                }
+                self.slice_expr(&r.expr)
+            }
             Expr::Index(ei) => {
+                // Range slicing bounds check: `&s[a..b]`, `&s[..b]`, `&s[a..]`, `&s[a..=b]`
+                // on both `&str`/`String` and `&[T]`/`Vec<T>`!
+                if let Expr::Range(er) = ei.index.as_ref() {
+                    let target = self.resolve_str_receiver(&ei.expr).or_else(|| {
+                        self.resolve_slice_receiver(&ei.expr)
+                            .map(|(k, d, _)| (k, d))
+                    });
+                    if let Some((skey, sdisp)) = target {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let len_id = safe_syn_ident(&len_param);
+                        let start_pair: (Expr, Expr) = match &er.start {
+                            Some(s) => self.slice_expr(s)?,
+                            None => (syn::parse_quote!(0usize), syn::parse_quote!(0usize)),
+                        };
+                        let end_pair: (Expr, Expr) = match &er.end {
+                            Some(e) => {
+                                let (le, pe) = self.slice_expr(e)?;
+                                if matches!(er.limits, syn::RangeLimits::Closed(_)) {
+                                    (
+                                        syn::parse_quote!(((#le) as usize) + 1usize),
+                                        syn::parse_quote!(((#pe) as usize) + 1usize),
+                                    )
+                                } else {
+                                    (
+                                        syn::parse_quote!(((#le) as usize)),
+                                        syn::parse_quote!(((#pe) as usize)),
+                                    )
+                                }
+                            }
+                            None => (
+                                syn::parse_quote!(#len_id),
+                                syn::parse_quote!(#len_id),
+                            ),
+                        };
+                        let (ls, ps) = start_pair;
+                        let (le, pe) = end_pair;
+                        self.has_str_bounds_checks = true;
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        let lean_e: Expr = syn::parse_quote! {{
+                            let __rs: usize = (#ls) as usize;
+                            let __re: usize = #le;
+                            if __rs <= __re && __re <= #len_id { __re - __rs } else { 0usize }
+                        }};
+                        let probe_e: Expr = syn::parse_quote! {{
+                            let __rs: usize = (#ps) as usize;
+                            let __re: usize = #pe;
+                            let _ = [0u8; 1][if __rs <= __re && __re <= #len_id { 0usize } else { 1usize }];
+                            __re - __rs
+                        }};
+                        return Some((lean_e, probe_e));
+                    }
+                }
                 // Profile v2-faithful slice/array element indexing `s[idx]`:
                 // shares the exact same `__ext_k` length param as `s.len()` and emits
                 // a genuine MIR `bounds_check` assert in `probe_expr`!
@@ -359,8 +542,8 @@ impl<'a> L4State<'a> {
                     format!("{sdisp}[*]"),
                     elem_ty,
                 );
-                let len_id = syn::Ident::new(&len_param, proc_macro2::Span::call_site());
-                let elem_id = syn::Ident::new(&elem_param, proc_macro2::Span::call_site());
+                let len_id = safe_syn_ident(&len_param);
+                let elem_id = safe_syn_ident(&elem_param);
                 let zero_expr: Expr = syn::parse_str(elem_ty.zero_literal()).ok()?;
                 self.has_slice_bounds_checks = true;
                 self.meaningful_ops += 1;
@@ -613,6 +796,10 @@ impl<'a> L4State<'a> {
                 None
             }
             Expr::Try(t) => {
+                // 0. `expr.await?` delegates to `Expr::Await` scalar projection.
+                if matches!(t.expr.as_ref(), Expr::Await(_)) {
+                    return self.slice_expr(&t.expr);
+                }
                 // 1. `a.checked_{add,sub}(b)[.ok_or[_else](...)]?`
                 if let Some(super::isolate::CheckedPattern::TryChecked { op, lhs, rhs }) =
                     match_checked_try(expr)
@@ -845,6 +1032,92 @@ impl<'a> L4State<'a> {
                     return Some((lr, pr));
                 }
 
+                // 3d. String / slice boundary APIs: `split_at(mid)`, `floor_char_boundary(idx)`,
+                // `ceil_char_boundary(idx)`, `s[a..b].len()`, `s[a..b].is_empty()`.
+                if matches!(mname.as_str(), "len" | "is_empty")
+                    && mc.args.is_empty()
+                    && matches!(
+                        mc.receiver.as_ref(),
+                        Expr::Index(ei) if matches!(ei.index.as_ref(), Expr::Range(_))
+                    )
+                    && let Some((ll, pl)) = self.slice_expr(&mc.receiver)
+                {
+                    if mname == "len" {
+                        return Some((ll, pl));
+                    }
+                    return Some((
+                        syn::parse_quote!(((#ll) == 0usize)),
+                        syn::parse_quote!(((#pl) == 0usize)),
+                    ));
+                }
+                if let Some((skey, sdisp)) = self.resolve_str_receiver(&mc.receiver) {
+                    if mname == "len" && mc.args.is_empty() {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let id = safe_syn_ident(&len_param);
+                        let e: Expr = syn::parse_quote!(#id);
+                        return Some((e.clone(), e));
+                    }
+                    if mname == "is_empty" && mc.args.is_empty() {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let id = safe_syn_ident(&len_param);
+                        let e: Expr = syn::parse_quote!((#id == 0usize));
+                        return Some((e.clone(), e));
+                    }
+                    if matches!(mname.as_str(), "floor_char_boundary" | "ceil_char_boundary")
+                        && mc.args.len() == 1
+                        && let Some((lidx, pidx)) = self.slice_expr(&mc.args[0])
+                    {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let len_id = safe_syn_ident(&len_param);
+                        self.has_str_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __i: usize = (#lidx) as usize; if __i > #len_id { #len_id } else { __i } }),
+                            syn::parse_quote!({ let __i: usize = (#pidx) as usize; if __i > #len_id { #len_id } else { __i } }),
+                        ));
+                    }
+                }
+                if matches!(mname.as_str(), "split_at" | "split_at_mut")
+                    && mc.args.len() == 1
+                    && let Some((lidx, pidx)) = self.slice_expr(&mc.args[0])
+                {
+                    let target = self.resolve_str_receiver(&mc.receiver).or_else(|| {
+                        self.resolve_slice_receiver(&mc.receiver)
+                            .map(|(k, d, _)| (k, d))
+                    });
+                    if let Some((skey, sdisp)) = target {
+                        let len_param = self.record_ext_query(
+                            format!("{skey}.len()"),
+                            format!("{sdisp}.len()"),
+                            ScalarTy::Usize,
+                        );
+                        let len_id = safe_syn_ident(&len_param);
+                        self.has_str_bounds_checks = true;
+                        self.has_slice_bounds_checks = true;
+                        self.meaningful_ops += 1;
+                        return Some((
+                            syn::parse_quote!({ let __m: usize = (#lidx) as usize; if __m <= #len_id { __m } else { #len_id } }),
+                            syn::parse_quote!({
+                                let __m: usize = (#pidx) as usize;
+                                let _ = [0u8; 1][if __m <= #len_id { 0usize } else { 1usize }];
+                                __m
+                            }),
+                        ));
+                    }
+                }
+
                 // 4. External scalar query on non-scalar field/param (including chained
                 //    zero-arg calls like `self.model_dir.as_os_str().is_empty()`).
                 if let Some((root, chain)) = extract_deep_receiver_root(&mc.receiver) {
@@ -1001,6 +1274,23 @@ impl<'a> L4State<'a> {
                         Some((
                             syn::parse_quote!({ let __a = #lr; let __b = #la; if __a >= __b { __a - __b } else { __b - __a } }),
                             syn::parse_quote!((#pr).abs_diff(#pa)),
+                        ))
+                    }
+                    ("next_multiple_of", 1) => {
+                        let (la, pa) = self.slice_expr(&mc.args[0])?;
+                        self.meaningful_ops += 1;
+                        Some((
+                            syn::parse_quote!({
+                                let __a = #lr;
+                                let __b = #la;
+                                if __b == 0 {
+                                    0
+                                } else {
+                                    let __rem = __a % __b;
+                                    if __rem == 0 { __a } else { __a + (__b - __rem) }
+                                }
+                            }),
+                            syn::parse_quote!((#pr).next_multiple_of(#pa)),
                         ))
                     }
                     _ => None,
@@ -1414,6 +1704,46 @@ impl<'a> L4State<'a> {
                     let _ = self.try_slice_iter_reduction(&init.expr, lean_out, probe_out);
                     self.has_stripped_effects = true;
                     self.harvest_scalar_args(&init.expr, lean_out, probe_out);
+                    // Project `.await` / `.await?` bindings so async functions keep all
+                    // downstream scalar/struct/str arithmetic & bounds checks!
+                    if let Some((await_base, ret_opt)) = self.resolve_await_expr(&init.expr) {
+                        self.has_await_projection = true;
+                        match ret_opt {
+                            Some(UnwrappedRetTy::Scalar(ty)) => {
+                                let pname = self.record_ext_query(
+                                    canonical_expr_key(await_base),
+                                    format!("{}.await", humanize_expr_key(await_base)),
+                                    ty,
+                                );
+                                self.scalar_locals.insert(vname, Some(ty));
+                                self.kept_stmt_count += 1;
+                                let pid = safe_syn_ident(&pname);
+                                if is_mut {
+                                    lean_out.push(syn::parse_quote!(let mut #ident = #pid;));
+                                    probe_out.push(syn::parse_quote!(let mut #ident = #pid;));
+                                } else {
+                                    lean_out.push(syn::parse_quote!(let #ident = #pid;));
+                                    probe_out.push(syn::parse_quote!(let #ident = #pid;));
+                                }
+                                return;
+                            }
+                            Some(UnwrappedRetTy::Struct(sname)) => {
+                                self.struct_params.insert(vname, sname);
+                                return;
+                            }
+                            Some(UnwrappedRetTy::Str) => {
+                                self.str_params.insert(vname.clone());
+                                self.opaque_params.insert(vname);
+                                return;
+                            }
+                            None => {
+                                if annotated_ty.is_none() {
+                                    self.opaque_params.insert(vname);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     // If the binding had an explicit scalar type annotation (`let n: usize = ext()?;`),
                     // project it to a symbolic scalar parameter so downstream arithmetic is checked!
                     if let Some(ty) = annotated_ty {
@@ -2559,6 +2889,7 @@ pub(super) fn try_isolate_l4(
     let mut opt_scalar_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
     let mut slice_elem_params: BTreeMap<String, ScalarTy> = BTreeMap::new();
     let mut slice_struct_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut str_params: BTreeSet<String> = BTreeSet::new();
     let mut scalar_locals: BTreeMap<String, Option<ScalarTy>> = BTreeMap::new();
 
     for input in &func.sig.inputs {
@@ -2583,6 +2914,9 @@ pub(super) fn try_isolate_l4(
                     ));
                 } else if let Some(inner_ty) = parse_option_scalar_param(&pt.ty, rctx) {
                     opt_scalar_params.insert(pname, inner_ty);
+                } else if is_str_type(&pt.ty) {
+                    str_params.insert(pname.clone());
+                    opaque_params.insert(pname);
                 } else if let Some(elem_ty) = rctx.parse_slice_elem(&pt.ty) {
                     slice_elem_params.insert(pname.clone(), elem_ty);
                     opaque_params.insert(pname);
@@ -2619,6 +2953,7 @@ pub(super) fn try_isolate_l4(
         opt_scalar_params,
         slice_elem_params,
         slice_struct_params,
+        str_params,
         scalar_locals,
         opt_scalar_proj: BTreeMap::new(),
         projected_fields: BTreeMap::new(),
@@ -2634,6 +2969,8 @@ pub(super) fn try_isolate_l4(
         has_adt_match: false,
         has_let_else: false,
         has_struct_slice_loop: false,
+        has_str_bounds_checks: false,
+        has_await_projection: false,
         meaningful_ops: 0,
         kept_stmt_count: 0,
         is_async: func.is_async,
@@ -2854,7 +3191,9 @@ pub(super) fn try_isolate_l4(
         if let Some(e) = rctx.unit_enum(ename) {
             for (idx, variant) in e.variants.iter().enumerate() {
                 support_decls.push(format!(
-                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{ename}_{variant}: u32 = {idx}u32;"
+                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{}_{}: u32 = {idx}u32;",
+                    sanitize_ident_part(ename),
+                    sanitize_ident_part(variant),
                 ));
             }
         }
@@ -2865,7 +3204,9 @@ pub(super) fn try_isolate_l4(
             && let Some(c) = s.assoc_consts.iter().find(|x| x.name == cname)
         {
             support_decls.push(format!(
-                "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ASSOC_{owner}_{cname}: {} = {};",
+                "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ASSOC_{}_{}: {} = {};",
+                sanitize_ident_part(owner),
+                sanitize_ident_part(cname),
                 c.ty.rust_str(),
                 c.expr_src
             ));
@@ -2873,6 +3214,12 @@ pub(super) fn try_isolate_l4(
     }
 
     let mut notes = Vec::new();
+    if state.has_str_bounds_checks {
+        notes.push("string/slice range or split_at bounds checked".to_owned());
+    }
+    if state.has_await_projection {
+        notes.push("async .await result projected symbolically".to_owned());
+    }
     if state.has_slice_bounds_checks {
         notes.push("slice/array indexing bounds-checked against projected length".to_owned());
     }

@@ -16,7 +16,7 @@ use std::{
     process::Command,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 /// One discovered user crate in the target Rust repository.
@@ -155,6 +155,28 @@ pub struct AdtEnumInfo {
     pub variants: Vec<AdtVariantInfo>,
 }
 
+/// High-level risk classification of a discovered Rust function for computing
+/// risk-weighted core-logic coverage separately from pure IO/serialization glue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskClass {
+    /// Contains arithmetic, indexing/slicing, unsafe code, floating-point ops,
+    /// bounds-sensitive APIs, or mutable state transitions.
+    CriticalLogic,
+    /// Pure IO/routing/serialization/constructor glue with no arithmetic,
+    /// indexing, unsafe, floating-point, or state-mutating operations.
+    PureGlueIo,
+}
+
+/// Unwrapped return type of a workspace function/method (after stripping
+/// `Result<T, E>` / `Option<T>`) used for `.await` and external-call projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnwrappedRetTy {
+    Scalar(ScalarTy),
+    Struct(String),
+    Str,
+}
+
 /// Pure scalar fields collected from a local `struct` definition.
 #[derive(Clone, Debug, Default)]
 pub struct StructFieldMap {
@@ -170,6 +192,8 @@ pub struct StructFieldMap {
     pub slice_elem_fields: BTreeMap<String, ScalarTy>,
     /// Maps `field_name -> StructName` for `Vec<Struct>` / `&[Struct]` / `[Struct; N]` fields.
     pub slice_struct_fields: BTreeMap<String, String>,
+    /// String / `&str` fields tracked for UTF-8 slice length & bounds checking.
+    pub str_fields: BTreeSet<String>,
     /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
     /// for cross-file field/method resolution.
     pub field_type_names: BTreeMap<String, String>,
@@ -201,6 +225,9 @@ pub struct RepoTypeIndex {
     pub adt_enums: BTreeMap<String, AdtEnumInfo>,
     pub structs: BTreeMap<String, StructFieldMap>,
     pub method_returns: BTreeMap<(String, String), ScalarTy>,
+    /// Workspace-wide unwrapped return types keyed by `(Option<TypeName>, bare_name)`
+    /// for projecting `.await` / `.await?` bindings cleanly.
+    pub unwrapped_returns: BTreeMap<(Option<String>, String), UnwrappedRetTy>,
     pub crate_consts: BTreeMap<String, Vec<PureConst>>,
 }
 
@@ -222,6 +249,8 @@ pub struct DiscoveredFunction {
     pub is_async: bool,
     pub is_unsafe: bool,
     pub has_generics: bool,
+    /// Risk classification distinguishing core logic from pure IO/glue.
+    pub risk_class: RiskClass,
     /// Explicit `/// @anneal:requires <expr>` doc-comment preconditions.
     pub doc_requires: Vec<String>,
     /// Explicit `/// @anneal:ensures <expr>` doc-comment postconditions.
@@ -358,6 +387,7 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
             for (k, v) in &smap.slice_struct_fields {
                 entry.slice_struct_fields.entry(k.clone()).or_insert_with(|| v.clone());
             }
+            entry.str_fields.extend(smap.str_fields.iter().cloned());
             for inv in &smap.doc_invariants {
                 if !entry.doc_invariants.contains(inv) {
                     entry.doc_invariants.push(inv.clone());
@@ -389,10 +419,75 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
                     .entry((ty_name.clone(), func.bare_name.clone()))
                     .or_insert(st);
             }
+            if let syn::ReturnType::Type(_, ret_ty) = &func.sig.output
+                && let Some(unwrapped) = classify_unwrapped_return(ret_ty, &index)
+            {
+                index
+                    .unwrapped_returns
+                    .entry((func.impl_type.clone(), func.bare_name.clone()))
+                    .or_insert(unwrapped);
+            }
         }
     }
 
     index
+}
+
+fn classify_unwrapped_return(ty: &syn::Type, index: &RepoTypeIndex) -> Option<UnwrappedRetTy> {
+    let inner = unwrap_result_or_option_type(ty);
+    if let Some(st) = parse_scalar_type(inner, &index.unit_enums)
+        .or_else(|| parse_nonzero_scalar_type(inner))
+    {
+        return Some(UnwrappedRetTy::Scalar(st));
+    }
+    if is_str_type(inner) {
+        return Some(UnwrappedRetTy::Str);
+    }
+    if let Some(ident) = extract_base_type_ident(inner)
+        && index.structs.contains_key(&ident)
+    {
+        return Some(UnwrappedRetTy::Struct(ident));
+    }
+    None
+}
+
+fn unwrap_result_or_option_type(ty: &syn::Type) -> &syn::Type {
+    if let syn::Type::Path(tp) = ty
+        && tp.qself.is_none()
+        && let Some(seg) = tp.path.segments.last()
+        && matches!(seg.ident.to_string().as_str(), "Result" | "Option")
+        && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+    {
+        return unwrap_result_or_option_type(inner);
+    }
+    ty
+}
+
+/// Returns true if `ty` represents a UTF-8 string slice or owned string
+/// (`&str`, `&mut str`, `String`, `&String`, `Box<str>`, `Cow<..., str>`).
+pub(super) fn is_str_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => is_str_type(&r.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let Some(seg) = tp.path.segments.last() else {
+                return false;
+            };
+            let name = seg.ident.to_string();
+            if matches!(name.as_str(), "str" | "String") {
+                return true;
+            }
+            if matches!(name.as_str(), "Box" | "Cow" | "Arc" | "Rc")
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+            {
+                return ab.args.iter().any(|a| {
+                    matches!(a, syn::GenericArgument::Type(inner) if is_str_type(inner))
+                });
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn discover_crates(
@@ -837,6 +932,8 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                                 fields.slice_elem_fields.insert(fname, elem_ty);
                             } else if let Some(elem_struct) = parse_slice_struct_type(&f.ty) {
                                 fields.slice_struct_fields.insert(fname, elem_struct);
+                            } else if is_str_type(&f.ty) {
+                                fields.str_fields.insert(fname);
                             }
                         }
                     }
@@ -952,6 +1049,7 @@ fn collect_functions(
                     format!("{mod_prefix}::{bare}")
                 };
                 let (doc_requires, doc_ensures, _) = extract_doc_contracts(&f.attrs);
+                let risk_class = classify_function_risk(&f.sig, &f.block, f.sig.unsafety.is_some());
                 out.push(DiscoveredFunction {
                     crate_name: crate_name.to_owned(),
                     file_path: path.to_path_buf(),
@@ -965,6 +1063,7 @@ fn collect_functions(
                     is_async: f.sig.asyncness.is_some(),
                     is_unsafe: f.sig.unsafety.is_some(),
                     has_generics: has_non_lifetime_generics(&f.sig.generics),
+                    risk_class,
                     doc_requires,
                     doc_ensures,
                     sig: f.sig.clone(),
@@ -994,6 +1093,7 @@ fn collect_functions(
                             format!("{mod_prefix}::{owner}::{bare}")
                         };
                         let (doc_requires, doc_ensures, _) = extract_doc_contracts(&m.attrs);
+                        let risk_class = classify_function_risk(&m.sig, &m.block, m.sig.unsafety.is_some());
                         out.push(DiscoveredFunction {
                             crate_name: crate_name.to_owned(),
                             file_path: path.to_path_buf(),
@@ -1008,6 +1108,7 @@ fn collect_functions(
                             is_unsafe: m.sig.unsafety.is_some(),
                             has_generics: impl_has_generics
                                 || has_non_lifetime_generics(&m.sig.generics),
+                            risk_class,
                             doc_requires,
                             doc_ensures,
                             sig: m.sig.clone(),
@@ -1035,5 +1136,112 @@ fn collect_functions(
             }
             _ => {}
         }
+    }
+}
+
+fn classify_function_risk(sig: &syn::Signature, block: &syn::Block, is_unsafe: bool) -> RiskClass {
+    use syn::visit::Visit;
+    if is_unsafe {
+        return RiskClass::CriticalLogic;
+    }
+    let sig_str = quote::quote!(#sig).to_string();
+    if sig_str
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|t| matches!(t, "f32" | "f64" | "f16" | "f128"))
+    {
+        return RiskClass::CriticalLogic;
+    }
+
+    struct RiskVisitor {
+        critical: bool,
+    }
+    impl<'ast> Visit<'ast> for RiskVisitor {
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            if matches!(
+                node.op,
+                syn::BinOp::Add(_)
+                    | syn::BinOp::Sub(_)
+                    | syn::BinOp::Mul(_)
+                    | syn::BinOp::Div(_)
+                    | syn::BinOp::Rem(_)
+                    | syn::BinOp::Shl(_)
+                    | syn::BinOp::Shr(_)
+                    | syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) {
+                self.critical = true;
+                return;
+            }
+            syn::visit::visit_expr_binary(self, node);
+        }
+
+        fn visit_expr_index(&mut self, _: &'ast syn::ExprIndex) {
+            self.critical = true;
+        }
+
+        fn visit_expr_unsafe(&mut self, _: &'ast syn::ExprUnsafe) {
+            self.critical = true;
+        }
+
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            if matches!(node.left.as_ref(), syn::Expr::Field(_)) {
+                self.critical = true;
+                return;
+            }
+            syn::visit::visit_expr_assign(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let m = node.method.to_string();
+            if matches!(
+                m.as_str(),
+                "checked_add"
+                    | "checked_sub"
+                    | "checked_mul"
+                    | "checked_div"
+                    | "checked_rem"
+                    | "saturating_add"
+                    | "saturating_sub"
+                    | "saturating_mul"
+                    | "wrapping_add"
+                    | "wrapping_sub"
+                    | "wrapping_mul"
+                    | "div_ceil"
+                    | "next_multiple_of"
+                    | "is_multiple_of"
+                    | "abs_diff"
+                    | "clamp"
+                    | "split_at"
+                    | "split_at_mut"
+                    | "chunks"
+                    | "chunks_exact"
+                    | "windows"
+                    | "step_by"
+                    | "get_unchecked"
+                    | "get_unchecked_mut"
+                    | "from_raw_parts"
+                    | "from_raw_parts_mut"
+                    | "add"
+                    | "sub"
+                    | "offset"
+            ) {
+                self.critical = true;
+                return;
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+
+    let mut v = RiskVisitor { critical: false };
+    v.visit_block(block);
+    if v.critical {
+        RiskClass::CriticalLogic
+    } else {
+        RiskClass::PureGlueIo
     }
 }

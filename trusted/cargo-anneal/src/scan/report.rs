@@ -14,6 +14,7 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use serde::Serialize;
 
 use super::{
+    ai_prove::{AiProofOutcome, AiProveSummary},
     float_audit::{FloatAuditSummary, FloatFindingKind},
     isolate::{ExcludedFunction, ExclusionReason, IsolationTier},
     prove::{FunctionVerdict, VerifiedFunctionReport},
@@ -37,6 +38,12 @@ pub struct ScanExtraMetrics {
     pub diff_affected_functions: usize,
     pub float_audit: FloatAuditSummary,
     pub state_machine_invariants: StateMachineSummary,
+    pub critical_logic_functions: usize,
+    pub pure_glue_io_functions: usize,
+    pub critical_isolated_functions: usize,
+    pub critical_verified_functions: usize,
+    pub ai_prove: AiProveSummary,
+    pub kani_harnesses_emitted: usize,
 }
 
 /// Per-crate verification and coverage counts.
@@ -74,6 +81,12 @@ pub struct ScanSummary {
     pub excluded_total: usize,
     pub isolation_coverage_pct: f64,
     pub lean_verified_coverage_pct: f64,
+    pub critical_logic_functions: usize,
+    pub pure_glue_io_functions: usize,
+    pub critical_isolated_functions: usize,
+    pub critical_verified_functions: usize,
+    pub critical_isolation_coverage_pct: f64,
+    pub critical_verified_coverage_pct: f64,
     pub receipts_emitted: usize,
     pub total_replayed_declarations: u64,
     pub smt_overflow_proven: usize,
@@ -86,6 +99,9 @@ pub struct ScanSummary {
     pub v2_scaffolds_emitted: usize,
     pub v2_capture_ready: usize,
     pub v2_verified_count: usize,
+    pub ai_receipt_v3_proven: usize,
+    pub ai_certified_contracts: usize,
+    pub kani_harnesses_emitted: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +127,7 @@ pub struct RepoScanReport {
     pub float_audit: FloatAuditSummary,
     pub state_machine_invariants: StateMachineSummary,
     pub v2_auto_proofs: V2AutoSummary,
+    pub ai_prove: AiProveSummary,
 }
 
 /// Aggregate raw per-function verification and exclusion records into a
@@ -271,6 +288,18 @@ pub fn build_report(
         excluded_total,
         isolation_coverage_pct: pct(isolated_total, total_functions),
         lean_verified_coverage_pct: pct(lean_verified_total + refuted_count, total_functions),
+        critical_logic_functions: extra.critical_logic_functions,
+        pure_glue_io_functions: extra.pure_glue_io_functions,
+        critical_isolated_functions: extra.critical_isolated_functions,
+        critical_verified_functions: extra.critical_verified_functions,
+        critical_isolation_coverage_pct: pct(
+            extra.critical_isolated_functions,
+            extra.critical_logic_functions,
+        ),
+        critical_verified_coverage_pct: pct(
+            extra.critical_verified_functions,
+            extra.critical_logic_functions,
+        ),
         receipts_emitted,
         total_replayed_declarations,
         smt_overflow_proven,
@@ -283,6 +312,9 @@ pub fn build_report(
         v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
         v2_capture_ready: extra.v2_capture_ready,
         v2_verified_count: extra.v2_auto_proofs.verified_count,
+        ai_receipt_v3_proven: extra.ai_prove.receipt_v3_proven,
+        ai_certified_contracts: extra.ai_prove.certified_contracts,
+        kani_harnesses_emitted: extra.kani_harnesses_emitted,
         cache_hits: extra.cache_hits,
         cache_misses: extra.cache_misses,
         diff_base: extra.diff_base,
@@ -293,7 +325,7 @@ pub fn build_report(
     };
 
     RepoScanReport {
-        schema_version: 3,
+        schema_version: 4,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -305,6 +337,7 @@ pub fn build_report(
         float_audit: extra.float_audit,
         state_machine_invariants: extra.state_machine_invariants,
         v2_auto_proofs: extra.v2_auto_proofs,
+        ai_prove: extra.ai_prove,
     }
 }
 
@@ -386,6 +419,19 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
 
     let _ = writeln!(out, "Coverage Summary:");
     let _ = writeln!(out, "  Total production functions : {}", s.total_functions);
+    if s.critical_logic_functions > 0 {
+        let _ = writeln!(
+            out,
+            "  Core Risk Coverage         : {}/{} critical logic fn(s) isolated ({:.1}%), {}/{} Lean-decided ({:.1}%) [excluded {} pure IO/glue fn(s) from risk denominator]",
+            s.critical_isolated_functions,
+            s.critical_logic_functions,
+            s.critical_isolation_coverage_pct,
+            s.critical_verified_functions,
+            s.critical_logic_functions,
+            s.critical_verified_coverage_pct,
+            s.pure_glue_io_functions
+        );
+    }
     let _ = writeln!(
         out,
         "  Isolated into Lean slices  : {} ({:.1}%)  [L0={}, L1={}, L2={}, L3={}, L4={}]",
@@ -627,6 +673,41 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 out,
                 "  ... and {} more float finding(s) (pass -v or --report-out)",
                 fa.findings.len() - limit
+            );
+        }
+    }
+
+    if report.ai_prove.enabled && !report.ai_prove.results.is_empty() {
+        let ai = &report.ai_prove;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "ZERO-TRUST AI PROOF & CONTRACT SYNTHESIS (all results verified by Lean 4 / con-ron):"
+        );
+        let _ = writeln!(
+            out,
+            "  Attempted {} target(s) ({} total iter(s)): {} Receipt v3 proven, {} bv_decide-certified contract(s), {} exhausted",
+            ai.targets_attempted,
+            ai.total_iterations,
+            ai.receipt_v3_proven,
+            ai.certified_contracts,
+            ai.exhausted
+        );
+        for r in &ai.results {
+            let tag = match r.outcome {
+                AiProofOutcome::ProvenReceiptV3 => "AI-RECEIPT-V3",
+                AiProofOutcome::CertifiedContractSuggestion => "AI-CONTRACT-CERTIFIED",
+                AiProofOutcome::Exhausted => "AI-EXHAUSTED",
+            };
+            let extra_str = match (&r.suggested_contract, &r.replayed_declarations) {
+                (Some(c), _) => format!(" -> suggest `{c}`"),
+                (_, Some(d)) => format!(" ({d} con-ron replayed decls)"),
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` (iters={}){extra_str}",
+                r.rel_path, r.line, r.qual_name, r.iterations_used
             );
         }
     }

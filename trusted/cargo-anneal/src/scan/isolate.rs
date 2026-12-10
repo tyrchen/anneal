@@ -435,6 +435,18 @@ impl<'a> ResolvedContext<'a> {
             .copied()
     }
 
+    pub(super) fn unwrapped_return(
+        &self,
+        ty_name: Option<&str>,
+        fn_name: &str,
+    ) -> Option<&'a super::discovery::UnwrappedRetTy> {
+        let key = (ty_name.map(str::to_owned), fn_name.to_owned());
+        self.repo_idx
+            .unwrapped_returns
+            .get(&key)
+            .or_else(|| self.repo_idx.unwrapped_returns.get(&(None, fn_name.to_owned())))
+    }
+
     pub(super) fn all_consts(&self) -> Vec<&'a PureConst> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -1929,6 +1941,23 @@ impl VisitMut for SliceRewriter<'_> {
                         let __a = #l;
                         let __b = #r;
                         if __a >= __b { __a - __b } else { __b - __a }
+                    });
+                    return;
+                }
+                ("next_multiple_of", 1) => {
+                    let mut l = (*mc.receiver).clone();
+                    let mut r = mc.args[0].clone();
+                    self.visit_expr_mut(&mut l);
+                    self.visit_expr_mut(&mut r);
+                    *expr = syn::parse_quote!({
+                        let __a = #l;
+                        let __b = #r;
+                        if __b == 0 {
+                            0
+                        } else {
+                            let __rem = __a % __b;
+                            if __rem == 0 { __a } else { __a + (__b - __rem) }
+                        }
                     });
                     return;
                 }

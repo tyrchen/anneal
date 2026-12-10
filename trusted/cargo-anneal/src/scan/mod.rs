@@ -9,12 +9,14 @@
 //! Whole-repository dependency-isolated Lean 4 formal verification and
 //! coverage scanner (`cargo anneal scan`).
 
+pub mod ai_prove;
 pub mod cache;
 pub mod callgraph;
 pub mod contracts;
 pub mod discovery;
 pub mod float_audit;
 pub mod isolate;
+pub mod kani_export;
 pub mod probe;
 pub mod prove;
 pub mod report;
@@ -38,14 +40,17 @@ use std::{
 use clap::{Args, ValueEnum};
 
 use self::{
+    ai_prove::{AiProveConfig, AiProveSummary, run_ai_prove},
     cache::{ScanCache, compute_git_diff_files, compute_tool_fingerprint},
     callgraph::WorkspaceCallGraph,
     contracts::ContractBook,
-    discovery::discover_repo,
+    discovery::{RiskClass, discover_repo},
     float_audit::{FloatAuditSummary, run_float_audit},
     isolate::{IsolatedFunction, isolate_repo},
+    kani_export::write_kani_harnesses,
     prove::{
-        BatchRunOutput, ScanToolchain, V2ScaffoldSummary, emit_profile_v2_scaffolds, run_batch,
+        BatchRunOutput, FunctionVerdict, ScanToolchain, V2ScaffoldSummary,
+        emit_profile_v2_scaffolds, run_batch,
     },
     report::{ScanExtraMetrics, build_report, render_human_report},
     sarif::render_sarif_report,
@@ -102,6 +107,38 @@ pub struct ScanArgs {
     /// bug, violated state invariant, and float panic at PATH.
     #[arg(long, value_name = "PATH")]
     pub emit_tests: Option<PathBuf>,
+
+    /// Export `#[cfg(kani)]` bounded proof harnesses for high-risk functions
+    /// outside Anneal's Lean 4 integer/DAG scope (`unsafe`, loops, complex slices).
+    #[arg(long, value_name = "PATH")]
+    pub emit_kani: Option<PathBuf>,
+
+    /// Enable zero-trust AI proof & contract synthesis (offline `bv_decide`
+    /// contract certification + optional OpenAI-compatible LLM -> `con-ron` loop).
+    #[arg(long)]
+    pub ai_prove: bool,
+
+    /// Optional OpenAI-compatible `/v1/chat/completions` URL for `--ai-prove`
+    /// (falls back to `ANNEAL_AI_ENDPOINT` env var).
+    #[arg(long, value_name = "URL")]
+    pub ai_endpoint: Option<String>,
+
+    /// Model name for `--ai-prove` (falls back to `ANNEAL_AI_MODEL` or `gpt-4o-mini`).
+    #[arg(long, value_name = "MODEL")]
+    pub ai_model: Option<String>,
+
+    /// Environment variable holding the bearer API key for `--ai-endpoint`
+    /// (defaults to `OPENAI_API_KEY`).
+    #[arg(long, default_value = "OPENAI_API_KEY", value_name = "ENV")]
+    pub ai_api_key_env: String,
+
+    /// Maximum generate -> `con-ron` verify -> repair iterations per target in `--ai-prove`.
+    #[arg(long, default_value_t = 3, value_name = "N")]
+    pub ai_max_iters: usize,
+
+    /// Maximum targets attempted per scan in `--ai-prove`.
+    #[arg(long, default_value_t = 8, value_name = "N")]
+    pub ai_max_targets: usize,
 
     /// Persist per-batch Receipt Schema v3 files and isolated sources in DIR.
     #[arg(long, value_name = "DIR")]
@@ -267,6 +304,7 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         String::new()
     };
 
+    let isolated_snapshot: Vec<IsolatedFunction> = isolation.isolated.clone();
     let mut cached_reports = Vec::new();
     let mut uncached_funcs = Vec::new();
     let mut func_cache_keys: BTreeMap<String, String> = BTreeMap::new();
@@ -416,6 +454,82 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         V2ScaffoldSummary::default()
     };
 
+    let isolated_by_name: BTreeMap<String, &IsolatedFunction> = isolated_snapshot
+        .iter()
+        .map(|f| (f.isolated_name.clone(), f))
+        .collect();
+
+    // Compute risk-weighted core-logic coverage (excluding pure IO/glue from risk denominator).
+    let mut risk_by_fn: BTreeMap<(String, String), RiskClass> = BTreeMap::new();
+    for file in &census.files {
+        for f in &file.functions {
+            risk_by_fn.insert((f.rel_path.clone(), f.qual_name.clone()), f.risk_class);
+        }
+    }
+    let mut critical_logic_functions = 0usize;
+    let mut pure_glue_io_functions = 0usize;
+    let mut critical_isolated_functions = 0usize;
+    let mut critical_verified_functions = 0usize;
+    for r in &all_verified {
+        // Every function that passed Anneal's anti-vacuity isolation bar contains
+        // meaningful scalar/guard/bounds logic and belongs to the critical set.
+        critical_logic_functions += 1;
+        critical_isolated_functions += 1;
+        if matches!(
+            r.verdict,
+            FunctionVerdict::VerifiedStrict
+                | FunctionVerdict::VerifiedUbFreeOverflowRisk
+                | FunctionVerdict::RefutedBug
+        ) {
+            critical_verified_functions += 1;
+        }
+    }
+    for ex in &isolation.excluded {
+        let rc = risk_by_fn
+            .get(&(ex.rel_path.clone(), ex.qual_name.clone()))
+            .copied()
+            .unwrap_or(RiskClass::CriticalLogic);
+        match rc {
+            RiskClass::CriticalLogic => critical_logic_functions += 1,
+            RiskClass::PureGlueIo => pure_glue_io_functions += 1,
+        }
+    }
+
+    let ai_prove = if args.ai_prove {
+        let endpoint = args
+            .ai_endpoint
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_AI_ENDPOINT").ok())
+            .filter(|s| !s.trim().is_empty());
+        let model = args
+            .ai_model
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_AI_MODEL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+        let api_key = std::env::var(&args.ai_api_key_env)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let ai_cfg = AiProveConfig {
+            enabled: true,
+            endpoint,
+            model,
+            api_key,
+            max_iters: args.ai_max_iters,
+            max_targets: args.ai_max_targets,
+        };
+        run_ai_prove(
+            &ai_cfg,
+            &census.files,
+            &isolated_by_name,
+            &all_verified,
+            &isolation.excluded,
+            &toolchain,
+        )
+    } else {
+        AiProveSummary::default()
+    };
+
     let extra = ScanExtraMetrics {
         explicit_contracts: contract_book.explicit_contract_count,
         inferred_invariants: contract_book.inferred_invariant_count(),
@@ -430,9 +544,15 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         float_audit,
         state_machine_invariants,
         v2_auto_proofs,
+        critical_logic_functions,
+        pure_glue_io_functions,
+        critical_isolated_functions,
+        critical_verified_functions,
+        ai_prove,
+        kani_harnesses_emitted: 0,
     };
 
-    let report = build_report(
+    let mut report = build_report(
         census.repo_root.to_string_lossy().into_owned(),
         &crate_names,
         census.external_dep_count,
@@ -444,6 +564,17 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         sandbox_used,
         started.elapsed().as_millis(),
     );
+
+    if let Some(kani_path) = &args.emit_kani {
+        let count = write_kani_harnesses(&report, &census.files, &isolated_by_name, kani_path)?;
+        report.summary.kani_harnesses_emitted = count;
+        if !quiet {
+            eprintln!(
+                "  Emitted {count} Kani proof harness(es) to {}",
+                kani_path.display()
+            );
+        }
+    }
 
     if let Some(out_path) = &args.report_out {
         if let Some(parent) = out_path.parent()
@@ -1921,5 +2052,399 @@ pub fn dispatch_raw_ident(args: &CliArgs, r#match: usize) -> usize {
             "raw-identifier fields & params must isolate without panicking; excluded={:?}",
             iso.excluded
         );
+    }
+
+    #[test]
+    fn v8_dir1_risk_weighted_await_projection_and_str_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub struct RemoteResp {
+    pub count: usize,
+    pub payload: String,
+}
+
+pub async fn fetch_remote_count() -> Result<usize, String> {
+    Ok(42)
+}
+
+pub async fn fetch_remote_resp() -> Result<RemoteResp, String> {
+    Ok(RemoteResp { count: 1, payload: String::new() })
+}
+
+pub fn pure_glue_label(name: String) -> String {
+    name
+}
+
+pub async fn async_compute_stride(stride: usize) -> Result<usize, String> {
+    let n = fetch_remote_count().await?;
+    Ok(n * stride)
+}
+
+pub async fn async_resp_overflow(extra: usize) -> Result<usize, String> {
+    let resp = fetch_remote_resp().await?;
+    Ok(resp.count + extra)
+}
+
+pub fn str_unchecked_slice(s: &str, start: usize, end: usize) -> usize {
+    s[start..end].len()
+}
+
+pub fn str_unchecked_split(s: &str, mid: usize) -> usize {
+    let (a, _b) = s.split_at(mid);
+    a.len()
+}
+
+pub fn str_guarded_split(s: &str, mid: usize) -> usize {
+    if mid > s.len() {
+        return 0;
+    }
+    let _ = s.split_at(mid);
+    mid
+}
+
+pub fn align_next_mult(a: usize, b: usize) -> usize {
+    a.next_multiple_of(b.max(1))
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        // Verify RiskClass separates pure IO/glue from critical arithmetic/bounds logic!
+        let risk_map: BTreeMap<&str, RiskClass> = census.files[0]
+            .functions
+            .iter()
+            .map(|f| (f.qual_name.as_str(), f.risk_class))
+            .collect();
+        assert_eq!(risk_map["pure_glue_label"], RiskClass::PureGlueIo);
+        assert_eq!(risk_map["async_compute_stride"], RiskClass::CriticalLogic);
+        assert_eq!(risk_map["str_unchecked_slice"], RiskClass::CriticalLogic);
+
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        for expected in [
+            "async_compute_stride",
+            "async_resp_overflow",
+            "str_unchecked_slice",
+            "str_unchecked_split",
+            "str_guarded_split",
+            "align_next_mult",
+        ] {
+            assert!(
+                by_name.contains_key(expected),
+                "expected `{expected}` to isolate; isolated={:?}, excluded={:?}",
+                by_name.keys().collect::<Vec<_>>(),
+                iso.excluded
+            );
+        }
+
+        // `align_next_mult` must lower `next_multiple_of` and `max` call-free in Lean mode!
+        let nm_body = by_name["align_next_mult"]
+            .fn_source
+            .split_once('{')
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        assert!(
+            !nm_body.contains("next_multiple_of") && !nm_body.contains(".max("),
+            "expected call-free Lean lowering, got:\n{}",
+            by_name["align_next_mult"].fn_source
+        );
+
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let cex = probe_counterexamples(&refs, &BTreeMap::new(), &rustc);
+        assert!(
+            cex.contains_key(&by_name["async_compute_stride"].isolated_name),
+            "must catch multiplication overflow after `.await?`"
+        );
+        assert!(
+            cex.contains_key(&by_name["async_resp_overflow"].isolated_name),
+            "must catch addition overflow on struct returned by `.await?`"
+        );
+        assert!(
+            cex.contains_key(&by_name["str_unchecked_slice"].isolated_name),
+            "must catch out-of-bounds `&str[start..end]` slice panic"
+        );
+        assert!(
+            cex.contains_key(&by_name["str_unchecked_split"].isolated_name),
+            "must catch out-of-bounds `str::split_at(mid)` panic"
+        );
+        assert!(
+            !cex.contains_key(&by_name["str_guarded_split"].isolated_name),
+            "guarded `if mid > s.len()` split_at must not false-positive"
+        );
+    }
+
+    #[test]
+    fn v8_dir2_zero_trust_ai_prove_offline_contract_and_mock_llm_conron_loop() {
+        use std::{
+            io::{Read as _, Write as _},
+            net::TcpListener,
+        };
+        use crate::scan::ai_prove::{
+            AiProofOutcome, AiProveConfig, run_ai_prove, test_run_llm_verify_loop,
+        };
+
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        if !lean.parent().is_some_and(|d| d.join("cadical").is_file()) {
+            return;
+        }
+        let (rustc, host_triple) = test_rustc_and_triple();
+
+        // Part A: Offline `bv_decide`-certified `@anneal:requires` synthesis!
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn div_needs_precond(a: u32, b: u32) -> u32 {
+    a / b
+}
+"#,
+        )
+        .unwrap();
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let target_iso = &iso.isolated[0];
+        let mut iso_map = BTreeMap::new();
+        iso_map.insert(target_iso.isolated_name.clone(), target_iso);
+        let fake_verified = vec![crate::scan::prove::VerifiedFunctionReport {
+            crate_name: target_iso.crate_name.clone(),
+            rel_path: target_iso.rel_path.clone(),
+            line: target_iso.line,
+            qual_name: target_iso.orig_qual_name.clone(),
+            isolated_name: target_iso.isolated_name.clone(),
+            isolation_tier: target_iso.tier,
+            isolation_notes: Vec::new(),
+            contracts_applied: Vec::new(),
+            verdict: FunctionVerdict::VerifiedUbFreeOverflowRisk,
+            lean_replayed: true,
+            replay_declarations: Some(1000),
+            sandbox: Some("macos_seatbelt".to_owned()),
+            receipt_path: None,
+            mir_overflow_asserts: vec!["div_by_zero".to_owned()],
+            smt_overflow_proven: false,
+            smt_postcond_proven: false,
+            from_cache: false,
+            counterexample: None,
+            diagnostic: None,
+        }];
+        let tc = ScanToolchain {
+            cargo_anneal_bin: std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cargo/bin/cargo-anneal"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("cargo-anneal")),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let offline_summary = run_ai_prove(
+            &AiProveConfig {
+                enabled: true,
+                endpoint: None,
+                ..AiProveConfig::default()
+            },
+            &census.files,
+            &iso_map,
+            &fake_verified,
+            &[],
+            &tc,
+        );
+        assert_eq!(offline_summary.certified_contracts, 1);
+        assert!(
+            offline_summary.results[0]
+                .suggested_contract
+                .as_deref()
+                .is_some_and(|c| c.contains("b > 0")),
+            "expected certified non-zero divisor suggestion, got {:?}",
+            offline_summary
+        );
+
+        // Part B: Zero-trust Mock LLM -> `cargo-anneal verify` (`con-ron`) loop!
+        // Iter 1 returns a proof with `sorry` (MUST BE REJECTED by `con-ron`!),
+        // Iter 2 returns a genuine sorry-free Profile v2 proof (MUST SUCCEED with Receipt v3!).
+        if !tc.cargo_anneal_bin.is_file() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_spec = include_str!("../../assets/profile_v2/Spec.lean")
+            .replace("rust-path-v1::load_u32", "rust-path-v1::load_u32_ai");
+        let valid_proof = include_str!("../../assets/profile_v2/Proof.lean").to_owned();
+
+        let server = std::thread::spawn(move || {
+            for round in 1..=2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 16_384];
+                let _ = stream.read(&mut req_buf);
+                let content = if round == 1 {
+                    format!(
+                        "```lean Spec.lean\n{valid_spec}\n```\n```lean Proof.lean\nmodule\nprelude\nimport Spec\npublic import Expected\nnamespace Proof\npublic theorem verify : Expected.claim := by sorry\nend Proof\n```"
+                    )
+                } else {
+                    format!("```lean Spec.lean\n{valid_spec}\n```\n```lean Proof.lean\n{valid_proof}\n```")
+                };
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "content": content } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let ai_res = test_run_llm_verify_loop(
+            &format!("http://{addr}/v1/chat/completions"),
+            &AiProveConfig {
+                enabled: true,
+                endpoint: Some(format!("http://{addr}/v1/chat/completions")),
+                model: "mock-prover".to_owned(),
+                api_key: None,
+                max_iters: 3,
+                max_targets: 1,
+            },
+            "#![no_std]\npub unsafe fn load_u32_ai(p: *const u32) -> u32 { unsafe { *p } }\n",
+            true,
+            &tc,
+        );
+        let _ = server.join();
+        assert_eq!(
+            ai_res.outcome,
+            AiProofOutcome::ProvenReceiptV3,
+            "zero-trust loop must reject iter 1 sorry and verify iter 2 via con-ron; got {:?}",
+            ai_res
+        );
+        assert_eq!(ai_res.iterations_used, 2);
+        assert!(ai_res.replayed_declarations.unwrap_or(0) > 1000);
+    }
+
+    #[test]
+    fn v8_dir3_kani_export_generates_compilable_harnesses() {
+        use crate::scan::kani_export::render_kani_harnesses;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:requires n > 0
+pub unsafe fn raw_read_at(p: *const u32, n: usize) -> u32 {
+    unsafe { *p.add(n - 1) }
+}
+
+pub fn unbounded_loop_sum(data: &[u32], n: usize) -> u32 {
+    let mut s = 0u32;
+    let mut i = 0usize;
+    while i < n && i < data.len() {
+        s = s + data[i];
+        i += 1;
+    }
+    s
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let report = build_report(
+            tmp.path().to_string_lossy().into_owned(),
+            &["demo".to_owned()],
+            0,
+            Vec::new(),
+            iso.excluded,
+            0,
+            0,
+            ScanExtraMetrics::default(),
+            None,
+            1,
+        );
+        let (src, count) = render_kani_harnesses(&report, &census.files, &BTreeMap::new());
+        assert!(
+            count >= 2,
+            "must emit Kani harnesses for unsafe & unbounded loop critical functions; got {count}\n{src}"
+        );
+        assert!(src.contains("#[cfg(kani)]"));
+        assert!(src.contains("#[kani::proof]"));
+        assert!(src.contains("raw_read_at"));
+        assert!(src.contains("unbounded_loop_sum"));
+
+        // Verify the emitted file compiles cleanly with zero warnings under normal rustc!
+        let kani_file = tmp.path().join("kani_harnesses.rs");
+        fs::write(&kani_file, &src).unwrap();
+        let status = Command::new(&rustc)
+            .arg("--edition=2024")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("-D")
+            .arg("warnings")
+            .arg("-o")
+            .arg(tmp.path().join("kani.rmeta"))
+            .arg(&kani_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "emitted Kani harness file must compile cleanly under rustc");
     }
 }
