@@ -639,8 +639,7 @@
 curl -fsSL https://tyrchen.github.io/anneal/install.sh | sh
 
 # Update CLI binary only (skip 660 MiB toolchain)
-ANNEAL_SKIP_TOOLCHAIN=1 \
-  curl -fsSL https://tyrchen.github.io/anneal/install.sh | sh</code></pre>
+curl -fsSL https://tyrchen.github.io/anneal/install.sh | ANNEAL_SKIP_TOOLCHAIN=1 sh</code></pre>
         </div>
 
         <div class="card">
