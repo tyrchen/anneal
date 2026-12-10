@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use syn::{BinOp, Expr, Lit, Pat, Stmt, UnOp};
 
 use super::{
+    caller_obligations::run_lean_kernel_file,
     contracts::ContractBook,
     discovery::{DiscoveredFunction, ParsedSourceFile, RepoTypeIndex, ScalarTy, StructFieldMap},
     isolate::extract_field_chain,
@@ -64,7 +65,18 @@ pub struct StateInvariantResult {
     pub counterexample: Option<Counterexample>,
 }
 
-/// Aggregated state-machine invariant verification summary.
+/// Result of Lean 4 kernel deadlock-freedom & terminal reachability model checking
+/// for one `@anneal:transitions` + `@anneal:terminal` state-machine enum.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateMachineLivenessResult {
+    pub enum_name: String,
+    pub terminals: Vec<String>,
+    pub reachable_states_proved: usize,
+    pub deadlocked_states: Vec<String>,
+    pub deadlock_free: bool,
+}
+
+/// Aggregated state-machine invariant & Lean 4 liveness verification summary.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StateMachineSummary {
     pub structs_checked: usize,
@@ -73,6 +85,10 @@ pub struct StateMachineSummary {
     pub violated: usize,
     pub inconclusive: usize,
     pub results: Vec<StateInvariantResult>,
+    pub liveness_enums_checked: usize,
+    pub liveness_deadlock_free: usize,
+    pub liveness_deadlocked: usize,
+    pub liveness_results: Vec<StateMachineLivenessResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +163,10 @@ pub fn run_state_machine_audit(
     if !lean_bin_dir.join("cadical").is_file() {
         return summary;
     }
+
+    // 0. Run Lean 4 kernel deadlock-freedom & terminal reachability proofs
+    //    for all `@anneal:transitions` + `@anneal:terminal` state machines.
+    run_lean_deadlock_freedom_proofs(repo_idx, lean_bin, lean_bin_dir, tc, &mut summary);
 
     // 1. Collect all invariants per struct (explicit doc + overlay + inferred validate()).
     let mut struct_invs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1242,5 +1262,178 @@ fn compound_to_plain(op: &BinOp) -> Option<BinOp> {
         BinOp::BitAndAssign(_) => Some(BinOp::BitAnd(Default::default())),
         BinOp::BitOrAssign(_) => Some(BinOp::BitOr(Default::default())),
         _ => None,
+    }
+}
+
+// =========================================================================
+// Lean 4 Kernel Deadlock-Freedom & Terminal Reachability Model Checking
+// =========================================================================
+
+fn run_lean_deadlock_freedom_proofs(
+    repo_idx: &RepoTypeIndex,
+    lean_bin: &Path,
+    lean_bin_dir: &Path,
+    tc: &ScanToolchain,
+    summary: &mut StateMachineSummary,
+) {
+    if repo_idx.enum_transitions.is_empty() || repo_idx.enum_terminals.is_empty() {
+        return;
+    }
+
+    struct EnumLivenessPlan {
+        enum_name: String,
+        terminals: Vec<String>,
+        state_thms: Vec<(String, String)>, // (variant_name, theorem_name)
+    }
+
+    let mut lean_src = String::from("set_option linter.unusedVariables false\n\n");
+    let mut plans: Vec<EnumLivenessPlan> = Vec::new();
+    let mut all_thms: Vec<String> = Vec::new();
+
+    for (idx, (ename, raw_trans)) in repo_idx.enum_transitions.iter().enumerate() {
+        let Some(raw_terms) = repo_idx.enum_terminals.get(ename) else {
+            continue;
+        };
+        let Some(uenum) = repo_idx.unit_enums.get(ename) else {
+            continue;
+        };
+        let all_vars: Vec<String> = uenum.variants.clone();
+        if all_vars.is_empty() {
+            continue;
+        }
+        let var_set: BTreeSet<&str> = all_vars.iter().map(String::as_str).collect();
+
+        // Parse declared terminal states (`A | B` or comma-separated).
+        let mut terminals: BTreeSet<String> = BTreeSet::new();
+        for tline in raw_terms {
+            for tok in tline.split(['|', ',', ';']) {
+                let v = tok.trim().rsplit("::").next().unwrap_or("").trim();
+                if var_set.contains(v) {
+                    terminals.insert(v.to_owned());
+                }
+            }
+        }
+        if terminals.is_empty() {
+            continue;
+        }
+
+        // Parse declared edges `Src -> Dst1 | Dst2`.
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for raw in raw_trans {
+            for clause in raw.split(';') {
+                let Some((lhs, rhs)) = clause.split_once("->") else {
+                    continue;
+                };
+                let srcs: Vec<&str> = lhs.split('|').map(str::trim).collect();
+                let dsts: Vec<&str> = rhs.split('|').map(str::trim).collect();
+                for s in srcs {
+                    let sn = s.rsplit("::").next().unwrap_or(s).trim();
+                    if !var_set.contains(sn) {
+                        continue;
+                    }
+                    let entry = edges.entry(sn.to_owned()).or_default();
+                    for d in &dsts {
+                        let dn = d.rsplit("::").next().unwrap_or(d).trim();
+                        if var_set.contains(dn) && !entry.iter().any(|x| x == dn) {
+                            entry.push(dn.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit Lean 4 inductive state type, transition list, terminal predicate,
+        // and bounded fixed-point reachability checker verified in Lean's kernel!
+        let ty_name = format!("SM_{idx}");
+        lean_src.push_str(&format!("inductive {ty_name} where\n"));
+        for v in &all_vars {
+            lean_src.push_str(&format!("  | v_{}\n", sanitize_ident(v)));
+        }
+        lean_src.push_str("  deriving DecidableEq\n\n");
+
+        lean_src.push_str(&format!("def isTerm_{idx} : {ty_name} → Bool\n"));
+        for v in &all_vars {
+            let b = if terminals.contains(v) { "true" } else { "false" };
+            lean_src.push_str(&format!("  | .v_{} => {b}\n", sanitize_ident(v)));
+        }
+        lean_src.push('\n');
+
+        lean_src.push_str(&format!("def nextStates_{idx} : {ty_name} → List {ty_name}\n"));
+        for v in &all_vars {
+            let dsts = edges
+                .get(v)
+                .map(|list| {
+                    list.iter()
+                        .map(|d| format!(".v_{}", sanitize_ident(d)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            lean_src.push_str(&format!("  | .v_{} => [{dsts}]\n", sanitize_ident(v)));
+        }
+        lean_src.push('\n');
+
+        lean_src.push_str(&format!(
+            "def canReachTerm_{idx} : Nat → {ty_name} → Bool\n\
+             | 0, s => isTerm_{idx} s\n\
+             | n + 1, s => isTerm_{idx} s || (nextStates_{idx} s).any (canReachTerm_{idx} n)\n\n"
+        ));
+
+        let fuel = all_vars.len();
+        let mut state_thms = Vec::new();
+        for v in &all_vars {
+            if terminals.contains(v) {
+                continue;
+            }
+            let tname = format!("sm_live_{idx}_{}", sanitize_ident(v));
+            lean_src.push_str(&format!(
+                "theorem {tname} : canReachTerm_{idx} {fuel} {ty_name}.v_{} = true := by decide\n",
+                sanitize_ident(v)
+            ));
+            all_thms.push(tname.clone());
+            state_thms.push((v.clone(), tname));
+        }
+        lean_src.push('\n');
+
+        plans.push(EnumLivenessPlan {
+            enum_name: ename.clone(),
+            terminals: terminals.into_iter().collect(),
+            state_thms,
+        });
+    }
+
+    if all_thms.is_empty() {
+        return;
+    }
+
+    let Some(outcomes) = run_lean_kernel_file(lean_bin, lean_bin_dir, tc, &lean_src, &all_thms)
+    else {
+        return;
+    };
+
+    for plan in plans {
+        summary.liveness_enums_checked += 1;
+        let mut proved = 0usize;
+        let mut deadlocked = Vec::new();
+        for (vname, tname) in plan.state_thms {
+            if outcomes.get(&tname).is_some_and(Option::is_none) {
+                proved += 1;
+            } else {
+                deadlocked.push(vname);
+            }
+        }
+        let deadlock_free = deadlocked.is_empty();
+        if deadlock_free {
+            summary.liveness_deadlock_free += 1;
+        } else {
+            summary.liveness_deadlocked += 1;
+        }
+        summary.liveness_results.push(StateMachineLivenessResult {
+            enum_name: plan.enum_name,
+            terminals: plan.terminals,
+            reachable_states_proved: proved,
+            deadlocked_states: deadlocked,
+            deadlock_free,
+        });
     }
 }

@@ -201,6 +201,42 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             "error",
             "Lean 4 bv_decide found an input where GPU threadgroup dimensions are 0 or exceed 1024 threads per threadgroup.",
         ),
+        sarif_rule(
+            "anneal/noninterference-violation",
+            "Lean 4 2-safety non-interference violation (implicit/explicit secret flow)",
+            "error",
+            "Lean 4 bv_decide found two distinct secret inputs that produce different public outputs for the same public inputs.",
+        ),
+        sarif_rule(
+            "anneal/state-machine-deadlock",
+            "State-machine enum has a deadlocked/trapped non-terminal state",
+            "error",
+            "Lean 4 kernel model checking found a non-terminal state that cannot reach any @anneal:terminal state.",
+        ),
+        sarif_rule(
+            "anneal/gpu-kernel-race-or-oob",
+            "GPU kernel buffer write is unbounded or has a write-write data race",
+            "error",
+            "Lean 4 could not prove in-bounds indexing or thread-injective write-write data-race freedom for a GPU device buffer write.",
+        ),
+        sarif_rule(
+            "anneal/gpu-barrier-divergence",
+            "GPU barrier inside thread-divergent conditional branch",
+            "error",
+            "A threadgroup_barrier / simdgroup_barrier / __syncthreads call sits inside a thread-ID-dependent branch, risking GPU deadlock.",
+        ),
+        sarif_rule(
+            "anneal/collection-invariant-violation",
+            "Unbounded collection or data-structure invariant check failed",
+            "error",
+            "Lean 4 could not discharge an @anneal:preserves_len, @anneal:binary_search, @anneal:sorted, or @anneal:collection_inv theorem.",
+        ),
+        sarif_rule(
+            "anneal/algebraic-proof-failed",
+            "Lean 4 unbounded Nat algebraic theorem failed",
+            "error",
+            "Lean 4 omega/grind could not prove a declared @anneal:algebraic property.",
+        ),
     ];
 
     let mut results: Vec<Value> = Vec::new();
@@ -524,6 +560,7 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             SecurityFindingKind::TimingSideChannel => "anneal/timing-side-channel",
             SecurityFindingKind::TaintUnsanitized => "anneal/taint-unsanitized",
             SecurityFindingKind::MissingAuthzGuard => "anneal/missing-authz-guard",
+            SecurityFindingKind::NonInterferenceViolation => "anneal/noninterference-violation",
         };
         results.push(sarif_result(
             rule_id,
@@ -617,6 +654,94 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             dp.line,
             &msg,
             json!({ "crate": dp.crate_name, "function": dp.qual_name }),
+        ));
+    }
+
+    // 15. GPU kernel OOB / write-race & barrier divergence.
+    for kr in &report.gpu_ffi.kernel_results {
+        if kr.bounds_proved && kr.race_free_proved {
+            continue;
+        }
+        let msg = format!(
+            "GPU kernel `{}` write `{}[{}]`: {}.",
+            kr.kernel_name, kr.buffer_name, kr.index_expr, kr.detail
+        );
+        results.push(sarif_result(
+            "anneal/gpu-kernel-race-or-oob",
+            "error",
+            &kr.rel_path,
+            1,
+            &msg,
+            json!({ "kernel": kr.kernel_name, "buffer": kr.buffer_name }),
+        ));
+    }
+    for bd in &report.gpu_ffi.barrier_divergences {
+        let msg = format!(
+            "GPU kernel `{}` calls `{}` inside thread-divergent branch `if ({})`.",
+            bd.kernel_name, bd.barrier_call, bd.diverging_cond
+        );
+        results.push(sarif_result(
+            "anneal/gpu-barrier-divergence",
+            "error",
+            &bd.rel_path,
+            bd.line,
+            &msg,
+            json!({ "kernel": bd.kernel_name, "barrier": bd.barrier_call }),
+        ));
+    }
+
+    // 16. State-machine deadlock-freedom, collection proofs & algebraic theorems.
+    for lv in &report.state_machine_invariants.liveness_results {
+        if lv.deadlock_free {
+            continue;
+        }
+        let msg = format!(
+            "State-machine enum `{}` has deadlocked/trapped state(s) [{}] that cannot reach terminals [{}].",
+            lv.enum_name,
+            lv.deadlocked_states.join(", "),
+            lv.terminals.join(", ")
+        );
+        results.push(sarif_result(
+            "anneal/state-machine-deadlock",
+            "error",
+            "Cargo.toml",
+            1,
+            &msg,
+            json!({ "enum": lv.enum_name, "deadlockedStates": lv.deadlocked_states }),
+        ));
+    }
+    for cp in &report.collection_proofs.results {
+        if cp.proved {
+            continue;
+        }
+        let msg = format!(
+            "Collection proof {:?} failed on `{}`: {}.",
+            cp.kind, cp.qual_name, cp.detail
+        );
+        results.push(sarif_result(
+            "anneal/collection-invariant-violation",
+            "error",
+            &cp.rel_path,
+            cp.line,
+            &msg,
+            json!({ "crate": cp.crate_name, "function": cp.qual_name }),
+        ));
+    }
+    for ap in &report.algebraic_proofs.results {
+        if ap.proved {
+            continue;
+        }
+        let msg = format!(
+            "Algebraic Lean 4 theorem `{}` failed on `{}`.",
+            ap.property, ap.qual_name
+        );
+        results.push(sarif_result(
+            "anneal/algebraic-proof-failed",
+            "error",
+            &ap.rel_path,
+            ap.line,
+            &msg,
+            json!({ "crate": ap.crate_name, "function": ap.qual_name }),
         ));
     }
 

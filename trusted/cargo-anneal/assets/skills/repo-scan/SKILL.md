@@ -74,20 +74,33 @@ dependencies and zero runtime overhead:
 9. **`/// @anneal:roundtrip <inverse_fn>`**: Codec round-trip `inverse_fn(f(x)) == x`.
 10. **`/// @anneal:monotonic`**: Order preservation `x <= y => f(x) <= f(y)`.
 
-### Security, Formal Float Intervals & Cross-Language ABI
-11. **`/// @anneal:secret <var>`**, **`/// @anneal:tainted <var>`**,
-    **`/// @anneal:sanitizer`**, **`/// @anneal:requires_authz <guard_fn>`**:
-    Checks secret non-interference (no logs, no non-constant-time `==`),
-    taint sanitization to shell/SQL/FS sinks, and authz guard completeness.
-12. **`/// @anneal:float_domain x in [lo, hi]`**,
+### Security, Formal Float Intervals, Collections, Algebraic & Cross-Language GPU/ABI
+11. **`/// @anneal:secret <var>`**, **`/// @anneal:noninterference <secret>`**,
+    **`/// @anneal:tainted <var>`**, **`/// @anneal:sanitizer`**,
+    **`/// @anneal:requires_authz <guard_fn>`**:
+    Checks secret non-interference (both explicit log/timing checks AND Lean 4
+    2-Safety `bv_decide` implicit-flow proofs), taint sanitization, and authz
+    guard completeness.
+12. **`/// @anneal:terminal StateA | StateB`**:
+    Paired with `@anneal:transitions`, runs Lean 4 kernel model checking
+    (`decide`) to prove deadlock-freedom (every non-terminal state reaches a
+    terminal state).
+13. **`/// @anneal:float_domain x in [lo, hi]`**,
     **`/// @anneal:float_ensures finite | [lo, hi]`**,
     **`/// @anneal:float_approx <ref_fn> eps=<tol>`**:
     Sound outward-rounded IEEE-754 interval proofs of NaN/Inf-freedom and
     approximation error bounds across continuous domains.
-13. **`/// @anneal:abi_match <ForeignStruct>`**:
+14. **`/// @anneal:preserves_len`**, **`/// @anneal:binary_search`**,
+    **`/// @anneal:sorted`**, **`/// @anneal:collection_inv <expr>`**:
+    Unbounded `List`/`Nat` Lean 4 proofs for arbitrary collection lengths.
+15. **`/// @anneal:algebraic <prop>`**:
+    Unbounded `Nat` Lean 4 `omega`/`grind` prover for nonlinear 64/128-bit
+    `div_ceil`, `align_up`, and tensor stride identities.
+16. **`/// @anneal:abi_match <ForeignStruct>`**:
     Matches a Rust `#[repr(C)]` struct against a `.metal`/`.cu`/`.cuh`/`.h`
-    struct to verify byte-for-byte field offsets, sizes, and alignments
-    (exact name matches are verified automatically without annotation).
+    struct to verify byte-for-byte ABI layout; Anneal also proves `.metal`/`.cu`
+    kernel write-index bounds, write-write data-race freedom (injectivity) in
+    Lean 4, and detects thread-divergent GPU barriers automatically.
 
 For third-party or no-diff audits, place `struct_invariants` and
 `function_contracts` in `.anneal-scan.json` instead of editing source files.

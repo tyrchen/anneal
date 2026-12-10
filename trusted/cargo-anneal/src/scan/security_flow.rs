@@ -19,13 +19,25 @@
 //!    for functions declaring `/// @anneal:requires_authz <guard_fn>`, verifies
 //!    that every non-error exit path invokes `<guard_fn>` before returning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quote::quote;
 use serde::{Deserialize, Serialize};
-use syn::{BinOp, Expr, Pat, Stmt};
+use syn::{BinOp, Expr, Pat, ReturnType, Stmt};
 
-use super::discovery::{DiscoveredFunction, ParsedSourceFile};
+use super::{
+    caller_obligations::{
+        BvTheoremOutcome, BvTheoremSpec, BvTy, BvVal, eval_bv_expr, run_batched_bv_theorems,
+        sanitize_lean_ident,
+    },
+    discovery::{
+        DiscoveredFunction, ParsedSourceFile, RepoTypeIndex, parse_nonzero_scalar_type,
+        parse_scalar_type, unwrap_transparent_wrapper,
+    },
+    probe::Counterexample,
+    prove::ScanToolchain,
+    relational::eval_fn_body,
+};
 
 /// Category of security information-flow finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +47,7 @@ pub enum SecurityFindingKind {
     TimingSideChannel,
     TaintUnsanitized,
     MissingAuthzGuard,
+    NonInterferenceViolation,
 }
 
 /// One detected security information-flow violation.
@@ -48,7 +61,7 @@ pub struct SecurityFlowFinding {
     pub detail: String,
 }
 
-/// Aggregated security information-flow & authz verification summary.
+/// Aggregated security information-flow, authz & Lean 4 2-safety non-interference summary.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SecurityFlowSummary {
     pub functions_audited: usize,
@@ -56,12 +69,20 @@ pub struct SecurityFlowSummary {
     pub taint_sources_tracked: usize,
     pub authz_contracts_checked: usize,
     pub authz_contracts_proved: usize,
+    pub noninterference_checked: usize,
+    pub noninterference_proved: usize,
+    pub noninterference_refuted: usize,
     pub findings: Vec<SecurityFlowFinding>,
 }
 
-/// Run security information-flow, secret non-interference, taint sanitization,
-/// and authz guard completeness verification across `files`.
-pub fn run_security_flow_audit(files: &[ParsedSourceFile]) -> SecurityFlowSummary {
+/// Run security information-flow, secret non-interference (including Lean 4
+/// 2-Safety `bv_decide` implicit-flow proofs), taint sanitization, and authz
+/// guard completeness verification across `files`.
+pub fn run_security_flow_audit(
+    files: &[ParsedSourceFile],
+    repo_idx: &RepoTypeIndex,
+    tc: &ScanToolchain,
+) -> SecurityFlowSummary {
     let mut summary = SecurityFlowSummary::default();
 
     // Collect custom `@anneal:sanitizer` function names across the workspace.
@@ -98,6 +119,8 @@ pub fn run_security_flow_audit(files: &[ParsedSourceFile]) -> SecurityFlowSummar
             audit_function_security(func, &sanitizers, &mut summary);
         }
     }
+
+    run_lean_noninterference_proofs(files, repo_idx, tc, &mut summary);
 
     summary
 }
@@ -661,4 +684,198 @@ fn expr_references_any(src: &str, set: &BTreeSet<String>) -> bool {
 fn expr_references_ident(src: &str, ident: &str) -> bool {
     src.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|tok| tok == ident)
+}
+
+// =========================================================================
+// Lean 4 2-Safety Implicit Information-Flow Non-Interference (`bv_decide`)
+// =========================================================================
+
+struct PendingNonInterference {
+    thm_name: String,
+    crate_name: String,
+    rel_path: String,
+    line: usize,
+    qual_name: String,
+    secret_vars: Vec<String>,
+    spec: BvTheoremSpec,
+}
+
+fn run_lean_noninterference_proofs(
+    files: &[ParsedSourceFile],
+    repo_idx: &RepoTypeIndex,
+    tc: &ScanToolchain,
+    summary: &mut SecurityFlowSummary,
+) {
+    if !tc.enable_smt {
+        return;
+    }
+    let Some(lean_bin) = &tc.lean_bin else {
+        return;
+    };
+    let Some(lean_bin_dir) = lean_bin.parent() else {
+        return;
+    };
+    if !lean_bin_dir.join("cadical").is_file() {
+        return;
+    }
+
+    let mut pending: Vec<PendingNonInterference> = Vec::new();
+    let mut thm_id = 0usize;
+
+    for f in files {
+        if f.parse_error.is_some() {
+            continue;
+        }
+        for func in &f.functions {
+            if func.is_async || func.is_unsafe || func.has_generics {
+                continue;
+            }
+            let mut secret_params: BTreeSet<String> =
+                func.doc_extra.noninterference.iter().cloned().collect();
+            if secret_params.is_empty() && !func.doc_extra.secrets.is_empty() {
+                secret_params.extend(func.doc_extra.secrets.iter().cloned());
+            }
+            if secret_params.is_empty() {
+                continue;
+            }
+            let ReturnType::Type(_, rty) = &func.sig.output else {
+                continue;
+            };
+            if parse_scalar_type(unwrap_transparent_wrapper(rty), &repo_idx.unit_enums)
+                .and_then(BvTy::from_scalar)
+                .is_none()
+            {
+                continue;
+            }
+
+            let mut binders: Vec<(String, String, BvTy)> = Vec::new();
+            let mut env1: BTreeMap<String, BvVal> = BTreeMap::new();
+            let mut env2: BTreeMap<String, BvVal> = BTreeMap::new();
+            let mut preconds: Vec<String> = Vec::new();
+            let mut ok = true;
+            let mut matched_secrets = Vec::new();
+
+            for arg in &func.sig.inputs {
+                let syn::FnArg::Typed(pt) = arg else {
+                    ok = false;
+                    break;
+                };
+                let Pat::Ident(pi) = pt.pat.as_ref() else {
+                    ok = false;
+                    break;
+                };
+                let base = unwrap_transparent_wrapper(&pt.ty);
+                let (st, is_nz) = if let Some(nz) = parse_nonzero_scalar_type(base) {
+                    (nz, true)
+                } else if let Some(s) = parse_scalar_type(base, &repo_idx.unit_enums) {
+                    (s, false)
+                } else {
+                    ok = false;
+                    break;
+                };
+                let Some(bty) = BvTy::from_scalar(st) else {
+                    ok = false;
+                    break;
+                };
+                let pname = pi.ident.to_string();
+                if secret_params.contains(&pname) {
+                    matched_secrets.push(pname.clone());
+                    let l1 = format!("{}_sec1", sanitize_lean_ident(&pname));
+                    let l2 = format!("{}_sec2", sanitize_lean_ident(&pname));
+                    binders.push((l1.clone(), format!("{pname}#run1"), bty));
+                    binders.push((l2.clone(), format!("{pname}#run2"), bty));
+                    env1.insert(pname.clone(), BvVal { expr: l1.clone(), ty: bty });
+                    env2.insert(pname, BvVal { expr: l2.clone(), ty: bty });
+                    if is_nz && let BvTy::Bv { width, .. } = bty {
+                        preconds.push(format!("({l1} != 0#{width}) = true"));
+                        preconds.push(format!("({l2} != 0#{width}) = true"));
+                    }
+                } else {
+                    let lp = sanitize_lean_ident(&pname);
+                    binders.push((lp.clone(), pname.clone(), bty));
+                    let v = BvVal { expr: lp.clone(), ty: bty };
+                    env1.insert(pname.clone(), v.clone());
+                    env2.insert(pname, v);
+                    if is_nz && let BvTy::Bv { width, .. } = bty {
+                        preconds.push(format!("({lp} != 0#{width}) = true"));
+                    }
+                }
+            }
+            if !ok || matched_secrets.is_empty() {
+                continue;
+            }
+
+            let empty_self = BTreeMap::new();
+            for req in &func.doc_requires {
+                if let Ok(e) = syn::parse_str::<Expr>(req) {
+                    if let Some(b1) = eval_bv_expr(&e, &env1, &empty_self)
+                        && b1.ty == BvTy::Bool
+                    {
+                        preconds.push(format!("({}) = true", b1.expr));
+                    }
+                    if let Some(b2) = eval_bv_expr(&e, &env2, &empty_self)
+                        && b2.ty == BvTy::Bool
+                    {
+                        preconds.push(format!("({}) = true", b2.expr));
+                    }
+                }
+            }
+
+            if let (Some(out1), Some(out2)) = (
+                eval_fn_body(&func.block, &env1),
+                eval_fn_body(&func.block, &env2),
+            ) {
+                let thm_name = format!("ni_2safety_{thm_id}");
+                thm_id += 1;
+                pending.push(PendingNonInterference {
+                    thm_name: thm_name.clone(),
+                    crate_name: func.crate_name.clone(),
+                    rel_path: func.rel_path.clone(),
+                    line: func.line,
+                    qual_name: func.qual_name.clone(),
+                    secret_vars: matched_secrets,
+                    spec: BvTheoremSpec {
+                        name: thm_name,
+                        binders,
+                        preconditions: preconds,
+                        goal: format!("(({}) == ({})) = true", out1.expr, out2.expr),
+                    },
+                });
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let specs: Vec<BvTheoremSpec> = pending.iter().map(|p| p.spec.clone()).collect();
+    let outcomes = run_batched_bv_theorems(lean_bin, lean_bin_dir, tc, &specs);
+
+    for p in pending {
+        summary.noninterference_checked += 1;
+        match outcomes.get(&p.thm_name) {
+            Some(BvTheoremOutcome::Proved) => {
+                summary.noninterference_proved += 1;
+            }
+            Some(BvTheoremOutcome::Refuted(ce)) => {
+                summary.noninterference_refuted += 1;
+                let _ce_unused: &Counterexample = ce;
+                summary.findings.push(SecurityFlowFinding {
+                    crate_name: p.crate_name,
+                    rel_path: p.rel_path,
+                    line: p.line,
+                    qual_name: p.qual_name.clone(),
+                    kind: SecurityFindingKind::NonInterferenceViolation,
+                    detail: format!(
+                        "Lean 4 2-safety non-interference violated for secret(s) [{}] in `{}` (implicit/explicit flow distinguishes runs: {})",
+                        p.secret_vars.join(", "),
+                        p.qual_name,
+                        ce.args
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
 }

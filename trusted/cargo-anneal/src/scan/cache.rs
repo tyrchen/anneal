@@ -147,6 +147,9 @@ impl ScanCache {
             replay_declarations: cached.replay_declarations,
             sandbox: cached.sandbox,
             receipt_path: None,
+            receipt_sha256: None,
+            mir_receipt_unified: cached.lean_replayed
+                && (cached.mir_overflow_asserts.is_empty() || cached.smt_overflow_proven),
             mir_overflow_asserts: cached.mir_overflow_asserts,
             smt_overflow_proven: cached.smt_overflow_proven,
             smt_postcond_proven: cached.smt_postcond_proven,

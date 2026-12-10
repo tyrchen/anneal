@@ -1292,3 +1292,115 @@ fn parse_bv_counterexample_args(
         parts.join(", ")
     }
 }
+
+/// Run an arbitrary Lean 4 source file containing named theorems (`theorem <name> ...`)
+/// through the bundled Lean 4 kernel and return a map `theorem_name -> Option<error_diag>`
+/// where `None` means the Lean 4 kernel verified the theorem with zero errors.
+pub(super) fn run_lean_kernel_file(
+    lean_bin: &Path,
+    lean_bin_dir: &Path,
+    tc: &ScanToolchain,
+    lean_source: &str,
+    theorem_names: &[String],
+) -> Option<BTreeMap<String, Option<String>>> {
+    let tmp_dir = tempfile::tempdir().ok()?;
+    let lean_file = tmp_dir.path().join("anneal_lean_proofs.lean");
+    fs::write(&lean_file, lean_source).ok()?;
+
+    let out_path = tmp_dir.path().join("lean.stdout");
+    let err_path = tmp_dir.path().join("lean.stderr");
+    let out_file = fs::File::create(&out_path).ok()?;
+    let err_file = fs::File::create(&err_path).ok()?;
+
+    let mut cmd = Command::new(lean_bin);
+    cmd.arg(&lean_file)
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        let mut paths = vec![lean_bin_dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&existing_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    } else {
+        cmd.env("PATH", lean_bin_dir);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(tc.timeout_secs.min(60));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let combined = format!(
+        "{}\n{}",
+        fs::read_to_string(&out_path).unwrap_or_default(),
+        fs::read_to_string(&err_path).unwrap_or_default(),
+    );
+
+    // Map each source line (1-based) to its owning theorem name.
+    let mut line_owner: Vec<Option<String>> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in lean_source.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("theorem ")
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            current = Some(name.to_owned());
+        } else if t.starts_with("def ") || t.starts_with("inductive ") || t.starts_with("structure ")
+        {
+            current = None;
+        }
+        line_owner.push(current.clone());
+    }
+
+    let mut diags: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_thm: Option<String> = None;
+    for line in combined.lines() {
+        if let Some(pos) = line.find("anneal_lean_proofs.lean:") {
+            let rest = &line[pos + "anneal_lean_proofs.lean:".len()..];
+            if let Some((lstr, after)) = rest.split_once(':')
+                && let Ok(ln) = lstr.parse::<usize>()
+            {
+                if after.contains("error:") {
+                    let owner = ln
+                        .checked_sub(1)
+                        .and_then(|i| line_owner.get(i))
+                        .and_then(|o| o.clone());
+                    active_thm = owner.clone();
+                    if let Some(thm) = owner {
+                        let entry = diags.entry(thm).or_default();
+                        if !entry.is_empty() {
+                            entry.push('\n');
+                        }
+                        entry.push_str(line);
+                    }
+                } else {
+                    active_thm = None;
+                }
+                continue;
+            }
+        }
+        if let Some(thm) = &active_thm {
+            let entry = diags.entry(thm.clone()).or_default();
+            entry.push('\n');
+            entry.push_str(line);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for name in theorem_names {
+        out.insert(name.clone(), diags.remove(name));
+    }
+    Some(out)
+}

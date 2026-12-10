@@ -228,6 +228,8 @@ pub struct FileContext {
     pub newtype_nonzeros: BTreeSet<String>,
     /// Enum state-machine transition specs (`/// @anneal:transitions A -> B | C`).
     pub enum_transitions: BTreeMap<String, Vec<String>>,
+    /// Enum state-machine terminal states (`/// @anneal:terminal Done | Cancelled`).
+    pub enum_terminals: BTreeMap<String, Vec<String>>,
 }
 
 /// Workspace-wide resolved type & constant index across all user crates so
@@ -252,6 +254,8 @@ pub struct RepoTypeIndex {
     pub newtype_nonzeros: BTreeSet<String>,
     /// Workspace-wide enum transition specs (`/// @anneal:transitions ...`).
     pub enum_transitions: BTreeMap<String, Vec<String>>,
+    /// Workspace-wide enum terminal states (`/// @anneal:terminal ...`).
+    pub enum_terminals: BTreeMap<String, Vec<String>>,
 }
 
 /// Parsed `#[repr(C)]` Rust struct layout for cross-language Metal/CUDA/C ABI checks.
@@ -410,6 +414,14 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
             for sp in specs {
                 if !entry.contains(sp) {
                     entry.push(sp.clone());
+                }
+            }
+        }
+        for (k, terms) in &f.context.enum_terminals {
+            let entry = index.enum_terminals.entry(k.clone()).or_default();
+            for tm in terms {
+                if !entry.contains(tm) {
+                    entry.push(tm.clone());
                 }
             }
         }
@@ -1011,6 +1023,13 @@ pub struct DocContracts {
     pub float_ensures: Vec<String>,
     pub float_approx: Vec<String>,
     pub abi_match: Option<String>,
+    pub noninterference: Vec<String>,
+    pub terminals: Vec<String>,
+    pub preserves_len: bool,
+    pub sorted: bool,
+    pub binary_search: bool,
+    pub collection_invs: Vec<String>,
+    pub algebraic: Vec<String>,
 }
 
 /// Extract `@anneal:*` directives from `/// @anneal:...` doc comments.
@@ -1110,6 +1129,28 @@ pub fn extract_doc_contracts(attrs: &[syn::Attribute]) -> DocContracts {
                 && !expr.is_empty()
             {
                 out.abi_match = Some(expr);
+            } else if let Some(expr) = strip_directive(t, "@anneal:noninterference")
+                && !expr.is_empty()
+            {
+                out.noninterference.push(expr);
+            } else if let Some(expr) = strip_directive(t, "@anneal:terminal")
+                && !expr.is_empty()
+            {
+                out.terminals.push(expr);
+            } else if strip_directive(t, "@anneal:preserves_len").is_some() {
+                out.preserves_len = true;
+            } else if strip_directive(t, "@anneal:sorted").is_some() {
+                out.sorted = true;
+            } else if strip_directive(t, "@anneal:binary_search").is_some() {
+                out.binary_search = true;
+            } else if let Some(expr) = strip_directive(t, "@anneal:collection_inv")
+                && !expr.is_empty()
+            {
+                out.collection_invs.push(expr);
+            } else if let Some(expr) = strip_directive(t, "@anneal:algebraic")
+                && !expr.is_empty()
+            {
+                out.algebraic.push(expr);
             }
         }
     }
@@ -1245,6 +1286,12 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                         .entry(name.clone())
                         .or_default()
                         .extend(dc.transitions);
+                }
+                if !dc.terminals.is_empty() {
+                    ctx.enum_terminals
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(dc.terminals);
                 }
                 if !e.variants.is_empty()
                     && e.variants

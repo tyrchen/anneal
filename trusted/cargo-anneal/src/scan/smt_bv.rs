@@ -28,14 +28,38 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use syn::{BinOp, Expr, Lit, Pat, Stmt, UnOp};
 
 use super::{
-    discovery::ScalarTy,
+    caller_obligations::run_lean_kernel_file,
+    discovery::{ParsedSourceFile, ScalarTy, parse_nonzero_scalar_type, parse_scalar_type, unwrap_transparent_wrapper},
     isolate::IsolatedFunction,
     probe::Counterexample,
     prove::ScanToolchain,
 };
+
+/// Result of one Lean 4 algebraic (`omega`/`grind` over unbounded `Nat`) theorem.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgebraicProofResult {
+    pub crate_name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub qual_name: String,
+    pub property: String,
+    pub solver: String,
+    pub proved: bool,
+    pub detail: Option<String>,
+}
+
+/// Aggregated Lean 4 algebraic (`omega`/`grind`) proof summary.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AlgebraicProofSummary {
+    pub theorems_checked: usize,
+    pub proved: usize,
+    pub failed: usize,
+    pub results: Vec<AlgebraicProofResult>,
+}
 
 /// Result of running Lean 4 `bv_decide` SMT verification on one isolated function.
 #[derive(Clone, Debug, Default)]
@@ -168,7 +192,50 @@ pub fn run_smt_batch(
 
     // Map each line number in `source` back to its owning theorem name.
     let line_to_thm = map_lines_to_theorems(&source);
-    let thm_diagnostics = parse_lean_diagnostics(&combined, &line_to_thm);
+    let mut thm_diagnostics = parse_lean_diagnostics(&combined, &line_to_thm);
+
+    // Stage 2 Portfolio Fallback: for any theorem where `bv_decide` timed out
+    // or failed WITHOUT producing a SAT counterexample, try Lean 4 `grind` /
+    // `omega` (discharging algebraic/linear goals without swallowing SAT models!).
+    let mut fallback_plans: Vec<(&FunctionSmtPlan, &SmtObligation)> = Vec::new();
+    for plan in &plans {
+        for ob in &plan.obligations {
+            if let Some(msg) = thm_diagnostics.get(&ob.theorem_name)
+                && !msg.contains("The prover found a counterexample")
+            {
+                fallback_plans.push((plan, ob));
+            }
+        }
+    }
+    if !fallback_plans.is_empty() {
+        let mut fb_src = String::from(
+            "import Std.Tactic.BVDecide\nset_option linter.unusedVariables false\n\n",
+        );
+        let mut fb_names = Vec::with_capacity(fallback_plans.len());
+        for (plan, ob) in &fallback_plans {
+            let mut binder_str = String::new();
+            for (lean_name, _, ty) in &plan.binders {
+                binder_str.push_str(&format!(" ({lean_name} : {})", ty.lean_type()));
+            }
+            for (idx, pre) in plan.preconditions.iter().enumerate() {
+                binder_str.push_str(&format!(" (h_pre_{idx} : {pre})"));
+            }
+            fb_src.push_str(&format!(
+                "theorem {}{binder_str} :\n    {} := by\n  first | grind | omega\n\n",
+                ob.theorem_name, ob.prop
+            ));
+            fb_names.push(ob.theorem_name.clone());
+        }
+        if let Some(fb_outcomes) =
+            run_lean_kernel_file(lean_bin, lean_bin_dir, tc, &fb_src, &fb_names)
+        {
+            for name in fb_names {
+                if fb_outcomes.get(&name).is_some_and(Option::is_none) {
+                    thm_diagnostics.remove(&name);
+                }
+            }
+        }
+    }
 
     for plan in plans {
         let mut overflow_total = 0usize;
@@ -1175,7 +1242,9 @@ fn wrap_with_path_conds(conds: &[String], goal: &str) -> String {
 }
 
 fn render_smt_lean_file(plans: &[FunctionSmtPlan]) -> String {
-    let mut out = String::from("import Std.Tactic.BVDecide\n\n");
+    let mut out = String::from(
+        "import Std.Tactic.BVDecide\nset_option linter.unusedVariables false\n\n",
+    );
     for plan in plans {
         let mut binder_str = String::new();
         for (lean_name, _, ty) in &plan.binders {
@@ -1374,5 +1443,372 @@ fn compound_to_plain_binop(op: &BinOp) -> Option<BinOp> {
         BinOp::ShlAssign(_) => Some(BinOp::Shl(Default::default())),
         BinOp::ShrAssign(_) => Some(BinOp::Shr(Default::default())),
         _ => None,
+    }
+}
+
+// =========================================================================
+// Lean 4 Unbounded `Nat` Algebraic Prover (`omega` + `grind`)
+// =========================================================================
+
+struct PendingAlgebraic {
+    thm_name: String,
+    crate_name: String,
+    rel_path: String,
+    line: usize,
+    qual_name: String,
+    property: String,
+    lean_decl: String,
+}
+
+/// Discharge `/// @anneal:algebraic <prop>` theorems in Lean 4 over unbounded
+/// `Nat` using `omega` and `grind` (handling nonlinear 64/128-bit mul/div/mod
+/// identities such as `div_ceil`, `align_up`, and tensor stride bounds).
+pub fn run_algebraic_lean_proofs(
+    files: &[ParsedSourceFile],
+    unit_enums: &BTreeMap<String, super::discovery::PureUnitEnum>,
+    tc: &ScanToolchain,
+) -> AlgebraicProofSummary {
+    let mut summary = AlgebraicProofSummary::default();
+    if !tc.enable_smt {
+        return summary;
+    }
+    let Some(lean_bin) = &tc.lean_bin else {
+        return summary;
+    };
+    let Some(lean_bin_dir) = lean_bin.parent() else {
+        return summary;
+    };
+
+    let mut pending: Vec<PendingAlgebraic> = Vec::new();
+    let mut counter = 0usize;
+
+    for file in files {
+        if file.parse_error.is_some() {
+            continue;
+        }
+        for func in &file.functions {
+            if func.doc_extra.algebraic.is_empty() || func.is_async || func.is_unsafe {
+                continue;
+            }
+            let mut binders: Vec<String> = Vec::new();
+            let mut env: BTreeMap<String, String> = BTreeMap::new();
+            let mut preconds: Vec<String> = Vec::new();
+            let mut all_unsigned = true;
+
+            for arg in &func.sig.inputs {
+                let syn::FnArg::Typed(pt) = arg else {
+                    all_unsigned = false;
+                    break;
+                };
+                let Pat::Ident(pi) = pt.pat.as_ref() else {
+                    all_unsigned = false;
+                    break;
+                };
+                let base = unwrap_transparent_wrapper(&pt.ty);
+                let (st, is_nz) = if let Some(nz) = parse_nonzero_scalar_type(base) {
+                    (nz, true)
+                } else if let Some(s) = parse_scalar_type(base, unit_enums) {
+                    (s, false)
+                } else {
+                    all_unsigned = false;
+                    break;
+                };
+                if !matches!(
+                    st,
+                    ScalarTy::U8
+                        | ScalarTy::U16
+                        | ScalarTy::U32
+                        | ScalarTy::U64
+                        | ScalarTy::U128
+                        | ScalarTy::Usize
+                ) {
+                    all_unsigned = false;
+                    break;
+                }
+                let pname = pi.ident.to_string();
+                let lname = sanitize_lean_ident(&pname);
+                binders.push(format!("({lname} : Nat)"));
+                env.insert(pname, lname.clone());
+                if is_nz {
+                    preconds.push(format!("({lname} > 0)"));
+                }
+            }
+            if !all_unsigned {
+                continue;
+            }
+
+            for req in &func.doc_requires {
+                if let Ok(e) = syn::parse_str::<Expr>(req)
+                    && let Some(np) = eval_nat_prop(&e, &env)
+                {
+                    preconds.push(np);
+                }
+            }
+
+            let ret_nat = eval_nat_block(&func.block, &env);
+            let mut prop_env = env.clone();
+            if let Some(rn) = &ret_nat {
+                prop_env.insert("result".to_owned(), rn.clone());
+            }
+
+            for alg_src in &func.doc_extra.algebraic {
+                let Ok(alg_e) = syn::parse_str::<Expr>(alg_src) else {
+                    continue;
+                };
+                let Some(goal_prop) = eval_nat_prop(&alg_e, &prop_env) else {
+                    continue;
+                };
+
+                // Collect any `(num / den)` or `(num % den)` denominators so we can
+                // instantiate `Nat.div_add_mod` and `Nat.mod_lt` automatically for `grind`!
+                let mut div_pairs: Vec<(String, String)> = Vec::new();
+                collect_nat_div_pairs(&alg_e, &prop_env, &mut div_pairs);
+                if let Some(rn_expr) = find_tail_expr(&func.block) {
+                    collect_nat_div_pairs(rn_expr, &env, &mut div_pairs);
+                }
+
+                let thm_name = format!("alg_thm_{counter}");
+                counter += 1;
+
+                let mut decl = format!("theorem {thm_name}");
+                for b in &binders {
+                    decl.push(' ');
+                    decl.push_str(b);
+                }
+                for (i, pre) in preconds.iter().enumerate() {
+                    decl.push_str(&format!(" (h{i} : {pre})"));
+                }
+                decl.push_str(&format!(" : {goal_prop} := by\n"));
+                for (num, den) in div_pairs.iter().take(6) {
+                    decl.push_str(&format!("  try have := Nat.div_add_mod ({num}) ({den})\n"));
+                    decl.push_str(&format!(
+                        "  try have := Nat.mod_lt ({num}) (show ({den}) > 0 by omega)\n"
+                    ));
+                }
+                decl.push_str(
+                    "  first | omega | grind | (apply anneal_stride_lt <;> omega) | (apply anneal_stride_lt_comm <;> omega) | (apply anneal_mul_le <;> omega) | (try simp_all; grind)\n\n",
+                );
+
+                pending.push(PendingAlgebraic {
+                    thm_name,
+                    crate_name: func.crate_name.clone(),
+                    rel_path: func.rel_path.clone(),
+                    line: func.line,
+                    qual_name: func.qual_name.clone(),
+                    property: alg_src.clone(),
+                    lean_decl: decl,
+                });
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return summary;
+    }
+
+    let mut lean_src = String::from(
+        "set_option linter.unusedVariables false\n\n\
+         private theorem anneal_stride_lt (a b c d : Nat) (h1 : a < c) (h2 : b < d) : a * d + b < c * d := by\n\
+           have h : a + 1 <= c := by omega\n\
+           have := Nat.mul_le_mul_right d h\n\
+           grind\n\n\
+         private theorem anneal_stride_lt_comm (a b c d : Nat) (h1 : a < c) (h2 : b < d) : b + a * d < c * d := by\n\
+           have := anneal_stride_lt a b c d h1 h2\n\
+           omega\n\n\
+         private theorem anneal_mul_le (a b c d : Nat) (h1 : a <= c) (h2 : b <= d) : a * b <= c * d :=\n\
+           Nat.mul_le_mul h1 h2\n\n",
+    );
+    let mut thm_names = Vec::with_capacity(pending.len());
+    for p in &pending {
+        lean_src.push_str(&p.lean_decl);
+        thm_names.push(p.thm_name.clone());
+    }
+
+    let Some(outcomes) = run_lean_kernel_file(lean_bin, lean_bin_dir, tc, &lean_src, &thm_names)
+    else {
+        return summary;
+    };
+
+    for p in pending {
+        summary.theorems_checked += 1;
+        let err = outcomes.get(&p.thm_name).and_then(|o| o.clone());
+        let proved = err.is_none();
+        if proved {
+            summary.proved += 1;
+        } else {
+            summary.failed += 1;
+        }
+        summary.results.push(AlgebraicProofResult {
+            crate_name: p.crate_name,
+            rel_path: p.rel_path,
+            line: p.line,
+            qual_name: p.qual_name,
+            property: p.property,
+            solver: "lean4-nat-omega-grind".to_owned(),
+            proved,
+            detail: err.map(|e| e.lines().take(3).collect::<Vec<_>>().join(" | ")),
+        });
+    }
+
+    summary
+}
+
+fn find_tail_expr(block: &syn::Block) -> Option<&Expr> {
+    match block.stmts.last()? {
+        Stmt::Expr(Expr::Return(er), _) => er.expr.as_deref(),
+        Stmt::Expr(e, _) => Some(e),
+        _ => None,
+    }
+}
+
+fn eval_nat_block(block: &syn::Block, init_env: &BTreeMap<String, String>) -> Option<String> {
+    let mut env = init_env.clone();
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        let is_last = idx + 1 == block.stmts.len();
+        match stmt {
+            Stmt::Local(loc) => {
+                let name = match &loc.pat {
+                    Pat::Ident(pi) => pi.ident.to_string(),
+                    Pat::Type(pt) => match pt.pat.as_ref() {
+                        Pat::Ident(pi) => pi.ident.to_string(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let init = loc.init.as_ref()?;
+                let val = eval_nat_expr(&init.expr, &env)?;
+                env.insert(name, val);
+            }
+            Stmt::Expr(Expr::Return(er), _) => return eval_nat_expr(er.expr.as_deref()?, &env),
+            Stmt::Expr(e, _) if is_last => return eval_nat_expr(e, &env),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn eval_nat_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Option<String> {
+    match expr {
+        Expr::Paren(p) => eval_nat_expr(&p.expr, env),
+        Expr::Group(g) => eval_nat_expr(&g.expr, env),
+        Expr::Cast(c) => eval_nat_expr(&c.expr, env),
+        Expr::Lit(el) => match &el.lit {
+            Lit::Int(li) => Some(li.base10_digits().to_owned()),
+            _ => None,
+        },
+        Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 1 => {
+            env.get(&ep.path.segments[0].ident.to_string()).cloned()
+        }
+        Expr::Binary(eb) => {
+            let l = eval_nat_expr(&eb.left, env)?;
+            let r = eval_nat_expr(&eb.right, env)?;
+            let op = match eb.op {
+                BinOp::Add(_) => "+",
+                BinOp::Sub(_) => "-",
+                BinOp::Mul(_) => "*",
+                BinOp::Div(_) => "/",
+                BinOp::Rem(_) => "%",
+                _ => return None,
+            };
+            Some(format!("(({l}) {op} ({r}))"))
+        }
+        Expr::MethodCall(mc) if mc.args.len() == 1 => {
+            let l = eval_nat_expr(&mc.receiver, env)?;
+            let r = eval_nat_expr(&mc.args[0], env)?;
+            match mc.method.to_string().as_str() {
+                "div_ceil" => Some(format!("((({l}) + ({r}) - 1) / ({r}))")),
+                "saturating_sub" => Some(format!("(({l}) - ({r}))")),
+                "min" => Some(format!("(Nat.min ({l}) ({r}))")),
+                "max" => Some(format!("(Nat.max ({l}) ({r}))")),
+                _ => None,
+            }
+        }
+        Expr::If(eif) => {
+            let c = eval_nat_prop(&eif.cond, env)?;
+            let t = eval_nat_block(&eif.then_branch, env)?;
+            let (_, eb) = eif.else_branch.as_ref()?;
+            let e = match eb.as_ref() {
+                Expr::Block(b) => eval_nat_block(&b.block, env)?,
+                other => eval_nat_expr(other, env)?,
+            };
+            Some(format!("(if {c} then ({t}) else ({e}))"))
+        }
+        _ => None,
+    }
+}
+
+fn eval_nat_prop(expr: &Expr, env: &BTreeMap<String, String>) -> Option<String> {
+    match expr {
+        Expr::Paren(p) => eval_nat_prop(&p.expr, env),
+        Expr::Binary(eb) => match eb.op {
+            BinOp::And(_) => {
+                Some(format!("(({}) ∧ ({}))", eval_nat_prop(&eb.left, env)?, eval_nat_prop(&eb.right, env)?))
+            }
+            BinOp::Or(_) => {
+                Some(format!("(({}) ∨ ({}))", eval_nat_prop(&eb.left, env)?, eval_nat_prop(&eb.right, env)?))
+            }
+            BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) => {
+                let l = eval_nat_expr(&eb.left, env)?;
+                let r = eval_nat_expr(&eb.right, env)?;
+                let op = match eb.op {
+                    BinOp::Eq(_) => "=",
+                    BinOp::Ne(_) => "≠",
+                    BinOp::Lt(_) => "<",
+                    BinOp::Le(_) => "≤",
+                    BinOp::Gt(_) => ">",
+                    BinOp::Ge(_) => "≥",
+                    _ => return None,
+                };
+                Some(format!("(({l}) {op} ({r}))"))
+            }
+            _ => None,
+        },
+        Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => {
+            Some(format!("(¬ ({}))", eval_nat_prop(&u.expr, env)?))
+        }
+        _ => None,
+    }
+}
+
+fn collect_nat_div_pairs(expr: &Expr, env: &BTreeMap<String, String>, out: &mut Vec<(String, String)>) {
+    match expr {
+        Expr::Binary(eb) => {
+            collect_nat_div_pairs(&eb.left, env, out);
+            collect_nat_div_pairs(&eb.right, env, out);
+            if matches!(eb.op, BinOp::Div(_) | BinOp::Rem(_))
+                && let (Some(l), Some(r)) = (eval_nat_expr(&eb.left, env), eval_nat_expr(&eb.right, env))
+            {
+                let pair = (l, r);
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        Expr::MethodCall(mc) => {
+            collect_nat_div_pairs(&mc.receiver, env, out);
+            for a in &mc.args {
+                collect_nat_div_pairs(a, env, out);
+            }
+            if mc.method == "div_ceil"
+                && mc.args.len() == 1
+                && let (Some(l), Some(r)) = (eval_nat_expr(&mc.receiver, env), eval_nat_expr(&mc.args[0], env))
+            {
+                let pair = (format!("(({l}) + ({r}) - 1)"), r);
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        Expr::Paren(p) => collect_nat_div_pairs(&p.expr, env, out),
+        Expr::If(eif) => {
+            collect_nat_div_pairs(&eif.cond, env, out);
+            if let Some(t) = find_tail_expr(&eif.then_branch) {
+                collect_nat_div_pairs(t, env, out);
+            }
+            if let Some((_, eb)) = &eif.else_branch {
+                collect_nat_div_pairs(eb, env, out);
+            }
+        }
+        _ => {}
     }
 }

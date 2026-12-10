@@ -496,7 +496,7 @@ fn collect_fn_requires(
 }
 
 /// Symbolically evaluate a pure straight-line / branching scalar Rust block into a `BvVal`.
-fn eval_fn_body(block: &syn::Block, init_env: &BTreeMap<String, BvVal>) -> Option<BvVal> {
+pub(super) fn eval_fn_body(block: &syn::Block, init_env: &BTreeMap<String, BvVal>) -> Option<BvVal> {
     let mut env = init_env.clone();
     let empty_self = BTreeMap::new();
     eval_block_val(block, &mut env, &empty_self)

@@ -19,6 +19,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::digest::sha256_bytes;
+
 use super::{
     discovery::ParsedSourceFile,
     isolate::{
@@ -66,6 +68,10 @@ pub struct VerifiedFunctionReport {
     pub replay_declarations: Option<u64>,
     pub sandbox: Option<String>,
     pub receipt_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+    #[serde(default)]
+    pub mir_receipt_unified: bool,
     pub mir_overflow_asserts: Vec<String>,
     #[serde(default)]
     pub smt_overflow_proven: bool,
@@ -384,10 +390,12 @@ fn verify_provable_batch(
         return;
     }
 
-    // Parse the emitted Receipt Schema v3.
-    let receipt_val: Option<serde_json::Value> = fs::read(&receipt_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    // Parse the emitted Receipt Schema v3 and bind its cryptographic SHA-256 digest.
+    let receipt_bytes = fs::read(&receipt_path).ok();
+    let receipt_sha256 = receipt_bytes.as_deref().map(sha256_bytes);
+    let receipt_val: Option<serde_json::Value> = receipt_bytes
+        .as_deref()
+        .and_then(|b| serde_json::from_slice(b).ok());
     let sandbox = receipt_val
         .as_ref()
         .and_then(|r| r.get("elaboration_sandbox"))
@@ -412,6 +420,7 @@ fn verify_provable_batch(
         out.sandbox_used = sandbox.clone();
     }
 
+    let mut unified_entries = Vec::new();
     for f in funcs {
         let asserts = mir_asserts
             .get(&f.isolated_name)
@@ -428,6 +437,18 @@ fn verify_provable_batch(
         } else {
             FunctionVerdict::VerifiedUbFreeOverflowRisk
         };
+        let mir_receipt_unified =
+            verdict == FunctionVerdict::VerifiedStrict && receipt_sha256.is_some();
+        if mir_receipt_unified {
+            unified_entries.push(serde_json::json!({
+                "qual_name": f.orig_qual_name,
+                "isolated_name": f.isolated_name,
+                "mir_asserts": asserts,
+                "smt_overflow_proven": smt_overflow_proven,
+                "smt_postcond_proven": smt_postcond_proven,
+                "receipt_sha256": receipt_sha256,
+            }));
+        }
         out.reports.push(VerifiedFunctionReport {
             crate_name: f.crate_name.clone(),
             rel_path: f.rel_path.clone(),
@@ -442,6 +463,8 @@ fn verify_provable_batch(
             replay_declarations: replayed_decls,
             sandbox: sandbox.clone(),
             receipt_path: saved_receipt_path.clone(),
+            receipt_sha256: receipt_sha256.clone(),
+            mir_receipt_unified,
             mir_overflow_asserts: asserts,
             smt_overflow_proven,
             smt_postcond_proven,
@@ -449,6 +472,22 @@ fn verify_provable_batch(
             counterexample: cex,
             diagnostic: None,
         });
+    }
+
+    if let Some(ref rpath) = saved_receipt_path
+        && !unified_entries.is_empty()
+        && let Some(dir) = Path::new(rpath).parent()
+    {
+        let cert = serde_json::json!({
+            "schema": "anneal-unified-mir-cert-v1",
+            "receipt_sha256": receipt_sha256,
+            "replayed_declarations": replayed_decls,
+            "sandbox": sandbox,
+            "certified_functions": unified_entries,
+        });
+        if let Ok(json) = serde_json::to_string_pretty(&cert) {
+            let _ = fs::write(dir.join("unified_certificate.json"), json);
+        }
     }
 }
 
@@ -486,6 +525,8 @@ fn build_unproven_report(
         replay_declarations: None,
         sandbox: None,
         receipt_path: None,
+        receipt_sha256: None,
+        mir_receipt_unified: false,
         mir_overflow_asserts: asserts,
         smt_overflow_proven,
         smt_postcond_proven,

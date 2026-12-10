@@ -16,6 +16,7 @@ use serde::Serialize;
 use super::{
     ai_prove::{AiProofOutcome, AiProveSummary},
     caller_obligations::{CallerObligationSummary, CallerObligationVerdict},
+    collection_proofs::CollectionProofSummary,
     concurrency::ConcurrencyProtocolSummary,
     float_audit::{FloatAuditSummary, FloatFindingKind},
     gpu_ffi::GpuFfiSummary,
@@ -24,6 +25,7 @@ use super::{
     prove::{FunctionVerdict, VerifiedFunctionReport},
     relational::{RelationalSummary, RelationalVerdict},
     security_flow::{SecurityFindingKind, SecurityFlowSummary},
+    smt_bv::AlgebraicProofSummary,
     state_machine::{StateInvariantVerdict, StateMachineSummary},
     v2_prove::{UnsafeMemoryVerdict, V2AutoSummary},
 };
@@ -50,6 +52,8 @@ pub struct ScanExtraMetrics {
     pub relational: RelationalSummary,
     pub security_flow: SecurityFlowSummary,
     pub gpu_ffi: GpuFfiSummary,
+    pub algebraic_proofs: AlgebraicProofSummary,
+    pub collection_proofs: CollectionProofSummary,
     pub critical_logic_functions: usize,
     pub pure_glue_io_functions: usize,
     pub critical_isolated_functions: usize,
@@ -108,6 +112,11 @@ pub struct ScanSummary {
     pub assume_guarantee_summaries: usize,
     pub state_invariants_proven: usize,
     pub state_invariants_violated: usize,
+    pub liveness_deadlock_free: usize,
+    pub liveness_deadlocked: usize,
+    pub mir_receipt_unified_count: usize,
+    pub noninterference_proved: usize,
+    pub noninterference_refuted: usize,
     pub caller_obligations_proven: usize,
     pub caller_obligations_violated: usize,
     pub loop_invariants_proven: usize,
@@ -131,6 +140,14 @@ pub struct ScanSummary {
     pub abi_mismatches: usize,
     pub gpu_dispatches_proved: usize,
     pub gpu_dispatches_refuted: usize,
+    pub kernel_bounds_proved: usize,
+    pub kernel_race_free_proved: usize,
+    pub kernel_violations: usize,
+    pub barrier_divergences: usize,
+    pub algebraic_proved: usize,
+    pub algebraic_failed: usize,
+    pub collection_proved: usize,
+    pub collection_failed: usize,
     pub unsafe_ops_proved: usize,
     pub unsafe_ops_refuted: usize,
     pub v2_scaffolds_emitted: usize,
@@ -169,6 +186,8 @@ pub struct RepoScanReport {
     pub relational: RelationalSummary,
     pub security_flow: SecurityFlowSummary,
     pub gpu_ffi: GpuFfiSummary,
+    pub algebraic_proofs: AlgebraicProofSummary,
+    pub collection_proofs: CollectionProofSummary,
     pub v2_auto_proofs: V2AutoSummary,
     pub ai_prove: AiProveSummary,
 }
@@ -224,6 +243,7 @@ pub fn build_report(
     let mut unproven_count = 0usize;
     let mut smt_overflow_proven = 0usize;
     let mut smt_postcond_proven = 0usize;
+    let mut mir_receipt_unified_count = 0usize;
 
     let mut refuted_bugs = Vec::new();
     let mut overflow_risks = Vec::new();
@@ -236,6 +256,9 @@ pub fn build_report(
         }
         if r.smt_postcond_proven {
             smt_postcond_proven += 1;
+        }
+        if r.mir_receipt_unified {
+            mir_receipt_unified_count += 1;
         }
         match r.isolation_tier {
             IsolationTier::L0ExactPure => isolated_l0 += 1,
@@ -352,6 +375,11 @@ pub fn build_report(
         assume_guarantee_summaries: extra.assume_guarantee_summaries,
         state_invariants_proven: extra.state_machine_invariants.proven_inductive,
         state_invariants_violated: extra.state_machine_invariants.violated,
+        liveness_deadlock_free: extra.state_machine_invariants.liveness_deadlock_free,
+        liveness_deadlocked: extra.state_machine_invariants.liveness_deadlocked,
+        mir_receipt_unified_count,
+        noninterference_proved: extra.security_flow.noninterference_proved,
+        noninterference_refuted: extra.security_flow.noninterference_refuted,
         caller_obligations_proven: extra.caller_obligations.proven,
         caller_obligations_violated: extra.caller_obligations.violated,
         loop_invariants_proven: extra.loop_invariants.proven_inductive,
@@ -375,6 +403,14 @@ pub fn build_report(
         abi_mismatches: extra.gpu_ffi.abi_mismatches,
         gpu_dispatches_proved: extra.gpu_ffi.gpu_dispatches_proved,
         gpu_dispatches_refuted: extra.gpu_ffi.gpu_dispatches_refuted,
+        kernel_bounds_proved: extra.gpu_ffi.kernel_bounds_proved,
+        kernel_race_free_proved: extra.gpu_ffi.kernel_race_free_proved,
+        kernel_violations: extra.gpu_ffi.kernel_violations,
+        barrier_divergences: extra.gpu_ffi.barrier_divergences.len(),
+        algebraic_proved: extra.algebraic_proofs.proved,
+        algebraic_failed: extra.algebraic_proofs.failed,
+        collection_proved: extra.collection_proofs.proved,
+        collection_failed: extra.collection_proofs.failed,
         unsafe_ops_proved: extra.v2_auto_proofs.unsafe_ops_proved,
         unsafe_ops_refuted: extra.v2_auto_proofs.unsafe_ops_refuted,
         v2_scaffolds_emitted: extra.v2_scaffolds_emitted,
@@ -393,7 +429,7 @@ pub fn build_report(
     };
 
     RepoScanReport {
-        schema_version: 6,
+        schema_version: 7,
         summary,
         per_crate,
         exclusion_breakdown,
@@ -410,6 +446,8 @@ pub fn build_report(
         relational: extra.relational,
         security_flow: extra.security_flow,
         gpu_ffi: extra.gpu_ffi,
+        algebraic_proofs: extra.algebraic_proofs,
+        collection_proofs: extra.collection_proofs,
         v2_auto_proofs: extra.v2_auto_proofs,
         ai_prove: extra.ai_prove,
     }
@@ -421,6 +459,7 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
     let mut out = String::new();
     let has_any_bug = s.refuted_bugs > 0
         || s.state_invariants_violated > 0
+        || s.liveness_deadlocked > 0
         || s.caller_obligations_violated > 0
         || s.loop_invariants_refuted > 0
         || s.alloc_bounds_refuted > 0
@@ -434,9 +473,15 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         || s.illegal_transitions > 0
         || s.abi_mismatches > 0
         || s.gpu_dispatches_refuted > 0
+        || s.kernel_violations > 0
+        || s.barrier_divergences > 0
+        || s.algebraic_failed > 0
+        || s.collection_failed > 0
         || s.unsafe_ops_refuted > 0;
     let has_any_proof = s.lean_verified_total > 0
         || s.v2_verified_count > 0
+        || s.liveness_deadlock_free > 0
+        || s.noninterference_proved > 0
         || s.caller_obligations_proven > 0
         || s.loop_invariants_proven > 0
         || s.relational_proved > 0
@@ -445,6 +490,9 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         || s.transitions_proved > 0
         || s.abi_layouts_proved > 0
         || s.gpu_dispatches_proved > 0
+        || s.kernel_bounds_proved > 0
+        || s.algebraic_proved > 0
+        || s.collection_proved > 0
         || s.unsafe_ops_proved > 0;
     let badge = if has_any_bug {
         "[BUGS FOUND]"
@@ -1036,6 +1084,7 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 SecurityFindingKind::TimingSideChannel => "TIMING-SIDE-CHANNEL",
                 SecurityFindingKind::TaintUnsanitized => "TAINT-UNSANITIZED",
                 SecurityFindingKind::MissingAuthzGuard => "MISSING-AUTHZ",
+                SecurityFindingKind::NonInterferenceViolation => "NONINTERFERENCE-LEAK",
             };
             let _ = writeln!(
                 out,
@@ -1067,25 +1116,34 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
         }
     }
 
-    if report.gpu_ffi.abi_layouts_checked > 0 || report.gpu_ffi.gpu_dispatches_checked > 0 {
+    if report.gpu_ffi.abi_layouts_checked > 0
+        || report.gpu_ffi.gpu_dispatches_checked > 0
+        || !report.gpu_ffi.kernel_results.is_empty()
+        || !report.gpu_ffi.barrier_divergences.is_empty()
+    {
         let gf = &report.gpu_ffi;
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "RUST <-> METAL/CUDA/C FFI ABI LAYOUT & GPU DISPATCH VERIFICATION:"
+            "RUST <-> METAL/CUDA/C FFI ABI, GPU DISPATCH & KERNEL LEAN 4 VERIFICATION:"
         );
         let _ = writeln!(
             out,
-            "  Foreign files: {} ({} structs) | Rust #[repr(C)]: {} | ABI layouts: {}/{} PROVED ({} mismatch) | Dispatches: {}/{} PROVED ({} refuted)",
+            "  Foreign files: {} ({} structs, {} kernels) | Rust #[repr(C)]: {} | ABI layouts: {}/{} PROVED ({} mismatch) | Dispatches: {}/{} PROVED ({} refuted) | Kernel writes: {} bounds + {} race-free PROVED ({} violations, {} barrier divergences)",
             gf.foreign_files_scanned,
             gf.foreign_structs_parsed,
+            gf.gpu_kernels_analyzed,
             gf.rust_repr_c_structs,
             gf.abi_layouts_proved,
             gf.abi_layouts_checked,
             gf.abi_mismatches,
             gf.gpu_dispatches_proved,
             gf.gpu_dispatches_checked,
-            gf.gpu_dispatches_refuted
+            gf.gpu_dispatches_refuted,
+            gf.kernel_bounds_proved,
+            gf.kernel_race_free_proved,
+            gf.kernel_violations,
+            gf.barrier_divergences.len()
         );
         for ab in &gf.abi_results {
             if !ab.proved_equal {
@@ -1116,6 +1174,105 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                     dp.rel_path, dp.line, dp.qual_name, dp.threadgroup_expr
                 );
             }
+        }
+        for kr in &gf.kernel_results {
+            if !kr.bounds_proved || !kr.race_free_proved {
+                let _ = writeln!(
+                    out,
+                    "  [GPU-KERNEL-BUG] {} `{}` write `{}[{}]` — {}",
+                    kr.rel_path, kr.kernel_name, kr.buffer_name, kr.index_expr, kr.detail
+                );
+            } else if verbose {
+                let _ = writeln!(
+                    out,
+                    "  [GPU-KERNEL-PROVED] {} `{}` write `{}[{}]` — {}",
+                    kr.rel_path, kr.kernel_name, kr.buffer_name, kr.index_expr, kr.detail
+                );
+            }
+        }
+        for bd in &gf.barrier_divergences {
+            let _ = writeln!(
+                out,
+                "  [GPU-BARRIER-DIVERGENCE] {}:{} `{}` `{}` inside thread-dependent `if ({})`",
+                bd.rel_path, bd.line, bd.kernel_name, bd.barrier_call, bd.diverging_cond
+            );
+        }
+    }
+
+    if report.state_machine_invariants.liveness_enums_checked > 0 {
+        let sm = &report.state_machine_invariants;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "STATE-MACHINE DEADLOCK-FREEDOM & REACHABILITY (Lean 4 Kernel Model Check):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} enum(s): {} DEADLOCK-FREE, {} DEADLOCKED",
+            sm.liveness_enums_checked, sm.liveness_deadlock_free, sm.liveness_deadlocked
+        );
+        for lv in &sm.liveness_results {
+            if lv.deadlock_free {
+                let _ = writeln!(
+                    out,
+                    "  [LIVENESS-PROVED] `{}` ({} non-terminal states reach [{}])",
+                    lv.enum_name,
+                    lv.reachable_states_proved,
+                    lv.terminals.join(", ")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  [STATE-DEADLOCK] `{}` trapped state(s) [{}] cannot reach terminal(s) [{}]",
+                    lv.enum_name,
+                    lv.deadlocked_states.join(", "),
+                    lv.terminals.join(", ")
+                );
+            }
+        }
+    }
+
+    if report.algebraic_proofs.theorems_checked > 0 {
+        let ap = &report.algebraic_proofs;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "LEAN 4 ALGEBRAIC PROOFS (Unbounded Nat omega/grind):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} theorem(s): {} PROVED, {} FAILED",
+            ap.theorems_checked, ap.proved, ap.failed
+        );
+        for r in &ap.results {
+            let tag = if r.proved { "ALG-PROVED" } else { "ALG-FAILED" };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` `{}` ({})",
+                r.rel_path, r.line, r.qual_name, r.property, r.solver
+            );
+        }
+    }
+
+    if report.collection_proofs.properties_checked > 0 {
+        let cp = &report.collection_proofs;
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "UNBOUNDED COLLECTION & DATA-STRUCTURE PROOFS (Lean 4 List/Nat):"
+        );
+        let _ = writeln!(
+            out,
+            "  Checked {} propert(ies): {} PROVED, {} FAILED",
+            cp.properties_checked, cp.proved, cp.failed
+        );
+        for r in &cp.results {
+            let tag = if r.proved { "COL-PROVED" } else { "COL-FAILED" };
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}:{} `{}` ({:?}): {} — {}",
+                r.rel_path, r.line, r.qual_name, r.kind, r.property, r.detail
+            );
         }
     }
 

@@ -13,6 +13,7 @@ pub mod ai_prove;
 pub mod cache;
 pub mod caller_obligations;
 pub mod callgraph;
+pub mod collection_proofs;
 pub mod concurrency;
 pub mod contracts;
 pub mod discovery;
@@ -50,6 +51,7 @@ use self::{
     cache::{ScanCache, compute_git_diff_files, compute_tool_fingerprint},
     caller_obligations::{CallerObligationSummary, run_caller_obligations_audit},
     callgraph::WorkspaceCallGraph,
+    collection_proofs::{CollectionProofSummary, run_collection_lean_proofs},
     concurrency::run_concurrency_and_protocol_audit,
     contracts::ContractBook,
     discovery::{RiskClass, discover_repo},
@@ -66,6 +68,7 @@ use self::{
     report::{ScanExtraMetrics, build_report, render_human_report},
     sarif::render_sarif_report,
     security_flow::run_security_flow_audit,
+    smt_bv::{AlgebraicProofSummary, run_algebraic_lean_proofs},
     state_machine::{StateMachineSummary, run_state_machine_audit},
     summaries::FunctionSummaryBook,
     testgen::write_regression_tests,
@@ -467,7 +470,19 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         RelationalSummary::default()
     };
 
-    let security_flow = run_security_flow_audit(&census.files);
+    let security_flow = run_security_flow_audit(&census.files, &census.type_index, &toolchain);
+
+    let algebraic_proofs = if !args.no_smt {
+        run_algebraic_lean_proofs(&census.files, &census.type_index.unit_enums, &toolchain)
+    } else {
+        AlgebraicProofSummary::default()
+    };
+
+    let collection_proofs = if !args.no_smt {
+        run_collection_lean_proofs(&census.files, &census.type_index, &toolchain)
+    } else {
+        CollectionProofSummary::default()
+    };
 
     let gpu_ffi = run_gpu_ffi_audit(
         &census.repo_root,
@@ -597,6 +612,8 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         relational,
         security_flow,
         gpu_ffi,
+        algebraic_proofs,
+        collection_proofs,
         v2_auto_proofs,
         critical_logic_functions,
         pure_glue_io_functions,
@@ -683,6 +700,7 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
     let s = &report.summary;
     Ok(s.refuted_bugs > 0
         || s.state_invariants_violated > 0
+        || s.liveness_deadlocked > 0
         || s.caller_obligations_violated > 0
         || s.loop_invariants_refuted > 0
         || s.alloc_bounds_refuted > 0
@@ -696,6 +714,10 @@ fn run_inner(args: ScanArgs, quiet: bool, verbose: bool) -> Result<bool, String>
         || s.illegal_transitions > 0
         || s.abi_mismatches > 0
         || s.gpu_dispatches_refuted > 0
+        || s.kernel_violations > 0
+        || s.barrier_divergences > 0
+        || s.algebraic_failed > 0
+        || s.collection_failed > 0
         || s.unsafe_ops_refuted > 0)
 }
 
@@ -1330,6 +1352,8 @@ pub fn idle_add(a: u32, b: u32) -> u32 {
             replay_declarations: Some(1234),
             sandbox: Some("macos_seatbelt".to_owned()),
             receipt_path: None,
+            receipt_sha256: None,
+            mir_receipt_unified: false,
             mir_overflow_asserts: Vec::new(),
             smt_overflow_proven: true,
             smt_postcond_proven: false,
@@ -1668,6 +1692,8 @@ pub unsafe fn load_u32_ptr(p: *const u32) -> u32 {
             replay_declarations: None,
             sandbox: None,
             receipt_path: None,
+            receipt_sha256: None,
+            mir_receipt_unified: false,
             mir_overflow_asserts: vec!["Overflow(Add)".to_owned()],
             smt_overflow_proven: false,
             smt_postcond_proven: false,
@@ -1698,6 +1724,7 @@ pub unsafe fn load_u32_ptr(p: *const u32) -> u32 {
                     panic_message: "state invariant `self.len <= self.cap` violated after `RingBuf::push_unchecked`".to_owned(),
                 }),
             }],
+            ..StateMachineSummary::default()
         };
         let fa = FloatAuditSummary {
             float_functions_discovered: 1,
@@ -2329,6 +2356,8 @@ pub fn div_needs_precond(a: u32, b: u32) -> u32 {
             replay_declarations: Some(1000),
             sandbox: Some("macos_seatbelt".to_owned()),
             receipt_path: None,
+            receipt_sha256: None,
+            mir_receipt_unified: false,
             mir_overflow_asserts: vec!["div_by_zero".to_owned()],
             smt_overflow_proven: false,
             smt_postcond_proven: false,
@@ -3434,7 +3463,20 @@ pub fn bad_delete(is_admin_hint: bool, tenant: u64) -> Result<(), ()> {
         .unwrap();
 
         let census = discover_repo(tmp.path(), &[]).unwrap();
-        let sf = run_security_flow_audit(&census.files);
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: None,
+            lean_bin: None,
+            rustc_bin: rustc,
+            sysroot: PathBuf::new(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: false,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let sf = run_security_flow_audit(&census.files, &census.type_index, &tc);
         assert!(
             sf.findings.iter().any(|f| f.kind == crate::scan::security_flow::SecurityFindingKind::SecretLeak),
             "must detect secret logged via info!; got {:?}",
@@ -3629,5 +3671,293 @@ pub fn dispatch_bad(batch: &mut Batch, d: usize) {
         assert_eq!(gf.gpu_dispatches_checked, 2, "got {:?}", gf);
         assert_eq!(gf.gpu_dispatches_proved, 1, "dispatch_good must be proved safe; got {:?}", gf);
         assert_eq!(gf.gpu_dispatches_refuted, 1, "dispatch_bad (d=0 -> tg_x=0) must be refuted; got {:?}", gf);
+    }
+
+    #[test]
+    fn v12_frontier_1_lean_2safety_noninterference_implicit_flow() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:noninterference secret
+pub fn safe_public_only(public_id: u64, secret: u64) -> u64 {
+    let _masked = secret ^ secret;
+    public_id.wrapping_add(1)
+}
+
+/// @anneal:noninterference secret
+pub fn leaky_implicit_flow(public_id: u64, secret: u64) -> u64 {
+    if secret == 42 {
+        public_id.wrapping_add(1)
+    } else {
+        public_id.wrapping_add(2)
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let sf = run_security_flow_audit(&census.files, &census.type_index, &tc);
+        assert_eq!(sf.noninterference_checked, 2, "got {:?}", sf);
+        assert_eq!(sf.noninterference_proved, 1, "safe_public_only must be proved non-interferent; got {:?}", sf);
+        assert_eq!(sf.noninterference_refuted, 1, "leaky_implicit_flow must be refuted; got {:?}", sf);
+        assert!(
+            sf.findings.iter().any(|f| f.qual_name == "leaky_implicit_flow"
+                && f.kind == crate::scan::security_flow::SecurityFindingKind::NonInterferenceViolation),
+            "got {:?}",
+            sf.findings
+        );
+    }
+
+    #[test]
+    fn v12_frontier_2_lean_state_machine_deadlock_freedom() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:transitions Pending -> Paid | Cancelled; Paid -> Delivered | Refunded
+/// @anneal:terminal Delivered | Cancelled | Refunded
+pub enum GoodOrder {
+    Pending,
+    Paid,
+    Delivered,
+    Cancelled,
+    Refunded,
+}
+
+/// @anneal:transitions Init -> Running; Running -> StuckA; StuckA -> StuckB; StuckB -> StuckA
+/// @anneal:terminal Done
+pub enum DeadlockedJob {
+    Init,
+    Running,
+    StuckA,
+    StuckB,
+    Done,
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let sm = run_state_machine_audit(&census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(sm.liveness_enums_checked, 2, "got {:?}", sm);
+        assert_eq!(sm.liveness_deadlock_free, 1, "GoodOrder must be proved deadlock-free; got {:?}", sm);
+        assert_eq!(sm.liveness_deadlocked, 1, "DeadlockedJob must be caught; got {:?}", sm);
+        let bad = sm.liveness_results.iter().find(|r| r.enum_name == "DeadlockedJob").unwrap();
+        assert!(bad.deadlocked_states.contains(&"StuckA".to_owned()), "got {:?}", bad);
+    }
+
+    #[test]
+    fn v12_frontier_4_gpu_kernel_lean_bounds_race_and_barrier_divergence() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let shaders_dir = tmp.path().join("shaders");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&shaders_dir).unwrap();
+        fs::write(src_dir.join("lib.rs"), "pub fn placeholder() -> u32 { 0 }\n").unwrap();
+        fs::write(
+            shaders_dir.join("test_ops.metal"),
+            r#"
+kernel void good_2d_kernel(
+    device float* out [[buffer(0)]],
+    constant uint& cols [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= cols || r >= rows) return;
+    out[r * cols + c] = 1.0f;
+}
+
+kernel void racy_2d_kernel(
+    device float* out [[buffer(0)]],
+    constant uint& rows [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (r >= rows) return;
+    out[r] = 1.0f;
+}
+
+kernel void divergent_barrier_kernel(
+    device float* out [[buffer(0)]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    if (tid < 16) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[tid] = 0.0f;
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+        let gf = run_gpu_ffi_audit(tmp.path(), &census.files, &census.type_index, &contracts, &tc);
+        assert_eq!(gf.gpu_kernels_analyzed, 3, "got {:?}", gf);
+        assert!(
+            gf.kernel_results.iter().any(|r| r.kernel_name == "good_2d_kernel" && r.bounds_proved && r.race_free_proved),
+            "good_2d_kernel must prove BOTH bounds & race-freedom in Lean 4; got {:?}",
+            gf.kernel_results
+        );
+        assert!(
+            gf.kernel_results.iter().any(|r| r.kernel_name == "racy_2d_kernel" && !r.race_free_proved),
+            "racy_2d_kernel must fail write-race injectivity; got {:?}",
+            gf.kernel_results
+        );
+        assert_eq!(gf.barrier_divergences.len(), 1, "divergent_barrier_kernel must be caught; got {:?}", gf.barrier_divergences);
+        assert_eq!(gf.barrier_divergences[0].kernel_name, "divergent_barrier_kernel");
+    }
+
+    #[test]
+    fn v12_frontier_5_and_6_collections_and_unbounded_nat_algebraic_lean_proofs() {
+        let Some((cap, sysroot, lean)) = discover_cached_toolchain_bundle() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+/// @anneal:requires b > 0
+/// @anneal:algebraic result * b >= a
+pub fn div_ceil_nat(a: u64, b: u64) -> u64 {
+    a.div_ceil(b)
+}
+
+/// @anneal:requires cols > 0 && c < cols && r < rows
+/// @anneal:algebraic result < rows * cols
+pub fn flat_2d_index(r: usize, c: usize, rows: usize, cols: usize) -> usize {
+    r * cols + c
+}
+
+/// @anneal:preserves_len
+pub fn map_double_good(xs: &[u64]) -> Vec<u64> {
+    xs.iter().map(|x| x.saturating_mul(2)).collect()
+}
+
+/// @anneal:preserves_len
+pub fn filter_pos_bad(xs: &[u64]) -> Vec<u64> {
+    xs.iter().copied().filter(|x| *x > 0).collect()
+}
+
+/// @anneal:binary_search
+pub fn bsearch_good(xs: &[u64], target: u64) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] == target {
+            return Some(mid);
+        } else if xs[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// @anneal:sorted
+pub fn prefix_sum_sorted(xs: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut acc = 0u64;
+    for &x in xs {
+        acc = acc.saturating_add(x);
+        out.push(acc);
+    }
+    out
+}
+
+/// @anneal:requires cap > 0
+/// @anneal:collection_inv (head + len) % cap < cap
+pub fn ring_write_slot(head: usize, len: usize, cap: usize) -> usize {
+    (head + len) % cap
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let (rustc, _) = test_rustc_and_triple();
+        let tc = ScanToolchain {
+            cargo_anneal_bin: PathBuf::from("cargo-anneal"),
+            capture_bin: Some(cap),
+            lean_bin: Some(lean),
+            rustc_bin: rustc,
+            sysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            enable_prober: false,
+            enable_smt: true,
+            timeout_secs: 60,
+            receipts_dir: None,
+        };
+
+        let alg = run_algebraic_lean_proofs(&census.files, &census.type_index.unit_enums, &tc);
+        assert_eq!(alg.theorems_checked, 2, "got {:?}", alg);
+        assert_eq!(alg.proved, 2, "both div_ceil_nat and flat_2d_index must be proved by Lean 4 Nat omega/grind; got {:?}", alg);
+
+        let col = run_collection_lean_proofs(&census.files, &census.type_index, &tc);
+        assert_eq!(col.properties_checked, 5, "got {:?}", col);
+        assert_eq!(col.proved, 4, "map_double_good, bsearch_good, prefix_sum_sorted, ring_write_slot must be proved; got {:?}", col);
+        assert_eq!(col.failed, 1, "filter_pos_bad must fail preserves_len; got {:?}", col);
     }
 }
