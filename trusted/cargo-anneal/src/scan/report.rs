@@ -732,6 +732,21 @@ pub fn render_human_report(report: &RepoScanReport, verbose: bool) -> String {
                 explain_exclusion_reason(reason)
             );
         }
+        // Surface top preflight compile-failure causes so `isolation_compile_failed` is never opaque.
+        let mut fail_causes: BTreeMap<String, usize> = BTreeMap::new();
+        for ex in &report.excluded_functions {
+            if ex.reason == ExclusionReason::IsolationCompileFailed {
+                *fail_causes.entry(ex.detail.clone()).or_insert(0) += 1;
+            }
+        }
+        if !fail_causes.is_empty() {
+            let mut top: Vec<(String, usize)> = fail_causes.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let _ = writeln!(out, "  Top isolation_compile_failed diagnostics:");
+            for (msg, cnt) in top.into_iter().take(5) {
+                let _ = writeln!(out, "    [{cnt}x] {}", truncate_label(&msg, 120));
+            }
+        }
     }
 
     let _ = writeln!(out, "======================================================================");

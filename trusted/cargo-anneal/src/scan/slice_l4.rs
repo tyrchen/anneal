@@ -41,7 +41,7 @@ use super::{
         ResolvedContext, canonical_expr_key, extract_field_chain, humanize_expr_key,
         match_checked_pred, match_checked_try, param_struct_ident, parse_matches_macro,
         projected_field_ident, resolve_helper_key, safe_syn_ident, sanitize_ident_part,
-        standard_external_query_return,
+        source_contains_ident, standard_external_query_return,
     },
     summaries::FunctionSummaryBook,
 };
@@ -3174,10 +3174,12 @@ pub(super) fn try_isolate_l4(
             needed_consts.extend(h.used_consts.iter().cloned());
         }
     }
+    let mut emitted_consts = BTreeSet::new();
     for c in rctx.all_consts() {
-        if fn_source.contains(&c.name)
-            || probe_fn_source.contains(&c.name)
-            || needed_consts.contains(&c.name)
+        if (source_contains_ident(&fn_source, &c.name)
+            || source_contains_ident(&probe_fn_source, &c.name)
+            || needed_consts.contains(&c.name))
+            && emitted_consts.insert(c.name.clone())
         {
             support_decls.push(format!(
                 "#[allow(dead_code, non_upper_case_globals)] const {}: {} = {};",

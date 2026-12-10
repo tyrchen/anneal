@@ -2447,4 +2447,82 @@ pub fn unbounded_loop_sum(data: &[u32], n: usize) -> u32 {
             .unwrap();
         assert!(status.success(), "emitted Kani harness file must compile cleanly under rustc");
     }
+
+    #[test]
+    fn handles_multi_workspace_monorepo_and_anon_const_assertions() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Root has NO Cargo.toml — two independent sub-workspaces live underneath!
+        let app_a = tmp.path().join("app-a");
+        let app_b = tmp.path().join("app-b");
+        fs::create_dir_all(app_a.join("src")).unwrap();
+        fs::create_dir_all(app_b.join("src")).unwrap();
+        fs::write(
+            app_a.join("Cargo.toml"),
+            "[package]\nname = \"app-a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            app_b.join("Cargo.toml"),
+            "[package]\nname = \"app-b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        // Include compile-time `const _: usize = ...` referencing an external struct AND
+        // a single-letter const `const a: usize = ...` that previously poisoned every slice!
+        fs::write(
+            app_a.join("src/lib.rs"),
+            r#"
+pub struct ExternalMarker;
+const _: usize = core::mem::size_of::<ExternalMarker>();
+const A: usize = 42;
+pub fn add_a(x: usize) -> usize {
+    x + A
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app_b.join("src/lib.rs"),
+            r#"
+const _: bool = core::mem::size_of::<usize>() >= 4;
+pub fn mul_b(x: u32, y: u32) -> u32 {
+    x * y
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        assert_eq!(
+            census.crates.len(),
+            2,
+            "must discover both independent sub-workspaces in monorepo; got {:?}",
+            census.crates.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
+
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        assert_eq!(
+            iso.isolated.len(),
+            2,
+            "neither app-a::add_a nor app-b::mul_b may fail preflight due to `const _` or substring const matching; excluded={:?}",
+            iso.excluded
+        );
+        assert!(
+            iso.excluded
+                .iter()
+                .all(|e| e.reason != ExclusionReason::IsolationCompileFailed)
+        );
+    }
 }

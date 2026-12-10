@@ -1271,6 +1271,16 @@ pub(super) fn humanize_expr_key(expr: &Expr) -> String {
         .replace("( ", "(")
 }
 
+/// Exact Rust identifier-boundary match (never matches substrings like `_` or `a`
+/// inside `__anneal_1_foo` or `align_up`).
+pub(super) fn source_contains_ident(src: &str, ident: &str) -> bool {
+    if ident.is_empty() || ident == "_" {
+        return false;
+    }
+    src.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == ident)
+}
+
 /// Strip a Rust `r#` raw-identifier prefix and replace any non-identifier
 /// character so the result is always safe inside a compound synthetic name.
 pub(super) fn sanitize_ident_part(s: &str) -> String {
@@ -2362,7 +2372,7 @@ fn collect_inlinable_helpers(
         let used_consts: Vec<String> = rctx
             .all_consts()
             .into_iter()
-            .filter(|c| block_tokens.contains(&c.name))
+            .filter(|c| source_contains_ident(&block_tokens, &c.name))
             .map(|c| c.name.clone())
             .collect();
         helpers.insert(
@@ -2707,10 +2717,12 @@ fn try_isolate_function(
             needed_consts.extend(h.used_consts.iter().cloned());
         }
     }
+    let mut emitted_consts = BTreeSet::new();
     for c in rctx.all_consts() {
-        if fn_source.contains(&c.name)
-            || probe_fn_source.contains(&c.name)
-            || needed_consts.contains(&c.name)
+        if (source_contains_ident(&fn_source, &c.name)
+            || source_contains_ident(&probe_fn_source, &c.name)
+            || needed_consts.contains(&c.name))
+            && emitted_consts.insert(c.name.clone())
         {
             support_decls.push(format_const_decl(c, None));
         }
@@ -2724,7 +2736,9 @@ fn try_isolate_function(
         if let Some(e) = rctx.unit_enum(ename) {
             for (idx, variant) in e.variants.iter().enumerate() {
                 support_decls.push(format!(
-                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{ename}_{variant}: u32 = {idx}u32;"
+                    "#[allow(dead_code, non_upper_case_globals)] const __ANNEAL_ENUM_{}_{}: u32 = {idx}u32;",
+                    sanitize_ident_part(ename),
+                    sanitize_ident_part(variant),
                 ));
             }
         }

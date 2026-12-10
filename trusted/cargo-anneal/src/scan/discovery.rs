@@ -494,78 +494,86 @@ fn discover_crates(
     repo_root: &Path,
     crate_filter: &[String],
 ) -> Result<(Vec<DiscoveredCrate>, usize), String> {
-    let manifest_path = repo_root.join("Cargo.toml");
-    if manifest_path.is_file() {
-        let output = Command::new("cargo")
-            .arg("metadata")
-            .arg("--no-deps")
-            .arg("--format-version")
-            .arg("1")
-            .arg("--manifest-path")
-            .arg(&manifest_path)
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-            && let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&out.stdout)
-        {
-            let member_ids: BTreeSet<&str> =
-                meta.workspace_members.iter().map(String::as_str).collect();
-            let member_names: BTreeSet<String> = meta
-                .packages
-                .iter()
-                .filter(|p| member_ids.contains(p.id.as_str()))
-                .map(|p| p.name.clone())
-                .collect();
+    let root_manifest = repo_root.join("Cargo.toml");
+    if root_manifest.is_file()
+        && let Some(found) = discover_crates_from_manifest(&root_manifest, repo_root, crate_filter)
+    {
+        return Ok(found);
+    }
 
-            let mut external_deps = BTreeSet::new();
-            let mut crates = Vec::new();
-            for pkg in meta.packages {
-                if !member_ids.contains(pkg.id.as_str()) {
-                    continue;
-                }
-                if !crate_filter.is_empty()
-                    && !crate_filter.iter().any(|f| f == &pkg.name)
-                {
-                    continue;
-                }
-                for dep in &pkg.dependencies {
-                    if dep.kind.as_deref() != Some("dev")
-                        && !member_names.contains(dep.name.as_str())
-                    {
-                        external_deps.insert(dep.name.clone());
-                    }
-                }
-                let manifest_dir = pkg
-                    .manifest_path
-                    .parent()
-                    .unwrap_or(repo_root)
-                    .to_path_buf();
-                let mut src_roots = BTreeSet::new();
-                for target in &pkg.targets {
-                    let is_prod = target.kind.iter().any(|k| {
-                        matches!(
-                            k.as_str(),
-                            "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "bin"
-                        )
-                    });
-                    if is_prod
-                        && let Some(dir) = target.src_path.parent()
-                    {
-                        src_roots.insert(dir.to_path_buf());
-                    }
-                }
-                let mut source_files = BTreeSet::new();
-                for src_root in src_roots {
-                    collect_rs_files(&src_root, &mut source_files);
-                }
-                crates.push(DiscoveredCrate {
-                    name: pkg.name,
-                    manifest_dir,
-                    source_files: source_files.into_iter().collect(),
-                });
+    // Multi-workspace monorepo support: when the repository root has no top-level
+    // `Cargo.toml`, scan up to depth 3 for independent Cargo workspaces/packages
+    // (skipping nested manifests already covered by an outer workspace).
+    let mut sub_manifests: Vec<PathBuf> = WalkDir::new(repo_root)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if e.depth() == 0 {
+                return true;
             }
-            crates.sort_by(|a, b| a.name.cmp(&b.name));
-            return Ok((crates, external_deps.len()));
+            if e.file_type().is_dir() {
+                !matches!(
+                    name.as_ref(),
+                    "target"
+                        | ".git"
+                        | "node_modules"
+                        | "vendors"
+                        | "vendor"
+                        | ".cargo"
+                        | ".venv"
+                        | "dist"
+                        | "build"
+                ) && !name.starts_with('.')
+            } else {
+                name == "Cargo.toml"
+            }
+        })
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.file_name() == "Cargo.toml")
+        .map(|e| e.into_path())
+        .collect();
+    sub_manifests.sort_by_key(|p| (p.components().count(), p.clone()));
+
+    if !sub_manifests.is_empty() {
+        let mut covered_dirs: Vec<PathBuf> = Vec::new();
+        let mut all_crates: Vec<DiscoveredCrate> = Vec::new();
+        let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_ext_deps = 0usize;
+
+        for manifest in &sub_manifests {
+            let Some(mdir) = manifest.parent() else {
+                continue;
+            };
+            if covered_dirs.iter().any(|root| mdir.starts_with(root)) {
+                continue;
+            }
+            if let Some((crates, ext_cnt)) =
+                discover_crates_from_manifest(manifest, repo_root, crate_filter)
+            {
+                covered_dirs.push(mdir.to_path_buf());
+                total_ext_deps += ext_cnt;
+                for mut c in crates {
+                    let count = seen_names.entry(c.name.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > 1 {
+                        let rel = c
+                            .manifest_dir
+                            .strip_prefix(repo_root)
+                            .unwrap_or(&c.manifest_dir)
+                            .to_string_lossy()
+                            .replace('/', "_");
+                        c.name = format!("{}_{rel}", c.name);
+                    }
+                    all_crates.push(c);
+                }
+            }
+        }
+
+        if !all_crates.is_empty() {
+            all_crates.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok((all_crates, total_ext_deps));
         }
     }
 
@@ -591,6 +599,77 @@ fn discover_crates(
         }],
         0,
     ))
+}
+
+fn discover_crates_from_manifest(
+    manifest_path: &Path,
+    repo_root: &Path,
+    crate_filter: &[String],
+) -> Option<(Vec<DiscoveredCrate>, usize)> {
+    let output = Command::new("cargo")
+        .arg("metadata")
+        .arg("--no-deps")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let meta = serde_json::from_slice::<CargoMetadata>(&output.stdout).ok()?;
+    let member_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
+    let member_names: BTreeSet<String> = meta
+        .packages
+        .iter()
+        .filter(|p| member_ids.contains(p.id.as_str()))
+        .map(|p| p.name.clone())
+        .collect();
+
+    let mut external_deps = BTreeSet::new();
+    let mut crates = Vec::new();
+    for pkg in meta.packages {
+        if !member_ids.contains(pkg.id.as_str()) {
+            continue;
+        }
+        if !crate_filter.is_empty() && !crate_filter.iter().any(|f| f == &pkg.name) {
+            continue;
+        }
+        for dep in &pkg.dependencies {
+            if dep.kind.as_deref() != Some("dev") && !member_names.contains(dep.name.as_str()) {
+                external_deps.insert(dep.name.clone());
+            }
+        }
+        let manifest_dir = pkg
+            .manifest_path
+            .parent()
+            .unwrap_or(repo_root)
+            .to_path_buf();
+        let mut src_roots = BTreeSet::new();
+        for target in &pkg.targets {
+            let is_prod = target.kind.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "bin"
+                )
+            });
+            if is_prod && let Some(dir) = target.src_path.parent() {
+                src_roots.insert(dir.to_path_buf());
+            }
+        }
+        let mut source_files = BTreeSet::new();
+        for src_root in src_roots {
+            collect_rs_files(&src_root, &mut source_files);
+        }
+        crates.push(DiscoveredCrate {
+            name: pkg.name,
+            manifest_dir,
+            source_files: source_files.into_iter().collect(),
+        });
+    }
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+    Some((crates, external_deps.len()))
 }
 
 fn collect_rs_files(root: &Path, out: &mut BTreeSet<PathBuf>) {
@@ -898,10 +977,14 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
     for item in items {
         match item {
             syn::Item::Const(c) if !has_cfg_test_attr(&c.attrs) => {
-                if let Some(ty) = parse_scalar_type(&c.ty, &ctx.unit_enums) {
+                let cname = c.ident.to_string();
+                if cname != "_"
+                    && let Some(ty) = parse_scalar_type(&c.ty, &ctx.unit_enums)
+                    && is_pure_const_scalar_expr(&c.expr)
+                {
                     let expr = &c.expr;
                     ctx.consts.push(PureConst {
-                        name: c.ident.to_string(),
+                        name: cname,
                         ty,
                         expr_src: quote::quote!(#expr).to_string(),
                     });
@@ -945,7 +1028,9 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                     let entry = ctx.structs.entry(type_name).or_default();
                     for impl_item in &imp.items {
                         if let syn::ImplItem::Const(c) = impl_item
+                            && c.ident != "_"
                             && let Some(ty) = parse_scalar_type(&c.ty, &ctx.unit_enums)
+                            && is_pure_const_scalar_expr(&c.expr)
                         {
                             let expr = &c.expr;
                             entry.assoc_consts.push(PureConst {
@@ -959,6 +1044,37 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
             }
             _ => {}
         }
+    }
+}
+
+fn is_pure_const_scalar_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Bool(_)),
+        syn::Expr::Paren(p) => is_pure_const_scalar_expr(&p.expr),
+        syn::Expr::Group(g) => is_pure_const_scalar_expr(&g.expr),
+        syn::Expr::Unary(u) => is_pure_const_scalar_expr(&u.expr),
+        syn::Expr::Binary(b) => {
+            is_pure_const_scalar_expr(&b.left) && is_pure_const_scalar_expr(&b.right)
+        }
+        syn::Expr::Cast(c) => is_pure_const_scalar_expr(&c.expr),
+        // Allow scalar primitive associated constants like `usize::MAX`, `u32::BITS`.
+        syn::Expr::Path(ep) if ep.qself.is_none() && ep.path.segments.len() == 2 => {
+            matches!(
+                ep.path.segments[0].ident.to_string().as_str(),
+                "u8" | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+            )
+        }
+        _ => false,
     }
 }
 
