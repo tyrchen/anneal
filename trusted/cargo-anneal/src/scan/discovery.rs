@@ -194,6 +194,12 @@ pub struct StructFieldMap {
     pub slice_struct_fields: BTreeMap<String, String>,
     /// String / `&str` fields tracked for UTF-8 slice length & bounds checking.
     pub str_fields: BTreeSet<String>,
+    /// `std::time::Duration` fields projected to `(secs: u64, nanos: u32)`.
+    pub duration_fields: BTreeSet<String>,
+    /// `Range<Scalar>` / `RangeInclusive<Scalar>` fields projected to `(start, end)`.
+    pub range_fields: BTreeMap<String, ScalarTy>,
+    /// `HashMap` / `BTreeMap` fields tracked for indexing & `contains_key` guards.
+    pub map_fields: BTreeSet<String>,
     /// Maps `field_name -> raw type ident` (e.g. `buf -> MetalBuffer`, `mode -> StorageMode`)
     /// for cross-file field/method resolution.
     pub field_type_names: BTreeMap<String, String>,
@@ -388,6 +394,11 @@ fn build_repo_type_index(files: &mut [ParsedSourceFile]) -> RepoTypeIndex {
                 entry.slice_struct_fields.entry(k.clone()).or_insert_with(|| v.clone());
             }
             entry.str_fields.extend(smap.str_fields.iter().cloned());
+            entry.duration_fields.extend(smap.duration_fields.iter().cloned());
+            for (k, v) in &smap.range_fields {
+                entry.range_fields.entry(k.clone()).or_insert(*v);
+            }
+            entry.map_fields.extend(smap.map_fields.iter().cloned());
             for inv in &smap.doc_invariants {
                 if !entry.doc_invariants.contains(inv) {
                     entry.doc_invariants.push(inv.clone());
@@ -462,6 +473,54 @@ fn unwrap_result_or_option_type(ty: &syn::Type) -> &syn::Type {
         return unwrap_result_or_option_type(inner);
     }
     ty
+}
+
+/// Returns true if `ty` represents `std::time::Duration` / `core::time::Duration`.
+pub(super) fn is_duration_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => is_duration_type(&r.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Duration"),
+        _ => false,
+    }
+}
+
+/// Returns true if `ty` represents a map container (`HashMap`, `BTreeMap`, `IndexMap`).
+pub(super) fn is_map_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => is_map_type(&r.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => tp.path.segments.last().is_some_and(|s| {
+            matches!(
+                s.ident.to_string().as_str(),
+                "HashMap" | "BTreeMap" | "IndexMap" | "DashMap"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Parse `Range<Scalar>` or `RangeInclusive<Scalar>` (or reference to one).
+pub(super) fn parse_range_scalar_type(
+    ty: &syn::Type,
+    unit_enums: &BTreeMap<String, PureUnitEnum>,
+) -> Option<ScalarTy> {
+    match ty {
+        syn::Type::Reference(r) => parse_range_scalar_type(&r.elem, unit_enums),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            if matches!(seg.ident.to_string().as_str(), "Range" | "RangeInclusive")
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return parse_scalar_type(inner, unit_enums);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Returns true if `ty` represents a UTF-8 string slice or owned string
@@ -1017,6 +1076,12 @@ fn collect_context_items(items: &[syn::Item], ctx: &mut FileContext) {
                                 fields.slice_struct_fields.insert(fname, elem_struct);
                             } else if is_str_type(&f.ty) {
                                 fields.str_fields.insert(fname);
+                            } else if is_duration_type(&f.ty) {
+                                fields.duration_fields.insert(fname);
+                            } else if let Some(rty) = parse_range_scalar_type(&f.ty, &ctx.unit_enums) {
+                                fields.range_fields.insert(fname, rty);
+                            } else if is_map_type(&f.ty) {
+                                fields.map_fields.insert(fname);
                             }
                         }
                     }
@@ -1345,6 +1410,14 @@ fn classify_function_risk(sig: &syn::Signature, block: &syn::Block, is_unsafe: b
                     | "add"
                     | "sub"
                     | "offset"
+                    | "unwrap"
+                    | "expect"
+                    | "remove"
+                    | "swap_remove"
+                    | "insert"
+                    | "split_off"
+                    | "drain"
+                    | "partial_cmp"
             ) {
                 self.critical = true;
                 return;

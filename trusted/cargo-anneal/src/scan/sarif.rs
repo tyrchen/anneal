@@ -53,6 +53,12 @@ pub fn build_sarif_value(report: &RepoScanReport) -> Value {
             "A slice index, clamp bound, or iterator chunk/window/step_by size can panic with a concrete counterexample.",
         ),
         sarif_rule(
+            "anneal/refuted-unwrap",
+            "Refuted unguarded unwrap()/expect()/map-index panic",
+            "error",
+            "An unguarded Option/Result unwrap(), expect(), checked_*().unwrap(), or HashMap/BTreeMap index panics with a concrete counterexample.",
+        ),
+        sarif_rule(
             "anneal/refuted-postcondition",
             "Refuted @anneal:ensures postcondition",
             "error",
@@ -272,6 +278,13 @@ fn classify_refuted_bug(asserts: &[String], panic_msg: &str) -> (&'static str, &
         || asserts.iter().any(|a| a.contains("div_by_zero") || a.contains("rem_by_zero"))
     {
         return ("anneal/refuted-div-by-zero", "division by zero");
+    }
+    if lower.contains("unwrap()")
+        || lower.contains("none value")
+        || lower.contains("no entry found")
+        || lower.contains("expect(")
+    {
+        return ("anneal/refuted-unwrap", "unguarded unwrap/expect/map-index panic");
     }
     if lower.contains("out of bounds")
         || lower.contains("zero chunk")

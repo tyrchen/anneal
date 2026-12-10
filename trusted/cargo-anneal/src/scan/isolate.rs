@@ -1971,6 +1971,52 @@ impl VisitMut for SliceRewriter<'_> {
                     });
                     return;
                 }
+                ("unwrap_or", 1) | ("unwrap_or_default", 0) => {
+                    if let Expr::MethodCall(inner) = mc.receiver.as_ref()
+                        && inner.args.len() == 1
+                        && matches!(
+                            inner.method.to_string().as_str(),
+                            "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                        )
+                    {
+                        let op = inner.method.to_string();
+                        let mut l = (*inner.receiver).clone();
+                        let mut r = inner.args[0].clone();
+                        let mut def: Expr = if mname == "unwrap_or" {
+                            mc.args[0].clone()
+                        } else {
+                            syn::parse_quote!(0)
+                        };
+                        self.visit_expr_mut(&mut l);
+                        self.visit_expr_mut(&mut r);
+                        self.visit_expr_mut(&mut def);
+                        *expr = match op.as_str() {
+                            "checked_add" => syn::parse_quote!({
+                                let __a = #l;
+                                let __b = #r;
+                                let __s = __a + __b;
+                                if __s < __a { #def } else { __s }
+                            }),
+                            "checked_sub" => syn::parse_quote!({
+                                let __a = #l;
+                                let __b = #r;
+                                if __a < __b { #def } else { __a - __b }
+                            }),
+                            "checked_mul" => syn::parse_quote!({
+                                let __a = #l;
+                                let __b = #r;
+                                let __p = __a * __b;
+                                if __b != 0 && (__p / __b) != __a { #def } else { __p }
+                            }),
+                            _ => syn::parse_quote!({
+                                let __a = #l;
+                                let __b = #r;
+                                if __b == 0 { #def } else { __a / __b }
+                            }),
+                        };
+                        return;
+                    }
+                }
                 _ => {}
             }
         }
@@ -2980,6 +3026,7 @@ fn monomorphize_generic_function(
         return None;
     }
     let mut type_params: Vec<String> = Vec::new();
+    let mut const_params: Vec<(String, ScalarTy)> = Vec::new();
     for gp in &func.sig.generics.params {
         match gp {
             syn::GenericParam::Lifetime(_) => {}
@@ -3019,11 +3066,24 @@ fn monomorphize_generic_function(
                 }
                 type_params.push(tp.ident.to_string());
             }
-            syn::GenericParam::Const(_) => return None,
+            syn::GenericParam::Const(cp) => {
+                let cty = match &cp.ty {
+                    syn::Type::Path(tp) if tp.qself.is_none() => tp
+                        .path
+                        .segments
+                        .last()
+                        .and_then(|s| ScalarTy::from_ident(&s.ident.to_string())),
+                    _ => None,
+                }?;
+                const_params.push((cp.ident.to_string(), cty));
+            }
         }
     }
-    // Only monomorphize function-level generic type params (1..=2 type params).
-    if type_params.is_empty() || type_params.len() > 2 {
+    // Support up to 3 type params and/or up to 2 const generic params (`const N: usize`).
+    if (type_params.is_empty() && const_params.is_empty())
+        || type_params.len() > 3
+        || const_params.len() > 2
+    {
         return None;
     }
     // Check optional `where` clause for complex non-scalar bounds.
@@ -3069,6 +3129,7 @@ fn monomorphize_generic_function(
         .or_else(|| call_graph.generic_call_sites.get(&func.bare_name));
 
     let mut subst: BTreeMap<String, ScalarTy> = BTreeMap::new();
+    let mut const_subst: BTreeMap<String, (ScalarTy, u64)> = BTreeMap::new();
     let mut note_parts = Vec::new();
     for (idx, tp) in type_params.iter().enumerate() {
         let concrete = observed
@@ -3076,6 +3137,11 @@ fn monomorphize_generic_function(
             .unwrap_or(ScalarTy::U32);
         subst.insert(tp.clone(), concrete);
         note_parts.push(format!("{tp}={}", concrete.rust_str()));
+    }
+    for (cname, cty) in &const_params {
+        let val = 4u64;
+        const_subst.insert(cname.clone(), (*cty, val));
+        note_parts.push(format!("{cname}={val}{}", cty.rust_str()));
     }
 
     let mut mono = func.clone();
@@ -3089,7 +3155,10 @@ fn monomorphize_generic_function(
         .collect();
     mono.sig.generics.where_clause = None;
 
-    let mut rewriter = GenericSubstitutor { subst: &subst };
+    let mut rewriter = GenericSubstitutor {
+        subst: &subst,
+        const_subst: &const_subst,
+    };
     rewriter.visit_signature_mut(&mut mono.sig);
     rewriter.visit_block_mut(&mut mono.block);
 
@@ -3098,6 +3167,7 @@ fn monomorphize_generic_function(
 
 struct GenericSubstitutor<'a> {
     subst: &'a BTreeMap<String, ScalarTy>,
+    const_subst: &'a BTreeMap<String, (ScalarTy, u64)>,
 }
 
 impl VisitMut for GenericSubstitutor<'_> {
@@ -3118,6 +3188,22 @@ impl VisitMut for GenericSubstitutor<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        // Substitute const generic parameters (`const N: usize` -> `4usize`) in both
+        // array lengths `[T; N]` and arithmetic expressions.
+        if let Expr::Path(ep) = expr
+            && ep.qself.is_none()
+            && ep.path.segments.len() == 1
+        {
+            let name = ep.path.segments[0].ident.to_string();
+            if let Some(&(cty, val)) = self.const_subst.get(&name) {
+                let lit = syn::LitInt::new(
+                    &format!("{val}{}", cty.rust_str()),
+                    proc_macro2::Span::call_site(),
+                );
+                *expr = syn::parse_quote!(#lit);
+                return;
+            }
+        }
         // Rewrite `size_of::<T>()` / `core::mem::size_of::<T>()` / `std::mem::size_of::<T>()`
         // and `align_of::<T>()` into exact `usize` byte constants!
         if let Expr::Call(call) = expr

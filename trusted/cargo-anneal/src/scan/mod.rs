@@ -2525,4 +2525,285 @@ pub fn mul_b(x: u32, y: u32) -> u32 {
                 .all(|e| e.reason != ExclusionReason::IsolationCompileFailed)
         );
     }
+
+    #[test]
+    fn v9_unwrap_await_chain_duration_vec_map_combinators_and_const_generics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::Duration;
+
+pub async fn fetch_quota() -> Result<usize, String> { Ok(10) }
+pub async fn next_chunk() -> Option<usize> { Some(1) }
+
+// #1: unwrap / expect proofs & refutations
+pub fn opt_unguarded_unwrap(opt: Option<u32>) -> u32 {
+    opt.unwrap()
+}
+
+pub fn opt_guarded_unwrap(opt: Option<u32>) -> u32 {
+    if opt.is_none() {
+        return 0;
+    }
+    opt.unwrap()
+}
+
+pub fn slice_first_unguarded(data: &[u32]) -> u32 {
+    *data.first().unwrap()
+}
+
+pub fn slice_first_guarded(data: &[u32]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    *data.first().unwrap()
+}
+
+pub fn checked_mul_unwrap(a: usize, b: usize) -> usize {
+    a.checked_mul(b).unwrap()
+}
+
+// #2: anyhow/Result `.await.context()?` chain + async `while let Some(x)` stream loop
+pub async fn async_context_chain(mult: usize) -> Result<usize, String> {
+    let q = fetch_quota().await.map_err(|e| e)?;
+    Ok(q * mult)
+}
+
+pub async fn async_stream_accum() -> usize {
+    let mut total = 0usize;
+    while let Some(chunk) = next_chunk().await {
+        total += chunk;
+    }
+    total
+}
+
+// #3: Vec mutation bounds, HashMap indexing, Duration arithmetic, Range & tuple params
+pub fn vec_remove_unchecked(v: &mut Vec<u32>, idx: usize) -> u32 {
+    v.remove(idx)
+}
+
+pub fn map_index_unguarded(m: &HashMap<u32, usize>, k: u32) -> usize {
+    m[&k]
+}
+
+pub fn map_index_guarded(m: &HashMap<u32, usize>, k: u32) -> usize {
+    if !m.contains_key(&k) {
+        return 0;
+    }
+    m[&k]
+}
+
+pub fn duration_sub_underflow(a: Duration, b: Duration) -> u64 {
+    let diff = a - b;
+    diff.as_secs()
+}
+
+pub fn range_and_tuple_math((lo, hi): (usize, usize), r: Range<usize>) -> usize {
+    let span = r.len();
+    lo.saturating_add(hi).saturating_add(span)
+}
+
+// #4: Option/Iterator combinators & call-free checked_*.unwrap_or
+pub fn opt_map_unwrap_or(opt: Option<u32>) -> u32 {
+    opt.map(|x| x * 2u32).unwrap_or(0)
+}
+
+pub fn checked_add_unwrap_or_safe(a: usize, b: usize) -> usize {
+    a.checked_add(b).unwrap_or(0)
+}
+
+pub fn iter_enumerate_overflow(data: &[usize]) -> usize {
+    let mut acc = 0usize;
+    for (i, x) in data.iter().enumerate() {
+        acc += i * x;
+    }
+    acc
+}
+
+// #5: Multi-generic + `const N: usize` monomorphization
+pub fn const_generic_bytes<T: Copy, const N: usize>(count: usize) -> usize {
+    count * N * std::mem::size_of::<T>()
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let by_name: BTreeMap<&str, &IsolatedFunction> = iso
+            .isolated
+            .iter()
+            .map(|f| (f.orig_qual_name.as_str(), f))
+            .collect();
+
+        for expected in [
+            "opt_unguarded_unwrap",
+            "opt_guarded_unwrap",
+            "slice_first_unguarded",
+            "slice_first_guarded",
+            "checked_mul_unwrap",
+            "async_context_chain",
+            "async_stream_accum",
+            "vec_remove_unchecked",
+            "map_index_unguarded",
+            "map_index_guarded",
+            "duration_sub_underflow",
+            "range_and_tuple_math",
+            "opt_map_unwrap_or",
+            "checked_add_unwrap_or_safe",
+            "iter_enumerate_overflow",
+            "const_generic_bytes",
+        ] {
+            assert!(
+                by_name.contains_key(expected),
+                "expected `{expected}` to isolate; isolated={:?}, excluded={:?}",
+                by_name.keys().collect::<Vec<_>>(),
+                iso.excluded
+            );
+        }
+
+        // `checked_add_unwrap_or_safe` must lower call-free in Lean mode!
+        let ca_body = by_name["checked_add_unwrap_or_safe"]
+            .fn_source
+            .split_once('{')
+            .map(|(_, b)| b)
+            .unwrap_or("");
+        assert!(
+            !ca_body.contains("checked_add") && !ca_body.contains("unwrap_or"),
+            "expected call-free Lean lowering for checked_add().unwrap_or(), got:\n{}",
+            by_name["checked_add_unwrap_or_safe"].fn_source
+        );
+        assert!(
+            by_name["const_generic_bytes"]
+                .notes
+                .iter()
+                .any(|n| n.contains("N=4usize"))
+        );
+
+        let refs: Vec<&IsolatedFunction> = iso.isolated.iter().collect();
+        let cex = probe_counterexamples(&refs, &BTreeMap::new(), &rustc);
+
+        // Unguarded bugs MUST be caught:
+        for must_catch in [
+            "opt_unguarded_unwrap",
+            "slice_first_unguarded",
+            "checked_mul_unwrap",
+            "async_context_chain",
+            "async_stream_accum",
+            "vec_remove_unchecked",
+            "map_index_unguarded",
+            "duration_sub_underflow",
+            "opt_map_unwrap_or",
+            "iter_enumerate_overflow",
+            "const_generic_bytes",
+        ] {
+            assert!(
+                cex.contains_key(&by_name[must_catch].isolated_name),
+                "must catch concrete counterexample for `{must_catch}`"
+            );
+        }
+
+        // Guarded & safe functions MUST have ZERO false positives:
+        for must_be_clean in [
+            "opt_guarded_unwrap",
+            "slice_first_guarded",
+            "map_index_guarded",
+            "range_and_tuple_math",
+            "checked_add_unwrap_or_safe",
+        ] {
+            assert!(
+                !cex.contains_key(&by_name[must_be_clean].isolated_name),
+                "guarded/safe `{must_be_clean}` must NOT false-positive; got {:?}",
+                cex.get(&by_name[must_be_clean].isolated_name)
+            );
+        }
+    }
+
+    #[test]
+    fn v9_float_slice_audit_and_partial_cmp_unwrap_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+pub fn sort_scores_nan_bomb(scores: &mut [f64]) {
+    scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+}
+
+pub fn slice_mean_empty_nan(vals: &[f64]) -> f64 {
+    let mut sum = 0.0f64;
+    for &x in vals {
+        sum += x;
+    }
+    sum / (vals.len() as f64)
+}
+
+pub fn slice_exp_overflow_inf(vals: &[f64]) -> Vec<f64> {
+    vals.iter().map(|x| x.exp()).collect()
+}
+"#,
+        )
+        .unwrap();
+
+        let census = discover_repo(tmp.path(), &[]).unwrap();
+        let contracts = ContractBook::build(tmp.path(), &census.files, None, true).unwrap();
+        let cg = WorkspaceCallGraph::build(&census.files, &census.type_index);
+        let summaries = FunctionSummaryBook::build(&census.files, &contracts);
+        let (rustc, host_triple) = test_rustc_and_triple();
+        let iso = isolate_repo(
+            &census.files,
+            &census.type_index,
+            &cg,
+            &contracts,
+            &summaries,
+            None,
+            &rustc,
+            host_triple,
+        );
+        let fa = run_float_audit(&census.files, &iso.excluded, &census.type_index, &rustc);
+        assert_eq!(fa.float_functions_audited, 3, "got {:?}", fa);
+        assert!(
+            fa.findings
+                .iter()
+                .any(|f| f.qual_name == "sort_scores_nan_bomb"
+                    && f.kind == crate::scan::float_audit::FloatFindingKind::Panic),
+            "must catch NaN partial_cmp().unwrap() panic; got {:?}",
+            fa.findings
+        );
+        assert!(
+            fa.findings
+                .iter()
+                .any(|f| f.qual_name == "slice_mean_empty_nan"
+                    && f.kind == crate::scan::float_audit::FloatFindingKind::NanFromFinite),
+            "must catch empty-slice 0.0/0.0 NaN; got {:?}",
+            fa.findings
+        );
+        assert!(
+            fa.findings
+                .iter()
+                .any(|f| f.qual_name == "slice_exp_overflow_inf"
+                    && f.kind == crate::scan::float_audit::FloatFindingKind::InfFromFinite),
+            "must catch exp(MAX) -> Infinity; got {:?}",
+            fa.findings
+        );
+    }
 }

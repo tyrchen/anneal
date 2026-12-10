@@ -81,6 +81,14 @@ pub struct FloatAuditSummary {
 enum AuditParamTy {
     F32,
     F64,
+    OptF32,
+    OptF64,
+    SliceF32,
+    SliceF64,
+    MutSliceF32,
+    MutSliceF64,
+    VecF32,
+    VecF64,
     Scalar(ScalarTy),
 }
 
@@ -89,12 +97,36 @@ impl AuditParamTy {
         match self {
             Self::F32 => "f32",
             Self::F64 => "f64",
+            Self::OptF32 => "Option<f32>",
+            Self::OptF64 => "Option<f64>",
+            Self::SliceF32 => "&[f32]",
+            Self::SliceF64 => "&[f64]",
+            Self::MutSliceF32 => "&mut [f32]",
+            Self::MutSliceF64 => "&mut [f64]",
+            Self::VecF32 => "Vec<f32>",
+            Self::VecF64 => "Vec<f64>",
             Self::Scalar(s) => s.rust_str(),
         }
     }
 
-    fn is_float(self) -> bool {
+    fn is_float_scalar(self) -> bool {
         matches!(self, Self::F32 | Self::F64)
+    }
+
+    fn is_float_related(self) -> bool {
+        matches!(
+            self,
+            Self::F32
+                | Self::F64
+                | Self::OptF32
+                | Self::OptF64
+                | Self::SliceF32
+                | Self::SliceF64
+                | Self::MutSliceF32
+                | Self::MutSliceF64
+                | Self::VecF32
+                | Self::VecF64
+        )
     }
 }
 
@@ -118,17 +150,29 @@ pub fn run_float_audit(
     repo_idx: &RepoTypeIndex,
     rustc_bin: &Path,
 ) -> FloatAuditSummary {
-    let float_excluded: BTreeSet<(&str, &str, usize)> = excluded
+    let excluded_keys: BTreeSet<(&str, &str, usize)> = excluded
         .iter()
-        .filter(|e| e.reason == ExclusionReason::FloatArithmetic)
+        .filter(|e| {
+            matches!(
+                e.reason,
+                ExclusionReason::FloatArithmetic
+                    | ExclusionReason::NonScalarSignature
+                    | ExclusionReason::UnsupportedControlOrMacro
+            )
+        })
         .map(|e| (e.crate_name.as_str(), e.rel_path.as_str(), e.line))
         .collect();
 
+    let float_discovered = excluded
+        .iter()
+        .filter(|e| e.reason == ExclusionReason::FloatArithmetic)
+        .count();
+
     let mut summary = FloatAuditSummary {
-        float_functions_discovered: float_excluded.len(),
+        float_functions_discovered: float_discovered,
         ..FloatAuditSummary::default()
     };
-    if float_excluded.is_empty() {
+    if excluded_keys.is_empty() {
         return summary;
     }
 
@@ -141,7 +185,7 @@ pub fn run_float_audit(
             continue;
         }
         for func in &file.functions {
-            if !float_excluded.contains(&(
+            if !excluded_keys.contains(&(
                 func.crate_name.as_str(),
                 func.rel_path.as_str(),
                 func.line,
@@ -157,6 +201,9 @@ pub fn run_float_audit(
                 candidates.push(cand);
             }
         }
+    }
+    if candidates.len() > summary.float_functions_discovered {
+        summary.float_functions_discovered = candidates.len();
     }
 
     if candidates.is_empty() {
@@ -233,12 +280,72 @@ fn collect_struct_float_fields(
 fn parse_audit_ty(ty: &syn::Type) -> Option<AuditParamTy> {
     match ty {
         syn::Type::Tuple(t) if t.elems.is_empty() => Some(AuditParamTy::Scalar(ScalarTy::Unit)),
+        syn::Type::Reference(r) => match r.elem.as_ref() {
+            syn::Type::Slice(sl) => match sl.elem.as_ref() {
+                syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("f32") => {
+                    Some(if r.mutability.is_some() {
+                        AuditParamTy::MutSliceF32
+                    } else {
+                        AuditParamTy::SliceF32
+                    })
+                }
+                syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("f64") => {
+                    Some(if r.mutability.is_some() {
+                        AuditParamTy::MutSliceF64
+                    } else {
+                        AuditParamTy::SliceF64
+                    })
+                }
+                _ => None,
+            },
+            syn::Type::Path(tp) if tp.qself.is_none() && r.mutability.is_none() => {
+                let seg = tp.path.segments.last()?;
+                if seg.ident == "Vec"
+                    && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                    && let Some(syn::GenericArgument::Type(syn::Type::Path(itp))) = ab.args.first()
+                {
+                    if itp.path.is_ident("f32") {
+                        return Some(AuditParamTy::SliceF32);
+                    }
+                    if itp.path.is_ident("f64") {
+                        return Some(AuditParamTy::SliceF64);
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
         syn::Type::Path(tp) if tp.qself.is_none() => {
             let seg = tp.path.segments.last()?;
+            let name = seg.ident.to_string();
+            if name == "Option"
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(syn::Type::Path(itp))) = ab.args.first()
+            {
+                if itp.path.is_ident("f32") {
+                    return Some(AuditParamTy::OptF32);
+                }
+                if itp.path.is_ident("f64") {
+                    return Some(AuditParamTy::OptF64);
+                }
+                return None;
+            }
+            if name == "Vec"
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && let Some(syn::GenericArgument::Type(syn::Type::Path(itp))) = ab.args.first()
+            {
+                if itp.path.is_ident("f32") {
+                    return Some(AuditParamTy::VecF32);
+                }
+                if itp.path.is_ident("f64") {
+                    return Some(AuditParamTy::VecF64);
+                }
+                return None;
+            }
             if !seg.arguments.is_empty() {
                 return None;
             }
-            match seg.ident.to_string().as_str() {
+            match name.as_str() {
                 "f32" => Some(AuditParamTy::F32),
                 "f64" => Some(AuditParamTy::F64),
                 other => ScalarTy::from_ident(other).map(AuditParamTy::Scalar),
@@ -310,10 +417,10 @@ fn try_isolate_float_fn(
         }
     }
 
-    // Must have 1..=5 parameters and at least one float parameter or float return.
+    // Must have 1..=5 parameters and at least one float/float-slice parameter or float return.
     if params.is_empty()
         || params.len() > 5
-        || (!ret_ty.is_float() && !params.iter().any(|(_, _, t)| t.is_float()))
+        || (!ret_ty.is_float_related() && !params.iter().any(|(_, _, t)| t.is_float_related()))
     {
         return None;
     }
@@ -356,14 +463,25 @@ fn float_body_is_clean(block: &syn::Block) -> bool {
                 | Expr::Async(_)
                 | Expr::Await(_)
                 | Expr::Try(_)
-                | Expr::Closure(_)
                 | Expr::Loop(_)
                 | Expr::While(_)
-                | Expr::ForLoop(_)
-                | Expr::Macro(_)
-                | Expr::Call(_) => {
+                | Expr::Macro(_) => {
                     self.ok = false;
                     return;
+                }
+                Expr::Call(call) => {
+                    // Allow pure `Some(...)`, `None`, `Vec::new()` / `Vec::with_capacity(...)`.
+                    let allowed = if let Expr::Path(ep) = call.func.as_ref() {
+                        ep.path.segments.last().is_some_and(|s| {
+                            matches!(s.ident.to_string().as_str(), "Some" | "new" | "with_capacity")
+                        })
+                    } else {
+                        false
+                    };
+                    if !allowed {
+                        self.ok = false;
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -512,19 +630,90 @@ fn generate_float_probe_block(idx: usize, cand: &FloatCandidate) -> String {
     s.push_str("    let mut reported_nan = false;\n");
     s.push_str("    let mut reported_inf = false;\n");
 
+    let mut call_args: Vec<String> = Vec::new();
+    let mut fmt_arg_exprs: Vec<String> = Vec::new();
+    let mut finite_checks: Vec<String> = Vec::new();
+
     for (pidx, (_, _, ty)) in cand.params.iter().enumerate() {
-        let vals = sample_values_for_ty(*ty, compact);
-        s.push_str(&format!("    for &a{pidx} in &[{vals}] {{\n"));
+        match *ty {
+            AuditParamTy::SliceF32 => {
+                s.push_str(&format!(
+                    "    for a{pidx} in [&[][..], &[0.0f32, 0.0f32][..], &[1.0f32, 2.0f32][..], &[f32::MAX, f32::MAX][..], &[f32::NAN, 1.0f32][..], &[1.0f32, f32::NEG_INFINITY][..]] {{\n"
+                ));
+                call_args.push(format!("a{pidx}"));
+                fmt_arg_exprs.push(format!("a{pidx}"));
+                finite_checks.push(format!("a{pidx}.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::SliceF64 => {
+                s.push_str(&format!(
+                    "    for a{pidx} in [&[][..], &[0.0f64, 0.0f64][..], &[1.0f64, 2.0f64][..], &[f64::MAX, f64::MAX][..], &[f64::NAN, 1.0f64][..], &[1.0f64, f64::NEG_INFINITY][..]] {{\n"
+                ));
+                call_args.push(format!("a{pidx}"));
+                fmt_arg_exprs.push(format!("a{pidx}"));
+                finite_checks.push(format!("a{pidx}.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::MutSliceF32 => {
+                s.push_str(&format!(
+                    "    for a{pidx}_orig in [&[][..], &[0.0f32, 0.0f32][..], &[2.0f32, 1.0f32][..], &[f32::MAX, f32::MAX][..], &[f32::NAN, 1.0f32][..]] {{\n"
+                ));
+                s.push_str(&format!("      let mut a{pidx}_vec = a{pidx}_orig.to_vec();\n"));
+                call_args.push(format!("&mut a{pidx}_vec[..]"));
+                fmt_arg_exprs.push(format!("a{pidx}_orig"));
+                finite_checks.push(format!("a{pidx}_orig.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::MutSliceF64 => {
+                s.push_str(&format!(
+                    "    for a{pidx}_orig in [&[][..], &[0.0f64, 0.0f64][..], &[2.0f64, 1.0f64][..], &[f64::MAX, f64::MAX][..], &[f64::NAN, 1.0f64][..]] {{\n"
+                ));
+                s.push_str(&format!("      let mut a{pidx}_vec = a{pidx}_orig.to_vec();\n"));
+                call_args.push(format!("&mut a{pidx}_vec[..]"));
+                fmt_arg_exprs.push(format!("a{pidx}_orig"));
+                finite_checks.push(format!("a{pidx}_orig.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::VecF32 => {
+                s.push_str(&format!(
+                    "    for a{pidx}_orig in [&[][..], &[0.0f32, 0.0f32][..], &[1.0f32, 2.0f32][..], &[f32::MAX, f32::MAX][..], &[f32::NAN, 1.0f32][..]] {{\n"
+                ));
+                call_args.push(format!("a{pidx}_orig.to_vec()"));
+                fmt_arg_exprs.push(format!("a{pidx}_orig"));
+                finite_checks.push(format!("a{pidx}_orig.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::VecF64 => {
+                s.push_str(&format!(
+                    "    for a{pidx}_orig in [&[][..], &[0.0f64, 0.0f64][..], &[1.0f64, 2.0f64][..], &[f64::MAX, f64::MAX][..], &[f64::NAN, 1.0f64][..]] {{\n"
+                ));
+                call_args.push(format!("a{pidx}_orig.to_vec()"));
+                fmt_arg_exprs.push(format!("a{pidx}_orig"));
+                finite_checks.push(format!("a{pidx}_orig.iter().all(|x| x.is_finite())"));
+            }
+            AuditParamTy::OptF32 => {
+                s.push_str(&format!(
+                    "    for &a{pidx} in &[None, Some(0.0f32), Some(1.0f32), Some(f32::MAX), Some(f32::NAN)] {{\n"
+                ));
+                call_args.push(format!("a{pidx}"));
+                fmt_arg_exprs.push(format!("a{pidx}"));
+                finite_checks.push(format!("a{pidx}.is_none_or(|x| x.is_finite())"));
+            }
+            AuditParamTy::OptF64 => {
+                s.push_str(&format!(
+                    "    for &a{pidx} in &[None, Some(0.0f64), Some(1.0f64), Some(f64::MAX), Some(f64::NAN)] {{\n"
+                ));
+                call_args.push(format!("a{pidx}"));
+                fmt_arg_exprs.push(format!("a{pidx}"));
+                finite_checks.push(format!("a{pidx}.is_none_or(|x| x.is_finite())"));
+            }
+            other => {
+                let vals = sample_values_for_ty(other, compact);
+                s.push_str(&format!("    for &a{pidx} in &[{vals}] {{\n"));
+                call_args.push(format!("a{pidx}"));
+                fmt_arg_exprs.push(format!("a{pidx}"));
+                if other.is_float_scalar() {
+                    finite_checks.push(format!("a{pidx}.is_finite()"));
+                }
+            }
+        }
     }
 
-    let arg_names: Vec<String> = (0..cand.params.len()).map(|i| format!("a{i}")).collect();
-    let finite_checks: Vec<String> = cand
-        .params
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, _, ty))| ty.is_float())
-        .map(|(i, _)| format!("a{i}.is_finite()"))
-        .collect();
     let all_finite = if finite_checks.is_empty() {
         "true".to_owned()
     } else {
@@ -536,12 +725,12 @@ fn generate_float_probe_block(idx: usize, cand: &FloatCandidate) -> String {
         .iter()
         .map(|(_, disp, _)| format!("{disp}={{:?}}"))
         .collect();
-    let fmt_args = arg_names.join(", ");
+    let fmt_args = fmt_arg_exprs.join(", ");
 
     s.push_str(&format!(
         "      let res = catch_unwind(AssertUnwindSafe(|| {}({})));\n",
         cand.probe_name,
-        arg_names.join(", ")
+        call_args.join(", ")
     ));
     s.push_str("      match res {\n");
     s.push_str("        Err(p) => {\n");
@@ -554,7 +743,7 @@ fn generate_float_probe_block(idx: usize, cand: &FloatCandidate) -> String {
     s.push_str("          }\n");
     s.push_str("        }\n");
     s.push_str("        Ok(v) => {\n");
-    if cand.ret_ty.is_float() {
+    if cand.ret_ty.is_float_scalar() {
         s.push_str(&format!("          if {all_finite} {{\n"));
         s.push_str("            if v.is_nan() && !reported_nan {\n");
         s.push_str("              reported_nan = true;\n");
@@ -566,6 +755,40 @@ fn generate_float_probe_block(idx: usize, cand: &FloatCandidate) -> String {
         s.push_str("              reported_inf = true;\n");
         s.push_str(&format!(
             "              println!(\"{idx}\\tINF\\t{}\\tproduced Infinity from finite inputs\", {fmt_args});\n",
+            fmt_parts.join(", ")
+        ));
+        s.push_str("            }\n");
+        s.push_str("          }\n");
+    } else if matches!(cand.ret_ty, AuditParamTy::OptF32 | AuditParamTy::OptF64) {
+        s.push_str(&format!("          if {all_finite} {{\n"));
+        s.push_str("            if let Some(fv) = v {\n");
+        s.push_str("              if fv.is_nan() && !reported_nan {\n");
+        s.push_str("                reported_nan = true;\n");
+        s.push_str(&format!(
+            "                println!(\"{idx}\\tNAN\\t{}\\tproduced NaN from finite inputs\", {fmt_args});\n",
+            fmt_parts.join(", ")
+        ));
+        s.push_str("              } else if fv.is_infinite() && !reported_inf {\n");
+        s.push_str("                reported_inf = true;\n");
+        s.push_str(&format!(
+            "                println!(\"{idx}\\tINF\\t{}\\tproduced Infinity from finite inputs\", {fmt_args});\n",
+            fmt_parts.join(", ")
+        ));
+        s.push_str("              }\n");
+        s.push_str("            }\n");
+        s.push_str("          }\n");
+    } else if matches!(cand.ret_ty, AuditParamTy::VecF32 | AuditParamTy::VecF64) {
+        s.push_str(&format!("          if {all_finite} {{\n"));
+        s.push_str("            if v.iter().any(|x| x.is_nan()) && !reported_nan {\n");
+        s.push_str("              reported_nan = true;\n");
+        s.push_str(&format!(
+            "              println!(\"{idx}\\tNAN\\t{}\\tproduced NaN element from finite inputs\", {fmt_args});\n",
+            fmt_parts.join(", ")
+        ));
+        s.push_str("            } else if v.iter().any(|x| x.is_infinite()) && !reported_inf {\n");
+        s.push_str("              reported_inf = true;\n");
+        s.push_str(&format!(
+            "              println!(\"{idx}\\tINF\\t{}\\tproduced Infinity element from finite inputs\", {fmt_args});\n",
             fmt_parts.join(", ")
         ));
         s.push_str("            }\n");
@@ -614,5 +837,13 @@ fn sample_values_for_ty(ty: AuditParamTy, compact: bool) -> &'static str {
         AuditParamTy::Scalar(ScalarTy::I128) => "0i128, -1i128, 1i128, i128::MAX",
         AuditParamTy::Scalar(ScalarTy::Isize) => "0isize, -1isize, 1isize, isize::MAX",
         AuditParamTy::Scalar(ScalarTy::Unit) => "()",
+        AuditParamTy::OptF32
+        | AuditParamTy::OptF64
+        | AuditParamTy::SliceF32
+        | AuditParamTy::SliceF64
+        | AuditParamTy::MutSliceF32
+        | AuditParamTy::MutSliceF64
+        | AuditParamTy::VecF32
+        | AuditParamTy::VecF64 => "",
     }
 }
