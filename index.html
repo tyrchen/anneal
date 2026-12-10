@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anneal — macOS ARM64 &amp; Whole-Repo Rust Formal Verification</title>
+  <meta name="description" content="Native macOS Apple Silicon Lean 4 formal verification and whole-repository dependency-isolated Rust scanner (cargo anneal scan).">
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #111827;
+      --bg-card: #151e2e;
+      --border: #24324a;
+      --text: #e6edf7;
+      --muted: #93a4be;
+      --accent: #60a5fa;
+      --accent-2: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --code-bg: #0a101d;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --radius: 14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 420px at 15% -5%, rgba(96, 165, 250, 0.14), transparent 65%),
+        radial-gradient(760px 380px at 85% 0%, rgba(52, 211, 153, 0.11), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 0 22px; }
+
+    /* Navbar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(12px);
+      background: rgba(11, 15, 23, 0.82);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 62px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 12px rgba(96, 165, 250, 0.7);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.92rem;
+    }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .lang-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg-elev);
+    }
+    .lang-switch button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 12px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .lang-switch button.active {
+      background: var(--accent);
+      color: #07101e;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 42px;
+      text-align: center;
+    }
+    .badges {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(21, 30, 46, 0.85);
+      color: var(--muted);
+    }
+    .badge.ok { border-color: rgba(52, 211, 153, 0.4); color: var(--accent-2); }
+    .badge.blue { border-color: rgba(96, 165, 250, 0.45); color: var(--accent); }
+    h1 {
+      margin: 0 auto 14px;
+      max-width: 820px;
+      font-size: clamp(2rem, 4.3vw, 3.1rem);
+      line-height: 1.18;
+      letter-spacing: -0.03em;
+    }
+    .lead {
+      margin: 0 auto 28px;
+      max-width: 720px;
+      font-size: 1.08rem;
+      color: var(--muted);
+    }
+
+    /* Install command bar */
+    .install-box {
+      max-width: 740px;
+      margin: 0 auto 22px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      box-shadow: var(--shadow);
+      text-align: left;
+    }
+    .install-box code {
+      font-family: var(--mono);
+      font-size: 0.92rem;
+      color: #c7e0ff;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 9px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.94rem;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+    }
+    .btn:hover { text-decoration: none; border-color: var(--accent); }
+    .btn.primary {
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
+      border-color: transparent;
+      color: #fff;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+
+    /* Sections */
+    section { padding: 44px 0; border-top: 1px solid rgba(36, 50, 74, 0.55); }
+    h2 {
+      margin: 0 0 10px;
+      font-size: 1.65rem;
+      letter-spacing: -0.02em;
+    }
+    .section-sub {
+      margin: 0 0 26px;
+      color: var(--muted);
+      max-width: 780px;
+    }
+
+    /* Grid cards */
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    .tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      margin-bottom: 10px;
+      background: rgba(96, 165, 250, 0.14);
+      color: var(--accent);
+    }
+    .tag.green { background: rgba(52, 211, 153, 0.14); color: var(--accent-2); }
+    .tag.amber { background: rgba(251, 191, 36, 0.14); color: var(--warn); }
+    .tag.red { background: rgba(248, 113, 113, 0.14); color: var(--danger); }
+
+    /* Release panel */
+    .release-panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+    .release-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .release-tag {
+      font-family: var(--mono);
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+    .asset-list {
+      display: grid;
+      gap: 10px;
+    }
+    .asset-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+    }
+    .asset-name { font-family: var(--mono); font-size: 0.88rem; font-weight: 600; color: var(--text); }
+    .asset-meta { font-size: 0.82rem; color: var(--muted); }
+
+    /* Code blocks & tables */
+    pre {
+      margin: 12px 0 0;
+      padding: 16px;
+      border-radius: 11px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      line-height: 1.55;
+      color: #d6e6ff;
+    }
+    code.inline {
+      font-family: var(--mono);
+      font-size: 0.86em;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(96, 165, 250, 0.12);
+      color: #cfe4ff;
+    }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { background: rgba(17, 24, 39, 0.9); color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    tr:last-child td { border-bottom: 0; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .highlight { color: var(--accent-2); font-weight: 700; }
+
+    footer {
+      padding: 34px 0 54px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    /* Bilingual visibility */
+    body[data-lang="en"] [data-i18n="zh"] { display: none !important; }
+    body[data-lang="zh"] [data-i18n="en"] { display: none !important; }
+
+    @media (max-width: 720px) {
+      .nav-links { display: none; }
+      .install-box { flex-direction: column; align-items: stretch; }
+      .copy-btn { width: 100%; }
+    }
+  </style>
+</head>
+<body data-lang="en">
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#top">
+        <span class="brand-dot"></span>
+        <span>Anneal · macOS ARM64 &amp; Repo Scanner</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#releases">
+          <span data-i18n="en">Releases</span>
+          <span data-i18n="zh">版本下载</span>
+        </a>
+        <a href="#architecture">
+          <span data-i18n="en">Verification Layers</span>
+          <span data-i18n="zh">四层验证架构</span>
+        </a>
+        <a href="#usage">
+          <span data-i18n="en">Usage Guide</span>
+          <span data-i18n="zh">使用指南</span>
+        </a>
+        <a href="#benchmarks">
+          <span data-i18n="en">Benchmarks</span>
+          <span data-i18n="zh">实测基准</span>
+        </a>
+        <a href="https://github.com/tyrchen/anneal" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="lang-switch" role="group" aria-label="Language switcher">
+        <button id="btn-en" class="active" type="button">EN</button>
+        <button id="btn-zh" type="button">中文</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <!-- HERO -->
+    <div class="hero">
+      <div class="badges">
+        <span class="badge ok">macOS Apple Silicon Native (Seatbelt)</span>
+        <span class="badge blue">Lean 4.35 + con-ron Receipt v3</span>
+        <span class="badge blue">Lean 4 bv_decide BitVec SMT</span>
+        <span class="badge">BSD-2-Clause / Apache-2.0 / MIT</span>
+      </div>
+
+      <h1>
+        <span data-i18n="en">Whole-Repository Lean 4 Formal Verification for Rust — Native on Apple Silicon</span>
+        <span data-i18n="zh">面向任意 Rust 仓库的 Lean 4 全仓形式化验证引擎（Apple Silicon 原生运行）</span>
+      </h1>
+
+      <p class="lead">
+        <span data-i18n="en">Point <code class="inline">cargo anneal scan</code> at any Rust workspace. It automatically isolates external dependencies, proves UB-freedom with Lean 4 <code class="inline">con-ron</code> kernel replay, proves overflow-freedom with <code class="inline">bv_decide</code> BitVec SMT, and surfaces exact counterexamples &amp; coverage metrics — no Docker or Linux VM required.</span>
+        <span data-i18n="zh">将 <code class="inline">cargo anneal scan</code> 指向任意 Rust 仓库：自动剥离外部依赖、在 macOS 原生 Seatbelt 沙箱内用 Lean 4 + <code class="inline">con-ron</code> 双内核重放证明无 UB、用 <code class="inline">bv_decide</code> BitVec SMT 证明无溢出或提取精确 SAT 反例，并给出完整的覆盖率与 Bug 诊断报告——无需 Docker 或 Linux 虚拟机。</span>
+      </p>
+
+      <div class="install-box">
+        <code id="install-cmd">curl -fsSL https://tyrchen.github.io/anneal/install.sh | sh</code>
+        <button class="copy-btn" type="button" data-copy="install-cmd">
+          <span data-i18n="en">Copy</span>
+          <span data-i18n="zh">复制命令</span>
+        </button>
+      </div>
+
+      <div class="cta-row">
+        <a class="btn primary" id="hero-release-link" href="https://github.com/tyrchen/anneal/releases/latest" target="_blank" rel="noopener">
+          <span data-i18n="en">Download Latest GitHub Release</span>
+          <span data-i18n="zh">前往 GitHub Releases 下载最新版</span>
+        </a>
+        <a class="btn" href="#usage">
+          <span data-i18n="en">Read Quick Start</span>
+          <span data-i18n="zh">查看快速上手指南</span>
+        </a>
+        <a class="btn" href="https://github.com/tyrchen/anneal/tree/feat/repo-scan-isolation" target="_blank" rel="noopener">
+          <span data-i18n="en">View Source Code</span>
+          <span data-i18n="zh">查看源码仓库</span>
+        </a>
+      </div>
+    </div>
+
+    <!-- RELEASES -->
+    <section id="releases">
+      <h2>
+        <span data-i18n="en">Latest GitHub Release &amp; Prebuilt Assets</span>
+        <span data-i18n="zh">最新 GitHub Release 与预编译资产</span>
+      </h2>
+      <p class="section-sub">
+        <span data-i18n="en">All release binaries and the complete prebuilt macOS ARM64 toolchain bundle are published directly via GitHub Releases with SHA-256 checksums. The one-line installer above fetches and verifies both automatically.</span>
+        <span data-i18n="zh">所有可执行文件与完整的 macOS ARM64 预编译工具链均通过 GitHub Releases 发布并附带 SHA-256 校验值；上方一键安装脚本会自动拉取并核验完整性。</span>
+      </p>
+
+      <div class="release-panel">
+        <div class="release-header">
+          <div>
+            <span class="release-tag" id="rel-tag">v0.1.0-scan.1</span>
+            <span class="asset-meta" id="rel-date" style="margin-left:10px;">macOS ARM64 (aarch64-apple-darwin)</span>
+          </div>
+          <a class="btn" id="rel-url" href="https://github.com/tyrchen/anneal/releases/tag/v0.1.0-scan.1" target="_blank" rel="noopener">
+            <span data-i18n="en">Open Release Notes on GitHub ↗</span>
+            <span data-i18n="zh">在 GitHub 查看完整 Release 说明 ↗</span>
+          </a>
+        </div>
+
+        <div class="asset-list" id="rel-assets">
+          <div class="asset-row">
+            <div>
+              <div class="asset-name">cargo-anneal-v0.1.0-scan.1-aarch64-apple-darwin.tar.gz</div>
+              <div class="asset-meta">
+                <span data-i18n="en">6.7 MB · Standalone CLI binary (`cargo anneal scan`, `verify`, `inspect`) · SHA-256 verified</span>
+                <span data-i18n="zh">6.7 MB · 独立 CLI 二进制（含 `cargo anneal scan` / `verify` / `inspect`）· 附 SHA-256 校验</span>
+              </div>
+            </div>
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.1/cargo-anneal-v0.1.0-scan.1-aarch64-apple-darwin.tar.gz">
+              <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
+            </a>
+          </div>
+          <div class="asset-row">
+            <div>
+              <div class="asset-name">anneal-toolchain-v0.1.0-scan.1-aarch64-apple-darwin.tar.zst</div>
+              <div class="asset-meta">
+                <span data-i18n="en">1.09 GiB · Relocatable macOS ARM64 bundle (`anneal-rustc-capture`, pinned `rustc`, Lean 4.35, `con-ron`, `cadical`, `.olean`s)</span>
+                <span data-i18n="zh">1.09 GiB · 完整可移植 macOS ARM64 工具链（`anneal-rustc-capture`、固定版本 `rustc`、Lean 4.35、`con-ron`、`cadical` 与预编译 `.olean`）</span>
+              </div>
+            </div>
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.1/anneal-toolchain-v0.1.0-scan.1-aarch64-apple-darwin.tar.zst">
+              <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
+            </a>
+          </div>
+          <div class="asset-row">
+            <div>
+              <div class="asset-name">SHA256SUMS.txt</div>
+              <div class="asset-meta">
+                <span data-i18n="en">Combined SHA-256 verification manifest for all assets</span>
+                <span data-i18n="zh">全部发布资产的 SHA-256 校验清单</span>
+              </div>
+            </div>
+            <a class="btn" href="https://github.com/tyrchen/anneal/releases/download/v0.1.0-scan.1/SHA256SUMS.txt">
+              <span data-i18n="en">Download</span><span data-i18n="zh">下载</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-LAYER VERIFICATION ARCHITECTURE -->
+    <section id="architecture">
+      <h2>
+        <span data-i18n="en">Honest 4-Layer Verification Architecture</span>
+        <span data-i18n="zh">清晰分层的四重验证架构（绝不混淆证明与测试）</span>
+      </h2>
+      <p class="section-sub">
+        <span data-i18n="en">Every report strictly separates machine-checked formal proofs from dynamic counterexample probing and floating-point auditing.</span>
+        <span data-i18n="zh">扫描报告严格区分「机器核验的形式化证明」与「动态反例探测 / 浮点审计」，每一条结论都可独立复现与审计。</span>
+      </p>
+
+      <div class="grid-4">
+        <div class="card">
+          <span class="tag green">LAYER 1 · FORMAL</span>
+          <h3>Lean 4 AutoProve + con-ron</h3>
+          <p>
+            <span data-i18n="en">Executes inside macOS Seatbelt (<code class="inline">macos_seatbelt</code>), proving non-vacuous <code class="inline">batchAllWellFormed</code> under <code class="inline">[propext]</code>-only <code class="inline">con-ron</code> replay (0 <code class="inline">trivial_property</code> warnings).</span>
+            <span data-i18n="zh">在 macOS Seatbelt 沙箱中运行，仅依赖 <code class="inline">[propext]</code> 公理完成 <code class="inline">con-ron</code> 独立内核重放，输出零 <code class="inline">trivial_property</code> 告警的 Receipt v3。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">LAYER 2 · FORMAL SMT</span>
+          <h3>Lean 4 bv_decide BitVec</h3>
+          <p>
+            <span data-i18n="en">Translates unchecked <code class="inline">+ - * / % &lt;&lt; &gt;&gt;</code>, <code class="inline">assert!</code>, and <code class="inline">@anneal:ensures</code> into <code class="inline">BitVec 8/16/32/64</code> theorems via bundled <code class="inline">cadical</code> — proving all 2<sup>64</sup> inputs or extracting exact SAT witnesses.</span>
+            <span data-i18n="zh">借助内置 <code class="inline">cadical</code> 将未检查算术、断言与 <code class="inline">@anneal:ensures</code> 译为 <code class="inline">BitVec</code> 定理：在全部 2<sup>64</sup> 输入上形式化证明无溢出，或提取精确 SAT 反例。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag amber">LAYER 3 · MIR + PROBER</span>
+          <h3>Overflow Audit &amp; Prober</h3>
+          <p>
+            <span data-i18n="en">Captures MIR <code class="inline">AssertKind</code> under <code class="inline">-C overflow-checks=yes</code> and probes boundary values (respecting <code class="inline">validate()</code> invariants &amp; contracts) to produce reproducible panic inputs.</span>
+            <span data-i18n="zh">在 <code class="inline">-C overflow-checks=yes</code> 下提取精确 MIR 断言并执行边界探针（遵守 <code class="inline">validate()</code> 不变量与契约），直接输出可复现的 panic 输入。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag red">LAYER 4 · DYNAMIC FLOAT</span>
+          <h3>IEEE-754 Float Audit</h3>
+          <p>
+            <span data-i18n="en">Separately audits <code class="inline">f32</code>/<code class="inline">f64</code> functions with <code class="inline">0.0/-0.0/MIN_POSITIVE/MAX/±Inf/NaN</code> to flag <code class="inline">clamp</code> panics and finite-to-<code class="inline">NaN</code>/<code class="inline">±Inf</code> anomalies.</span>
+            <span data-i18n="zh">在独立分区对 <code class="inline">f32</code>/<code class="inline">f64</code> 函数进行对抗输入审计，检出 <code class="inline">clamp</code> panic 及有限输入产出 <code class="inline">NaN</code>/<code class="inline">±Inf</code> 的隐患。</span>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6 PILLARS -->
+    <section id="pillars">
+      <h2>
+        <span data-i18n="en">Six Pillars of Dependency-Isolated Repo Scanning</span>
+        <span data-i18n="zh">六大核心能力与五级依赖剥离（L0–L4）</span>
+      </h2>
+      <p class="section-sub">
+        <span data-i18n="en">Real Rust repositories depend on Tokio, Metal/CUDA FFI, serde, and dozens of crates. <code class="inline">cargo anneal scan</code> peels away external dependencies across 5 tiers (<code class="inline">L0 exact_pure</code> → <code class="inline">L4 effect_stripped</code>) while preserving scalar math, guards, and invariants.</span>
+        <span data-i18n="zh">真实 Rust 项目普遍依赖 Tokio、GPU FFI、serde 等数十个外部 crate。<code class="inline">cargo anneal scan</code> 通过五级 AST 剥离（<code class="inline">L0 exact_pure</code> → <code class="inline">L4 effect_stripped</code>）剔除外部副作用，完整保留核心算术、越界检查与不变量。</span>
+      </p>
+
+      <div class="grid-3">
+        <div class="card">
+          <span class="tag">PILLAR 1</span>
+          <h3>
+            <span data-i18n="en">Workspace Call Graph &amp; Cross-File Inlining</span>
+            <span data-i18n="zh">工作区调用图与跨文件 2 层内联</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Inlines pure free functions, associated functions, and pure <code class="inline">&amp;self</code> scalar methods across files up to depth 2, substituting <code class="inline">self.&lt;field&gt;</code> with the caller's receiver.</span>
+            <span data-i18n="zh">全工作区索引纯自由函数、关联函数与纯 <code class="inline">&amp;self</code> 方法（如 <code class="inline">cfg.head_dim()</code>），自动执行跨文件 2 层内联并构建反向调用图。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">PILLAR 2</span>
+          <h3>
+            <span data-i18n="en">Non-Vacuous Specs &amp; bv_decide SMT</span>
+            <span data-i18n="zh">非空 Spec 与 bv_decide SMT</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Eliminates <code class="inline">[trivial_property]</code> warnings in every Receipt v3 and automatically proves overflow-freedom &amp; <code class="inline">@anneal:ensures</code> contracts over exact <code class="inline">BitVec</code> semantics.</span>
+            <span data-i18n="zh">彻底消除每份 Receipt v3 的空洞告警，并用 Lean 4 <code class="inline">bv_decide</code> 形式化证明溢出安全与后置条件，或提取精确 SAT 反例。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">PILLAR 3</span>
+          <h3>
+            <span data-i18n="en">Profile v2 Capture-Checked Scaffolds</span>
+            <span data-i18n="zh">Profile v2 捕获就绪度认证</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Stages standalone <code class="inline">unsafe</code> pointer/slice functions, certifies <code class="inline">mir_profile_version == 2</code> capture readiness, and emits starter <code class="inline">SpecsV2</code> + <code class="inline">MirSymExec.V2</code> bundles.</span>
+            <span data-i18n="zh">对 <code class="inline">unsafe</code> 指针/切片函数自动抽取独立 <code class="inline">lib.rs</code> 并实测认证 <code class="inline">mir_profile_version == 2</code>，生成开箱即用的 <code class="inline">SpecsV2</code> 证明脚手架。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">PILLAR 4</span>
+          <h3>
+            <span data-i18n="en">SHA-256 Incremental Cache &amp; --diff PR Mode</span>
+            <span data-i18n="zh">SHA-256 增量缓存与 --diff PR 模式</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Content-addressed caching cuts full-workspace re-scans to ~2–3 seconds. <code class="inline">--diff main</code> verifies only modified files plus their 1-hop callers.</span>
+            <span data-i18n="zh">基于内容哈希的原子缓存让全仓复扫提速至 2–3 秒；<code class="inline">--diff main</code> 仅验证 git 变更文件及其 1 跳调用者，秒级完成 PR 门禁。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">PILLAR 5</span>
+          <h3>
+            <span data-i18n="en">Bounded Loop Unrolling &amp; Iterators</span>
+            <span data-i18n="zh">常量界循环展开与迭代器组合子</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Unrolls constant-bound loops (≤ 16 iterations, including stateful accumulators) into acyclic DAGs, catches <code class="inline">chunks(0)</code>/<code class="inline">windows(0)</code>/<code class="inline">step_by(0)</code> panics, and checks <code class="inline">map().sum()</code>/<code class="inline">fold()</code>.</span>
+            <span data-i18n="zh">自动将 ≤16 次的常量界循环（含累加器）展开为无环 DAG 供 Lean 证明；检出 <code class="inline">chunks(0)</code>/<code class="inline">windows(0)</code> panic 及 <code class="inline">map/sum/fold</code> 溢出。</span>
+          </p>
+        </div>
+        <div class="card">
+          <span class="tag">PILLAR 6</span>
+          <h3>
+            <span data-i18n="en">Data ADTs, Generics &amp; Float Audit</span>
+            <span data-i18n="zh">带数据 ADT、泛型单态化与浮点审计</span>
+          </h3>
+          <p>
+            <span data-i18n="en">Projects data-carrying enum <code class="inline">match</code> arms into constrained tags + scalar payloads, monomorphizes generic slice/buffer helpers (<code class="inline">size_of::&lt;T&gt;()</code>), and audits IEEE-754 float safety.</span>
+            <span data-i18n="zh">支持带载荷 Enum ADT 的 <code class="inline">match</code> 标签/字段投影、泛型函数调用点单态化（折叠 <code class="inline">size_of::&lt;T&gt;()</code>），以及独立 IEEE-754 浮点对抗审计。</span>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- USAGE GUIDE -->
+    <section id="usage">
+      <h2>
+        <span data-i18n="en">Quick Start &amp; Usage Guide</span>
+        <span data-i18n="zh">快速上手与使用指南</span>
+      </h2>
+      <p class="section-sub">
+        <span data-i18n="en">Prerequisite on macOS Apple Silicon: <code class="inline">zstd</code> (<code class="inline">brew install zstd</code>) to unpack the prebuilt toolchain bundle. No Rust nightly or Lean installation needed.</span>
+        <span data-i18n="zh">macOS Apple Silicon 仅需预装 <code class="inline">zstd</code>（<code class="inline">brew install zstd</code>）用于解压工具链，无需自行配置 Rust nightly 或 Lean 环境。</span>
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>
+            <span data-i18n="en">1. Install Binary &amp; Toolchain</span>
+            <span data-i18n="zh">1. 一键安装 CLI 与完整工具链</span>
+          </h3>
+          <pre><code># Install latest release (CLI + macOS ARM64 toolchain)
+curl -fsSL https://tyrchen.github.io/anneal/install.sh | sh
+
+# Update CLI binary only (skip 1.1 GB toolchain)
+ANNEAL_SKIP_TOOLCHAIN=1 \
+  curl -fsSL https://tyrchen.github.io/anneal/install.sh | sh</code></pre>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span data-i18n="en">2. Scan Any Rust Repository</span>
+            <span data-i18n="zh">2. 扫描任意 Rust 仓库</span>
+          </h3>
+          <pre><code># Full workspace scan (auto-caches results in ~/.cache/anneal)
+cargo anneal scan /path/to/your-rust-repo
+
+# Fast PR diff mode (changed files + 1-hop callers)
+cargo anneal scan /path/to/your-rust-repo --diff main
+
+# Filter to specific workspace crate(s) &amp; export JSON
+cargo anneal scan . --crate my-core --report-out scan.json</code></pre>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span data-i18n="en">3. Zero-Dependency Contracts &amp; Invariants</span>
+            <span data-i18n="zh">3. 零依赖契约标注与自动不变量推断</span>
+          </h3>
+          <p style="margin-bottom:8px;">
+            <span data-i18n="en">Add doc comments without adding any crate dependency — <code class="inline">bv_decide</code> proves them formally across all inputs. <code class="inline">Struct::validate(&amp;self)</code> guards are inferred automatically.</span>
+            <span data-i18n="zh">无需在 <code class="inline">Cargo.toml</code> 添加任何依赖，直接通过文档注释声明前后置条件，由 <code class="inline">bv_decide</code> 形式化证明；<code class="inline">Struct::validate(&amp;self)</code> 中的检查会自动推断为结构体不变量。</span>
+          </p>
+          <pre><code>/// @anneal:requires align &gt; 0 &amp;&amp; (align &amp; (align - 1)) == 0
+/// @anneal:requires val &lt;= usize::MAX - (align - 1)
+/// @anneal:ensures result &gt;= val
+pub fn align_up(val: usize, align: usize) -&gt; usize {
+    (val + (align - 1)) &amp; !(align - 1)
+}</code></pre>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span data-i18n="en">4. Persist Receipts &amp; Inspect Proofs</span>
+            <span data-i18n="zh">4. 持久化 Receipt v3 并离线核验</span>
+          </h3>
+          <pre><code># Emit Receipt v3 bundles + capture-checked Profile v2 scaffolds
+cargo anneal scan . \
+  --receipts-dir ./anneal-receipts \
+  --emit-v2-scaffolds
+
+# Independently inspect any emitted receipt
+cargo anneal inspect ./anneal-receipts/*/receipt.json</code></pre>
+        </div>
+      </div>
+
+      <h3 style="margin-top:28px;">
+        <span data-i18n="en">Key CLI Flags (<code class="inline">cargo anneal scan</code>)</span>
+        <span data-i18n="zh">常用 CLI 参数一览（<code class="inline">cargo anneal scan</code>）</span>
+      </h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Flag</th>
+              <th>
+                <span data-i18n="en">Description</span>
+                <span data-i18n="zh">说明</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code class="inline">--diff &lt;BASE_REF&gt;</code></td><td><span data-i18n="en">Scan only files modified vs <code class="inline">BASE_REF</code> (plus 1-hop direct callers via call graph).</span><span data-i18n="zh">仅扫描相对 <code class="inline">BASE_REF</code> 变更的 Rust 文件及其 1 跳直接调用者（PR 增量模式）。</span></td></tr>
+            <tr><td><code class="inline">--crate &lt;NAME&gt;</code></td><td><span data-i18n="en">Restrict scan to one or more workspace crates (repeatable).</span><span data-i18n="zh">仅扫描指定的一个或多个 workspace crate（可重复传参）。</span></td></tr>
+            <tr><td><code class="inline">--receipts-dir &lt;DIR&gt;</code></td><td><span data-i18n="en">Save per-batch Receipt Schema v3 files and staged Lean proofs in <code class="inline">DIR</code>.</span><span data-i18n="zh">将每批次 Receipt Schema v3 与对应的 Lean 证明脚本持久化至 <code class="inline">DIR</code>。</span></td></tr>
+            <tr><td><code class="inline">--emit-v2-scaffolds</code></td><td><span data-i18n="en">Certify Profile v2 capture readiness and emit <code class="inline">SpecsV2</code> starter bundles for <code class="inline">unsafe</code> functions.</span><span data-i18n="zh">认证 <code class="inline">unsafe</code> 函数的 Profile v2 捕获就绪度并生成 <code class="inline">SpecsV2</code> 证明脚手架。</span></td></tr>
+            <tr><td><code class="inline">--contracts &lt;PATH&gt;</code></td><td><span data-i18n="en">Load external JSON contract overlay (defaults to <code class="inline">&lt;repo&gt;/.anneal-scan.json</code>).</span><span data-i18n="zh">加载外部 JSON 契约叠加文件（默认自动读取仓库根目录 <code class="inline">.anneal-scan.json</code>）。</span></td></tr>
+            <tr><td><code class="inline">--cache-dir / --no-cache</code></td><td><span data-i18n="en">Override or disable the SHA-256 content-addressed incremental verification cache.</span><span data-i18n="zh">自定义或关闭 SHA-256 内容寻址增量验证缓存。</span></td></tr>
+            <tr><td><code class="inline">--no-smt / --no-float-audit</code></td><td><span data-i18n="en">Toggle auxiliary Lean 4 <code class="inline">bv_decide</code> SMT pass or IEEE-754 float safety auditor.</span><span data-i18n="zh">按需关闭辅助 Lean 4 <code class="inline">bv_decide</code> SMT 通道或 IEEE-754 浮点审计。</span></td></tr>
+            <tr><td><code class="inline">--format json --report-out</code></td><td><span data-i18n="en">Emit structured machine-readable JSON report (Exit 0 = clean, 1 = bugs found, 2 = error).</span><span data-i18n="zh">输出结构化 JSON 报告（退出码 0 = 无 Bug，1 = 检出已证伪 Bug，2 = 工具错误）。</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks">
+      <h2>
+        <span data-i18n="en">Real-World Multi-Crate Benchmarks (Apple Silicon Native)</span>
+        <span data-i18n="zh">真实多 Crate 仓库实测基准（Apple Silicon 原生 Seatbelt）</span>
+      </h2>
+      <p class="section-sub">
+        <span data-i18n="en">Zero manual annotations, zero modifications to target Cargo manifests, 100% untainted <code class="inline">con-ron</code> multi-kernel replay under <code class="inline">macos_seatbelt</code>.</span>
+        <span data-i18n="zh">零人工配置、零侵入修改目标仓库 <code class="inline">Cargo.toml</code>，全部批次均在 <code class="inline">macos_seatbelt</code> 沙箱内通过纯净 <code class="inline">con-ron</code> 独立内核重放。</span>
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Repository</th>
+              <th class="num">Crates / Fns</th>
+              <th class="num">Isolated</th>
+              <th class="num">Lean Verified</th>
+              <th class="num">Strict</th>
+              <th class="num">bv_decide Proofs</th>
+              <th class="num">Warm Cache</th>
+              <th class="num">trivial_property</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>qwen4-rs</strong> <span class="asset-meta">(LLM engine + Metal/MLX)</span></td>
+              <td class="num">10 / 828</td>
+              <td class="num">238 (28.7%)</td>
+              <td class="num">187 (22.6%)</td>
+              <td class="num highlight">181</td>
+              <td class="num highlight">21</td>
+              <td class="num">3.35s</td>
+              <td class="num highlight">0 warnings</td>
+            </tr>
+            <tr>
+              <td><strong>skvm-rs</strong> <span class="asset-meta">(Agent VM + JIT compiler)</span></td>
+              <td class="num">13 / 648</td>
+              <td class="num">75 (11.6%)</td>
+              <td class="num">71 (11.0%)</td>
+              <td class="num highlight">60</td>
+              <td class="num highlight">3</td>
+              <td class="num">1.82s</td>
+              <td class="num highlight">0 warnings</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="asset-meta" style="margin-top:12px;">
+        <span data-i18n="en">On <code class="inline">skvm-rs</code>, data-carrying enum ADT projection automatically pierced <code class="inline">Event::Usage { input, output }</code> match arms and uncovered 2 real integer overflow bugs in <code class="inline">ingest_event</code> with zero configuration (8 refuted bugs total). On <code class="inline">qwen4-rs</code>, earlier scans uncovered 47 real arithmetic/bounds bugs (now fixed in v0.5.5, 0 refuted bugs remaining).</span>
+        <span data-i18n="zh">在 <code class="inline">skvm-rs</code> 上，带数据 Enum ADT 投影在零配置下自动穿透 <code class="inline">Event::Usage { input, output }</code> 分支，新检出 2 处真实累加溢出 Bug（共证伪 8 个真实 Bug）；在 <code class="inline">qwen4-rs</code> 上累计发现并推动修复 47 个真实溢出/除零/越界隐患（当前 v0.5.5 已清零）。</span>
+      </p>
+    </section>
+  </main>
+
+  <footer class="container">
+    <div>
+      <span data-i18n="en">Fork of <a href="https://github.com/google/anneal" target="_blank" rel="noopener">google/anneal</a> · Maintained at <a href="https://github.com/tyrchen/anneal" target="_blank" rel="noopener">tyrchen/anneal</a></span>
+      <span data-i18n="zh">基于 <a href="https://github.com/google/anneal" target="_blank" rel="noopener">google/anneal</a> 增强 · 维护仓库：<a href="https://github.com/tyrchen/anneal" target="_blank" rel="noopener">tyrchen/anneal</a></span>
+    </div>
+    <div>
+      <a href="https://github.com/tyrchen/anneal/releases" target="_blank" rel="noopener">Releases</a> ·
+      <a href="https://tyrchen.github.io/anneal/install.sh" target="_blank" rel="noopener">install.sh</a> ·
+      <span>BSD-2-Clause / Apache-2.0 / MIT</span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      // 1. Bilingual language switcher (URL ?lang=, localStorage, or navigator.language)
+      var params = new URLSearchParams(window.location.search);
+      var saved = null;
+      try { saved = localStorage.getItem('anneal_lang'); } catch (_) {}
+      var initial = params.get('lang') || saved || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+      if (initial !== 'zh' && initial !== 'en') initial = 'en';
+
+      var btnEn = document.getElementById('btn-en');
+      var btnZh = document.getElementById('btn-zh');
+      function setLang(lang) {
+        document.body.setAttribute('data-lang', lang);
+        document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
+        btnEn.classList.toggle('active', lang === 'en');
+        btnZh.classList.toggle('active', lang === 'zh');
+        try { localStorage.setItem('anneal_lang', lang); } catch (_) {}
+      }
+      setLang(initial);
+      btnEn.addEventListener('click', function () { setLang('en'); });
+      btnZh.addEventListener('click', function () { setLang('zh'); });
+
+      // 2. Copy button
+      document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var target = document.getElementById(btn.getAttribute('data-copy'));
+          if (!target) return;
+          navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+            var old = btn.innerHTML;
+            var lang = document.body.getAttribute('data-lang');
+            btn.textContent = lang === 'zh' ? '已复制!' : 'Copied!';
+            setTimeout(function () { btn.innerHTML = old; }, 1400);
+          });
+        });
+      });
+
+      // 3. Progressive enhancement: fetch latest release metadata directly from GitHub Releases API
+      function formatBytes(bytes) {
+        if (!bytes) return '';
+        if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
+        if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+        if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
+        return bytes + ' B';
+      }
+
+      fetch('https://api.github.com/repos/tyrchen/anneal/releases/latest', {
+        headers: { 'Accept': 'application/vnd.github+json' }
+      })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rel) {
+          if (!rel || !rel.tag_name) return;
+          var tagEl = document.getElementById('rel-tag');
+          var dateEl = document.getElementById('rel-date');
+          var urlEl = document.getElementById('rel-url');
+          var heroLink = document.getElementById('hero-release-link');
+          if (tagEl) tagEl.textContent = rel.tag_name;
+          if (dateEl && rel.published_at) {
+            dateEl.textContent = 'Published ' + rel.published_at.slice(0, 10) + ' · macOS ARM64 (aarch64-apple-darwin)';
+          }
+          if (urlEl && rel.html_url) urlEl.href = rel.html_url;
+          if (heroLink && rel.html_url) heroLink.href = rel.html_url;
+
+          if (Array.isArray(rel.assets) && rel.assets.length > 0) {
+            var list = document.getElementById('rel-assets');
+            if (!list) return;
+            list.innerHTML = '';
+            rel.assets.forEach(function (a) {
+              var row = document.createElement('div');
+              row.className = 'asset-row';
+              var left = document.createElement('div');
+              var name = document.createElement('div');
+              name.className = 'asset-name';
+              name.textContent = a.name;
+              var meta = document.createElement('div');
+              meta.className = 'asset-meta';
+              meta.textContent = formatBytes(a.size) + ' · ' + (a.download_count || 0) + ' downloads';
+              left.appendChild(name);
+              left.appendChild(meta);
+              var link = document.createElement('a');
+              link.className = 'btn';
+              link.href = a.browser_download_url;
+              link.innerHTML = '<span data-i18n="en">Download</span><span data-i18n="zh">下载</span>';
+              row.appendChild(left);
+              row.appendChild(link);
+              list.appendChild(row);
+            });
+          }
+        })
+        .catch(function () {});
+    })();
+  </script>
+</body>
+</html>
