@@ -8,7 +8,7 @@ ORIGIN_REMOTE ?= origin
 UPSTREAM_BRANCH ?= main
 CARGO_BIN_DIR ?= $(HOME)/.cargo/bin
 
-.PHONY: help ensure-upstream sync-status sync-main sync-branch check-fast install-local
+.PHONY: help ensure-upstream sync-status sync-main sync-branch check-fast install-local release
 
 help:
 	@echo "Available targets:"
@@ -17,6 +17,7 @@ help:
 	@echo "  make sync-branch    - Run sync-main, merge upstream/main into current branch, and run fast checks"
 	@echo "  make check-fast     - Run clippy -D warnings, cargo doc -D warnings, and core scan/prelude tests"
 	@echo "  make install-local  - Build release cargo-anneal, atomically install to $(CARGO_BIN_DIR), and refresh skills"
+	@echo "  make release VERSION=v0.1.0-scan.X PREV_VERSION=v0.1.0-scan.Y - Tag & publish a new GitHub Release"
 
 ensure-upstream:
 	@if ! git remote get-url $(UPSTREAM_REMOTE) >/dev/null 2>&1; then \
@@ -73,3 +74,31 @@ install-local:
 	echo "Atomically installed $(CARGO_BIN_DIR)/cargo-anneal"
 	cargo anneal skill --install
 	cargo anneal prelude verify
+
+release:
+	@test -n "$(VERSION)" || (echo "error: set VERSION=v0.1.0-scan.X" >&2; exit 1)
+	@test -n "$(PREV_VERSION)" || (echo "error: set PREV_VERSION=v0.1.0-scan.Y (for unchanged slim toolchain)" >&2; exit 1)
+	@if git rev-parse "$(VERSION)" >/dev/null 2>&1; then \
+		echo "error: tag $(VERSION) already exists; never overwrite an existing release" >&2; exit 1; \
+	fi
+	cargo build --release -p cargo-anneal
+	git tag -a "$(VERSION)" -m "Anneal $(VERSION)"
+	git push $(ORIGIN_REMOTE) "$(VERSION)"
+	@TMP=$$(mktemp -d); \
+	trap 'rm -rf "$$TMP"' EXIT; \
+	BIN="$$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/cargo-anneal"; \
+	cp "$$BIN" "$$TMP/cargo-anneal"; \
+	tar -czf "$$TMP/cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz" -C "$$TMP" cargo-anneal; \
+	rm -f "$$TMP/cargo-anneal"; \
+	gh release download "$(PREV_VERSION)" --repo tyrchen/anneal -p "anneal-toolchain-$(PREV_VERSION)-aarch64-apple-darwin.tar.zst" -O "$$TMP/anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst"; \
+	(cd "$$TMP" && \
+		shasum -a 256 "cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz" > "cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz.sha256" && \
+		shasum -a 256 "anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst" > "anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst.sha256" && \
+		cat "cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz.sha256" "anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst.sha256" > SHA256SUMS.txt && \
+		gh release create "$(VERSION)" --repo tyrchen/anneal --title "Anneal $(VERSION)" --generate-notes \
+			"cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz" \
+			"cargo-anneal-$(VERSION)-aarch64-apple-darwin.tar.gz.sha256" \
+			"anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst" \
+			"anneal-toolchain-$(VERSION)-aarch64-apple-darwin.tar.zst.sha256" \
+			SHA256SUMS.txt)
+
